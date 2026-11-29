@@ -88,6 +88,7 @@ class _FileCache:
     def __init__(self, fn):
         self.fn = fn
         self.d: dict[str, tuple[tuple[int, int], object]] = {}
+        self.dirty = False
 
     def get(self, path: Path, st: os.stat_result | None):
         if st is None:
@@ -98,11 +99,13 @@ class _FileCache:
             return hit[1]
         v = self.fn(path)
         self.d[str(path)] = (key, v)
+        self.dirty = True
         return v
 
     def prune(self, seen: set[str]) -> None:
         for k in [k for k in self.d if k not in seen]:
             del self.d[k]
+            self.dirty = True
 
 
 def _read_json(p: Path):
@@ -135,11 +138,42 @@ class RecordIndex:
     """Incremental scanner: JSON parses and audio durations are cached per file (mtime+size), so a
     rescan after the first one only stats directory entries and re-reads changed files."""
 
-    def __init__(self, intake: Path, archive: Path | None):
+    CACHE_VERSION = 1
+
+    def __init__(self, intake: Path, archive: Path | None, cache_file: Path | None = None):
         self.intake = Path(intake)
         self.archive = Path(archive) if archive is not None else None
         self._json = _FileCache(_read_json)
         self._dur = _FileCache(duration)
+        self.cache_file = Path(cache_file) if cache_file else None
+        self._load_cache()
+
+    def _load_cache(self) -> None:
+        """Warm the per-file caches from disk so a restart does not re-read 20k files on NFS."""
+        import pickle
+        if not self.cache_file:
+            return
+        try:
+            with self.cache_file.open("rb") as fh:
+                data = pickle.load(fh)
+            if data.get("v") == self.CACHE_VERSION:
+                self._json.d, self._dur.d = data["json"], data["dur"]
+        except Exception:
+            pass
+
+    def save_cache(self) -> None:
+        import pickle
+        if not self.cache_file or not (self._json.dirty or self._dur.dirty):
+            return
+        tmp = self.cache_file.with_name(self.cache_file.name + ".tmp")
+        try:
+            with tmp.open("wb") as fh:
+                pickle.dump({"v": self.CACHE_VERSION, "json": self._json.d, "dur": self._dur.d}, fh,
+                            protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, self.cache_file)
+            self._json.dirty = self._dur.dirty = False
+        except OSError as ex:
+            print(f"[omi-review] cannot write index cache {self.cache_file}: {ex!r}", file=sys.stderr, flush=True)
 
     def scan(self) -> tuple[list[dict], dict[str, dict]]:
         intake, archive = self.intake, self.archive
@@ -218,9 +252,10 @@ class BackgroundIndex:
     Requests never run a scan themselves: they read the last snapshot (waiting briefly only before
     the very first scan completes)."""
 
-    def __init__(self, intake: Path, archive: Path | None, interval: float | None = None):
+    def __init__(self, intake: Path, archive: Path | None, interval: float | None = None,
+                 cache_file: Path | None = None):
         import threading
-        self.idx = RecordIndex(intake, archive)
+        self.idx = RecordIndex(intake, archive, cache_file)
         self.interval = float(interval if interval is not None else os.environ.get("OMI_REVIEW_REFRESH_S", "30"))
         self.snapshot: tuple[list[dict], dict[str, dict]] | None = None
         self.scanned_at: float | None = None
@@ -245,6 +280,7 @@ class BackgroundIndex:
         snap = self.idx.scan()
         self.snapshot, self.scanned_at, self.scan_seconds = snap, time.time(), time.monotonic() - t
         self._ready.set()
+        self.idx.save_cache()
 
     def _loop(self):
         while True:
@@ -255,7 +291,7 @@ class BackgroundIndex:
             self._kick.wait(self.interval)
             self._kick.clear()
 
-    def get(self, wait: float = 5.0):
+    def get(self, wait: float = 1.0):
         self.start()
         self._ready.wait(wait)
         return self.snapshot
@@ -452,10 +488,18 @@ def render_page(recs: list[dict], q: str = "", day: str = "", user: str | None =
     return "\n".join(p)
 
 
-def make_review_handler(intake: Path, archive: Path | None, require_sso: bool | None = None):
+def default_cache_file(intake: Path) -> Path | None:
+    v = os.environ.get("OMI_REVIEW_CACHE")
+    if v is not None:
+        return Path(v) if v else None
+    return Path(intake).parent / ".omi-review-index.pkl"
+
+
+def make_review_handler(intake: Path, archive: Path | None, require_sso: bool | None = None,
+                        on_settings=None, cache_file: Path | None = None):
     from http.server import BaseHTTPRequestHandler
     from urllib.parse import parse_qs, unquote, urlparse
-    index = BackgroundIndex(intake, archive)
+    index = BackgroundIndex(intake, archive, cache_file=cache_file).start()
     if require_sso is None:
         require_sso = os.environ.get("OMI_REVIEW_REQUIRE_SSO", "1") != "0"
 
@@ -494,10 +538,11 @@ def make_review_handler(intake: Path, archive: Path | None, require_sso: bool | 
                 day = q.get("day", "")
                 if day and not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
                     day = ""
-                snap = index.get(wait=float(os.environ.get("OMI_REVIEW_FIRST_WAIT_S", "5")))
-                if snap is None:
-                    return self._send(503, b"<!doctype html><meta http-equiv=refresh content=5>"
-                                      b"<p>Indexing recordings, retrying in 5s...</p>",
+                snap = index.get(wait=float(os.environ.get("OMI_REVIEW_FIRST_WAIT_S", "1")))
+                if snap is None:  # warm-up: answer immediately, never block on the first scan
+                    return self._send(200, b"<!doctype html><meta http-equiv=refresh content=5>"
+                                      b"<title>Indexing...</title><p>Indexing recordings (first scan after "
+                                      b"start), this page refreshes in 5s...</p>",
                                       "text/html; charset=utf-8", {"retry-after": "5"})
                 recs, sess = snap
 
@@ -547,8 +592,11 @@ def make_review_handler(intake: Path, archive: Path | None, require_sso: bool | 
             st = settings.set_values(vals, user)
             print(f"[omi-review] settings changed by {user}: {vals}", file=sys.stderr, flush=True)
             try:
-                from .cli import on_settings_changed
-                on_settings_changed(st)
+                if on_settings is not None:
+                    on_settings(st)
+                else:
+                    from .cli import on_settings_changed
+                    on_settings_changed(st)
             except Exception:
                 pass
             return self._send(303, b"", "text/plain", {"location": "/review"})
@@ -575,11 +623,46 @@ def make_review_handler(intake: Path, archive: Path | None, require_sso: bool | 
     return R
 
 
-def serve_review_background(intake: Path, archive: Path | None, host: str, port: int):
-    import sys
-    import threading
+def _review_child(intake, archive, host, port, q, ready):
+    """Entry point of the review subprocess: own interpreter, own GIL, so the transcription
+    loop in the parent (CPU-heavy) cannot starve the HTTP server or the index scan."""
     from http.server import ThreadingHTTPServer
-    srv = ThreadingHTTPServer((host, port), make_review_handler(Path(intake), archive and Path(archive)))
-    threading.Thread(target=srv.serve_forever, name="review", daemon=True).start()
-    print(f"[omi-review] listening on {host}:{srv.server_address[1]} (read-only)", file=sys.stderr, flush=True)
-    return srv
+    srv = ThreadingHTTPServer((host, port), make_review_handler(
+        Path(intake), archive and Path(archive), on_settings=q.put,
+        cache_file=default_cache_file(Path(intake))))
+    srv.daemon_threads = True
+    ready.put(srv.server_address[1])
+    print(f"[omi-review] listening on {host}:{srv.server_address[1]} (read-only, pid {os.getpid()})",
+          file=sys.stderr, flush=True)
+    srv.serve_forever()
+
+
+class _ReviewProcess:
+    def __init__(self, proc, port):
+        self.proc, self.server_address = proc, ("", port)
+
+    def shutdown(self):
+        self.proc.terminate()
+        self.proc.join(5)
+
+
+def serve_review_background(intake: Path, archive: Path | None, host: str, port: int):
+    """Run the review server in a separate process; relay settings toggles back to this one."""
+    import multiprocessing as mp
+    import threading
+    ctx = mp.get_context("spawn")
+    q, ready = ctx.Queue(), ctx.Queue()
+    proc = ctx.Process(target=_review_child, name="omi-review",
+                       args=(str(intake), archive and str(archive), host, port, q, ready), daemon=True)
+    proc.start()
+
+    def relay():
+        while True:
+            st = q.get()
+            try:
+                from .cli import on_settings_changed
+                on_settings_changed(st)
+            except Exception as ex:
+                print(f"[omi-review] settings relay failed: {ex!r}", file=sys.stderr, flush=True)
+    threading.Thread(target=relay, name="review-settings-relay", daemon=True).start()
+    return _ReviewProcess(proc, ready.get(timeout=30))
