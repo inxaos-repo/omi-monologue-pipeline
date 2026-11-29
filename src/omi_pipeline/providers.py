@@ -7,14 +7,24 @@ import subprocess
 import urllib.request
 from pathlib import Path
 
-PROMPT = """You are processing a solo voice monologue by the user.
+PROMPT = """You are turning an audio journal recorded by Damon's wearable pendant into a readable wiki page.
+Mostly it is Damon talking, but it can also capture other people talking to him, calls, a TV or video
+in the background, or noise. Each line starts with a [HH:MM] local-time marker for a ~30s clip.
 Transcript (speech-to-text, may contain errors):
 <transcript>
 {t}
 </transcript>
 Return ONLY a JSON object with keys:
  "title": short descriptive title (<=8 words),
- "cleaned": transcript with filler words removed, errors fixed, paragraphs added; keep his voice,
+ "cleaned": readable Markdown of what was said, NOT a summary. Rules:
+   - Start a new section with a heading `### HH:MM-HH:MM - <short topic>` whenever the topic changes
+     or there is a gap of about 2+ minutes between markers.
+   - Within a section, write paragraphs; remove filler words, fix obvious speech-to-text errors, keep his voice.
+   - When it is clearly a back-and-forth with someone else, write it as dialogue lines:
+     `**Damon:** ...` / `**Other:** ...`. Use a real name only if it is said in the conversation.
+   - Leave out TV/video/background audio and gibberish; note it briefly in italics if it fills a section.
+   - Do not invent content. If a passage is unintelligible, write _(unclear)_.
+   - If there is no meaningful speech at all, return an empty string.
  "summary": 2-5 sentence summary,
  "action_items": list of concrete tasks he committed to (imperative, short; [] if none),
  "tags": up to 5 lowercase topic tags.
@@ -51,7 +61,7 @@ def _post(url: str, body: bytes, headers: dict, timeout: int = 300) -> dict:
 
 class AnthropicLLM:
     def __init__(self, model: str | None = None):
-        self.model = model or os.environ.get("OMI_ANTHROPIC_MODEL", "claude-sonnet-4-5")
+        self.model = model or os.environ.get("OMI_ANTHROPIC_MODEL", "claude-sonnet-5-5")
 
     def complete(self, prompt: str) -> str:
         key = os.environ["ANTHROPIC_API_KEY"]
