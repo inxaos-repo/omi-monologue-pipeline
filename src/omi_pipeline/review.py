@@ -82,72 +82,183 @@ def find_audio(name: str, intake: Path, archive: Path | None) -> Path | None:
     return None
 
 
-def load_records(intake: Path, archive: Path | None) -> list[dict]:
-    intake = Path(intake)
+class _FileCache:
+    """Per-path cache keyed by (mtime_ns, size); value recomputed only when the file changes."""
+
+    def __init__(self, fn):
+        self.fn = fn
+        self.d: dict[str, tuple[tuple[int, int], object]] = {}
+
+    def get(self, path: Path, st: os.stat_result | None):
+        if st is None:
+            return self.fn(path)
+        key = (st.st_mtime_ns, st.st_size)
+        hit = self.d.get(str(path))
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        v = self.fn(path)
+        self.d[str(path)] = (key, v)
+        return v
+
+    def prune(self, seen: set[str]) -> None:
+        for k in [k for k in self.d if k not in seen]:
+            del self.d[k]
+
+
+def _read_json(p: Path):
     try:
-        state = json.loads((intake / STATE_NAME).read_text())
+        return json.loads(p.read_text())
     except (OSError, ValueError):
-        state = {}
-    names: dict[str, dict] = {}
-    for d in _audio_dirs(intake, archive):
-        for f in Path(d).iterdir():
-            if f.is_file() and not f.name.startswith(".") and f.suffix.lower() in AUDIO_EXT \
-                    and not f.name.endswith(".part"):
-                names.setdefault(f.name, {})["audio"] = f
-    for n in state:
-        names.setdefault(n, {})
-    results: dict[str, dict] = {}
-    chunks: dict[str, dict] = {}
-    if archive is not None and Path(archive).is_dir():
-        for cf in Path(archive).glob("*.chunk.json"):
-            try:
-                chunks[cf.name[: -len(".chunk.json")]] = json.loads(cf.read_text())
-            except (OSError, ValueError):
+        return None
+
+
+def _scandir(d: Path):
+    """Yield (DirEntry, stat) for regular non-hidden files; one stat per entry (cheap on NFS)."""
+    try:
+        it = os.scandir(d)
+    except OSError:
+        return
+    with it:
+        for e in it:
+            if e.name.startswith("."):
                 continue
-    if archive is not None and Path(archive).is_dir():
-        for rf in Path(archive).glob("*.result.json"):
             try:
-                r = json.loads(rf.read_text())
-            except (OSError, ValueError):
-                continue
-            stem = rf.name[: -len(".result.json")]
-            an = Path(r.get("audio") or "").name or stem
-            results[stem] = r
-            if Path(an).stem == stem and Path(an).suffix:
-                names.setdefault(an, {})
-    out = []
-    for n, info in names.items():
-        s = state.get(n, {})
-        r = results.get(Path(n).stem) or chunks.get(Path(n).stem, {})
-        audio = info.get("audio")
-        mtime = None
-        if audio is not None:
-            try:
-                mtime = audio.stat().st_mtime
+                if not e.is_file():
+                    continue
+                st = e.stat()
             except OSError:
-                audio = None
-        status = s.get("status") or r.get("status") or "stored"
-        if status == "dry-run":
-            status = "published (dry-run)"
-        out.append({
-            "name": n,
-            "when": _when(n, mtime),
-            "device": device_of(n),
-            "status": status,
-            "error": s.get("error"),
-            "attempts": s.get("attempts", 0),
-            "deferrals": s.get("deferrals", 0),
-            "audio": audio,
-            "duration": duration(audio) if audio is not None else None,
-            "transcript": r.get("transcript"),
-            "title": r.get("title"),
-            "summary": r.get("summary"),
-            "wiki_url": r.get("wiki_url") or s.get("wiki"),
-            "todoist": r.get("todoist") or [],
-            "session": s.get("session") or r.get("session"),
-        })
-    out.sort(key=lambda x: (x["when"], x["name"]), reverse=True)
-    return out
+                continue
+            yield e, st
+
+
+class RecordIndex:
+    """Incremental scanner: JSON parses and audio durations are cached per file (mtime+size), so a
+    rescan after the first one only stats directory entries and re-reads changed files."""
+
+    def __init__(self, intake: Path, archive: Path | None):
+        self.intake = Path(intake)
+        self.archive = Path(archive) if archive is not None else None
+        self._json = _FileCache(_read_json)
+        self._dur = _FileCache(duration)
+
+    def scan(self) -> tuple[list[dict], dict[str, dict]]:
+        intake, archive = self.intake, self.archive
+        state = _read_json(intake / STATE_NAME) or {}
+        names: dict[str, dict] = {}
+        seen: set[str] = set()
+        results: dict[str, dict] = {}
+        chunks: dict[str, dict] = {}
+        sessions: dict[str, dict] = {}
+        for d in _audio_dirs(intake, archive):
+            is_archive = archive is not None and Path(d) == archive
+            for e, st in _scandir(Path(d)):
+                n = e.name
+                suf = Path(n).suffix.lower()
+                if suf in AUDIO_EXT and not n.endswith(".part"):
+                    names.setdefault(n, {}).setdefault("audio", (Path(e.path), st))
+                elif is_archive and n.endswith((".chunk.json", ".result.json", ".session.json")):
+                    seen.add(e.path)
+                    v = self._json.get(Path(e.path), st)
+                    if not isinstance(v, dict):
+                        continue
+                    if n.endswith(".chunk.json"):
+                        chunks[n[: -len(".chunk.json")]] = v
+                    elif n.endswith(".session.json"):
+                        sessions[n[: -len(".session.json")]] = v
+                    else:
+                        stem = n[: -len(".result.json")]
+                        results[stem] = v
+                        an = Path(v.get("audio") or "").name or stem
+                        if Path(an).stem == stem and Path(an).suffix:
+                            names.setdefault(an, {})
+        for n in state:
+            names.setdefault(n, {})
+        out = []
+        for n, info in names.items():
+            s = state.get(n, {})
+            r = results.get(Path(n).stem) or chunks.get(Path(n).stem, {})
+            audio, mtime, dur = None, None, None
+            if "audio" in info:
+                audio, ast = info["audio"]
+                mtime = ast.st_mtime
+                seen.add(str(audio))
+                dur = self._dur.get(audio, ast)
+            status = s.get("status") or r.get("status") or "stored"
+            if status == "dry-run":
+                status = "published (dry-run)"
+            out.append({
+                "name": n,
+                "when": _when(n, mtime),
+                "device": device_of(n),
+                "status": status,
+                "error": s.get("error"),
+                "attempts": s.get("attempts", 0),
+                "deferrals": s.get("deferrals", 0),
+                "audio": audio,
+                "duration": dur,
+                "transcript": r.get("transcript"),
+                "title": r.get("title"),
+                "summary": r.get("summary"),
+                "wiki_url": r.get("wiki_url") or s.get("wiki"),
+                "todoist": r.get("todoist") or [],
+                "session": s.get("session") or r.get("session"),
+            })
+        out.sort(key=lambda x: (x["when"], x["name"]), reverse=True)
+        self._json.prune(seen)
+        self._dur.prune(seen)
+        return out, sessions
+
+
+def load_records(intake: Path, archive: Path | None) -> list[dict]:
+    return RecordIndex(intake, archive).scan()[0]
+
+
+class BackgroundIndex:
+    """Holds the latest snapshot; a daemon thread rescans every `interval` seconds (or on demand).
+    Requests never run a scan themselves: they read the last snapshot (waiting briefly only before
+    the very first scan completes)."""
+
+    def __init__(self, intake: Path, archive: Path | None, interval: float | None = None):
+        import threading
+        self.idx = RecordIndex(intake, archive)
+        self.interval = float(interval if interval is not None else os.environ.get("OMI_REVIEW_REFRESH_S", "30"))
+        self.snapshot: tuple[list[dict], dict[str, dict]] | None = None
+        self.scanned_at: float | None = None
+        self.scan_seconds: float | None = None
+        self._ready = threading.Event()
+        self._kick = threading.Event()
+        self._started = False
+        self._lock = threading.Lock()
+
+    def start(self):
+        import threading
+        with self._lock:
+            if self._started:
+                return self
+            self._started = True
+        threading.Thread(target=self._loop, name="review-index", daemon=True).start()
+        return self
+
+    def refresh(self) -> None:
+        import time
+        t = time.monotonic()
+        snap = self.idx.scan()
+        self.snapshot, self.scanned_at, self.scan_seconds = snap, time.time(), time.monotonic() - t
+        self._ready.set()
+
+    def _loop(self):
+        while True:
+            try:
+                self.refresh()
+            except Exception as ex:  # keep serving the previous snapshot
+                print(f"[omi-review] index scan failed: {ex!r}", file=sys.stderr, flush=True)
+            self._kick.wait(self.interval)
+            self._kick.clear()
+
+    def get(self, wait: float = 5.0):
+        self.start()
+        self._ready.wait(wait)
+        return self.snapshot
 
 
 def load_sessions(archive: Path | None) -> dict[str, dict]:
@@ -259,15 +370,25 @@ def _settings_html() -> list[str]:
     return out
 
 
+DEFAULT_LIMIT = 300
+
+
 def render_page(recs: list[dict], q: str = "", day: str = "", user: str | None = None,
-                sessions: dict[str, dict] | None = None) -> str:
+                sessions: dict[str, dict] | None = None, limit: int = DEFAULT_LIMIT,
+                offset: int = 0, note: str = "") -> str:
     sessions = sessions or {}
     e = html.escape
     days: dict[str, int] = {}
     for r in recs:
         k = r["when"].strftime("%Y-%m-%d")
         days[k] = days.get(k, 0) + 1
-    shown = _filter(recs, q, day)
+    matched = _filter(recs, q, day)
+    groups: dict[str, list[dict]] = {}
+    for x in matched:
+        if x.get("session"):
+            groups.setdefault(x["session"], []).append(x)
+    offset = max(0, offset)
+    shown = matched[offset: offset + limit] if limit > 0 else matched[offset:]
     p = ['<!doctype html><html><head><meta charset="utf-8">',
          '<meta name="viewport" content="width=device-width,initial-scale=1">',
          f"<title>Omi review</title><style>{CSS}</style></head><body>",
@@ -279,7 +400,9 @@ def render_page(recs: list[dict], q: str = "", day: str = "", user: str | None =
          '<p class="days">Days: ' + " ".join(
              f'<a href="/review?{urlencode({"day": k})}">{k}</a> ({n})' for k, n in sorted(days.items(), reverse=True)[:30])
          + "</p>",
-         f'<p class="meta">{len(shown)} of {len(recs)} recordings. Read-only. Raw audio is kept 7 days.'
+         f'<p class="meta">{len(matched)} of {len(recs)} recordings'
+         + (f" (showing {offset + 1}-{offset + len(shown)})" if len(shown) < len(matched) else "") + "."
+         + (f" {e(note)}" if note else "") + f' Read-only. Raw audio is kept 7 days.'
          + (f" Signed in as {e(user)}." if user else "") + "</p>"]
     cur = None
     done: set[str] = set()
@@ -295,7 +418,7 @@ def render_page(recs: list[dict], q: str = "", day: str = "", user: str | None =
         if sid in done:
             continue
         done.add(sid)
-        members = sorted((x for x in shown if x.get("session") == sid), key=lambda x: x["when"])
+        members = sorted(groups.get(sid, [r]), key=lambda x: x["when"])
         sm = sessions.get(sid, {})
         total = sum(x["duration"] or 0 for x in members)
         p.append('<div class="rec sess"><div class="meta">')
@@ -321,6 +444,10 @@ def render_page(recs: list[dict], q: str = "", day: str = "", user: str | None =
         p.append(f'</details><div class="meta">{e(sid)}</div></div>')
     if not shown:
         p.append('<p class="muted">No recordings match.</p>')
+    if limit > 0 and offset + limit < len(matched):
+        nq = {k: v for k, v in (("q", q), ("day", day)) if v}
+        nq.update(offset=str(offset + limit), limit=str(limit))
+        p.append(f'<p><a href="/review?{e(urlencode(nq))}">older recordings &raquo;</a></p>')
     p.append("</body></html>")
     return "\n".join(p)
 
@@ -328,6 +455,7 @@ def render_page(recs: list[dict], q: str = "", day: str = "", user: str | None =
 def make_review_handler(intake: Path, archive: Path | None, require_sso: bool | None = None):
     from http.server import BaseHTTPRequestHandler
     from urllib.parse import parse_qs, unquote, urlparse
+    index = BackgroundIndex(intake, archive)
     if require_sso is None:
         require_sso = os.environ.get("OMI_REVIEW_REQUIRE_SSO", "1") != "0"
 
@@ -366,8 +494,22 @@ def make_review_handler(intake: Path, archive: Path | None, require_sso: bool | 
                 day = q.get("day", "")
                 if day and not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
                     day = ""
-                recs = load_records(intake, archive)
-                body = render_page(recs, q.get("q", "")[:200], day, user, load_sessions(archive)).encode()
+                snap = index.get(wait=float(os.environ.get("OMI_REVIEW_FIRST_WAIT_S", "5")))
+                if snap is None:
+                    return self._send(503, b"<!doctype html><meta http-equiv=refresh content=5>"
+                                      b"<p>Indexing recordings, retrying in 5s...</p>",
+                                      "text/html; charset=utf-8", {"retry-after": "5"})
+                recs, sess = snap
+
+                def _int(k, dflt):
+                    try:
+                        return max(0, min(int(q.get(k, dflt)), 100000))
+                    except ValueError:
+                        return dflt
+                age = int(dt.datetime.now().timestamp() - (index.scanned_at or 0))
+                body = render_page(recs, q.get("q", "")[:200], day, user, sess,
+                                   limit=_int("limit", DEFAULT_LIMIT), offset=_int("offset", 0),
+                                   note=f"Index refreshed {age}s ago.").encode()
                 return self._send(200, body, "text/html; charset=utf-8")
             if u.path.startswith("/review/audio/"):
                 f = find_audio(unquote(u.path[len("/review/audio/"):]), intake, archive)
