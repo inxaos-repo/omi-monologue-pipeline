@@ -88,13 +88,19 @@ def transcribe(path: Path, url: str | None, model: str) -> str:
         raise RuntimeError("OMI_WHISPER_URL / --whisper-url is not set (no built-in default)")
     boundary = "omiboundary7f3a"
     parts = []
-    for k, v in (("model", model), ("response_format", "json"), ("language", "en")):
+    from . import hallucination as H
+    fields = [("model", model), ("response_format", "verbose_json"), ("language", "en")]
+    if H.vad_enabled():
+        fields.append(("vad_filter", "true"))
+    for k, v in fields:
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
                  f'Content-Type: application/octet-stream\r\n\r\n'.encode() + path.read_bytes() + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
     d = _post(url, b"".join(parts), {"content-type": f"multipart/form-data; boundary={boundary}"}, 1800)
-    return d["text"].strip()
+    if isinstance(d.get("segments"), list):
+        return H.filter_segments(d["segments"])
+    return d.get("text", "").strip()
 
 
 def transcribe_local(path: Path, model: str) -> str:
@@ -106,8 +112,10 @@ def transcribe_local(path: Path, model: str) -> str:
                           "-ac", "1", "-ar", "16000", "-"], capture_output=True, check=True).stdout
     audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
     m = WhisperModel(model, device="cpu", compute_type="int8")
-    segs, _ = m.transcribe(audio, language="en")
-    return " ".join(s.text.strip() for s in segs).strip()
+    from . import hallucination as H
+    kw = {"vad_filter": True, "vad_parameters": H.vad_parameters()} if H.vad_enabled() else {}
+    segs, _ = m.transcribe(audio, language="en", **kw)
+    return H.filter_segments(segs)
 
 
 # ---- Wiki.js -------------------------------------------------------------
