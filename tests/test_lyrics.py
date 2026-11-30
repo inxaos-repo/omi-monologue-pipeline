@@ -87,3 +87,14 @@ def test_recent_flags_music_and_skips_it_for_wake(tmp_path):
     w = r["wake"]
     assert w["question"] == "what did the roofer quote?"
     assert "real life" not in w["context"] and "4000" in w["context"]
+
+
+def test_diarize_apply_keeps_music_note():
+    from omi_pipeline import diarize
+    mus = {"title": "Bohemian Rhapsody", "artist": "Queen", "score": 0.9}
+    sess = [{"start": T0, "end": T0 + 10, "transcript": "turn it up", "device": "d"},
+            {"start": T0 + 10, "end": T0 + 20, "transcript": "caught in a landslide", "music": mus, "device": "d"}]
+    rec = M.build_item(sess, "s1")
+    assert all("landslide" not in ln["text"] for ln in rec.get("lines", []))
+    out = diarize.apply(rec, {"labels": [{"speaker": "damon", "confidence": 0.9}] * len(rec.get("lines", []))})
+    assert "[music: Bohemian Rhapsody - Queen]" in out["item"]["content"] and "landslide" not in out["item"]["content"]
