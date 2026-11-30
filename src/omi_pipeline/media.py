@@ -173,6 +173,24 @@ def plan(cmd: dict, player: dict) -> tuple[str, dict, str]:
     return "volume_set", {"entity_id": eid, "volume_level": lvl}, f"Volume {round(lvl * 100)}."
 
 
+def track(state: dict | None) -> str | None:
+    """'Title - Artist' from an HA media_player state (None if unknown)."""
+    a = (state or {}).get("attributes") or {}
+    t = " - ".join(x for x in (a.get("media_title"), a.get("media_artist")) if x)
+    return t or None
+
+
+def now_playing(entity: str) -> tuple[str | None, str | None]:
+    """-> (state, track) of one media_player right now; (None, None) on any error. Never raises."""
+    try:
+        if not entity or not os.environ.get("OMI_HASS_URL") or not os.environ.get("OMI_HASS_TOKEN"):
+            return None, None
+        st = _ha("GET", f"/api/states/{entity}") or {}
+        return st.get("state"), track(st)
+    except Exception:
+        return None, None
+
+
 def execute(cmd: dict) -> dict:
     """Run cmd on the active player. -> {ok, service, entity, spoken[, error]}. Never raises."""
     try:
@@ -184,6 +202,6 @@ def execute(cmd: dict) -> dict:
         svc, data, spoken = plan(cmd, player)
         _ha("POST", f"/api/services/media_player/{svc}", data)
         return {"ok": True, "service": f"media_player.{svc}", "entity": data["entity_id"], "data": data,
-                "spoken": spoken}
+                "spoken": spoken, "track_before": track(player)}
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"[:200], "spoken": "Couldn't reach the player."}

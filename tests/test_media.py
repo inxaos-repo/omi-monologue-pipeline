@@ -100,3 +100,14 @@ def test_disabled_falls_through(monkeypatch):
 def test_execute_no_config(monkeypatch):
     monkeypatch.delenv("OMI_HASS_URL", raising=False)
     assert media.execute({"cmd": "next"})["ok"] is False
+
+
+def test_track_and_now_playing(monkeypatch):
+    from omi_pipeline import media
+    assert media.track({"attributes": {"media_title": "T", "media_artist": "A"}}) == "T - A"
+    assert media.track({}) is None
+    monkeypatch.delenv("OMI_HASS_URL", raising=False)
+    assert media.now_playing("media_player.x") == (None, None)
+    monkeypatch.setenv("OMI_HASS_URL", "http://h"); monkeypatch.setenv("OMI_HASS_TOKEN", "t")
+    monkeypatch.setattr(media, "_ha", lambda m, p, b=None: {"state": "playing", "attributes": {"media_title": "X"}})
+    assert media.now_playing("media_player.x") == ("playing", "X")
