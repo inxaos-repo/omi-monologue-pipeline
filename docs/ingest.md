@@ -65,3 +65,14 @@ FAILED`, and count `omi_memory_failures_total`; gauge `omi_memory_outbox_pending
 bounded (`OMI_MEMORY_OUTBOX_MAX`, 5000): overflow moves the oldest to `memory-dead/` (kept on disk).
 Raw transcripts remain in the archive PVC chunk JSON regardless. Env: `HINDSIGHT_API_KEY`
 (required, enables), `HINDSIGHT_URL`, `OMI_MEMORY_BANK`, `OMI_MEMORY_ENABLED=0` to disable.
+
+## Short-term transcript window (Hey Bob context)
+
+`GET /v1/transcripts/recent?minutes=15[&device=D][&since=EPOCH&until=EPOCH]` with
+`Authorization: Bearer $OMI_INGEST_TOKEN` reads the per-chunk transcripts on the archive PVC
+(durable, written right after STT; no Hindsight round-trip). Returns `chunks`, joined `text`,
+`lag_s` (now minus end of the newest transcribed chunk) and `wake`: the newest "Hey Bob" in the
+window with `detected_at`, `question` (text after the phrase until an empty chunk or a gap over
+`OMI_WAKE_PAUSE_S`, 3s), `question_complete`, and `context` (everything said before it).
+Wake detection is a text match on the transcript (hey/hay/hi + bob); segments with a match are
+also tagged `wake:hey-bob` in Hindsight. The watcher re-scans pending files every 1s (was 5s).

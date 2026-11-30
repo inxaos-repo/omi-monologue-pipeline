@@ -7,6 +7,7 @@ then is atomically renamed, so the watcher only sees complete files.
 Endpoints (all POST bodies raw, `Authorization: Bearer $OMI_INGEST_TOKEN` if set):
   GET  /healthz                         -> 200 "ok"
   GET  /metrics                         -> Prometheus text format (no auth; counts only)
+  GET  /v1/transcripts/recent?minutes=15[&device=D]  recent chunk transcripts + latest Hey Bob question (recent.py)
   POST /v1/bridge-health?device=D       body = JSON health line (rssi, ram_q, spool, posts_ok, wake_*, ...)
   POST /v1/bridge-log?device=D          body = UTF-8 app log lines, appended to <intake>/../bridge-logs/D.log
   POST /v1/segments?device=D&start=EPOCH&ext=ogg
@@ -127,6 +128,15 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 self.send_header("content-length", str(len(body)))
                 self.end_headers()
                 return self.wfile.write(body)
+            if urlparse(self.path).path == "/v1/transcripts/recent":
+                if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
+                    return self._reply(401, {"error": "unauthorized"})
+                from . import recent
+                q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                try:
+                    return self._reply(200, recent.query(Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive")), q))
+                except (ValueError, OSError) as e:
+                    return self._reply(400, {"error": str(e)})
             self._reply(404, {"error": "not found"})
 
         def do_POST(self):

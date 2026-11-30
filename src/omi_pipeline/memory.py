@@ -44,6 +44,7 @@ def _iso(ts: float) -> str:
 def build_item(sess: list[dict], sid: str) -> dict:
     """One Hindsight memory item per session; per-chunk lines keep timestamps + speaker labels."""
     from .sessions import local
+    from .recent import has_wake
     lines, speakers, wake = [], set(), False
     for c in sess:
         text = (c.get("transcript") or "").strip()
@@ -51,7 +52,7 @@ def build_item(sess: list[dict], sid: str) -> dict:
             continue
         spk = c.get("speaker") or "unlabeled"
         speakers.add(spk)
-        wake = wake or bool(c.get("wake"))
+        wake = wake or bool(c.get("wake")) or has_wake(text)
         lines.append(f"[{local(c['start']).strftime('%Y-%m-%d %H:%M')}] ({spk}) {text}")
     device = sess[0].get("device", "unknown")
     start, end = sess[0]["start"], sess[-1].get("end", sess[-1]["start"])
