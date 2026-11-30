@@ -79,6 +79,13 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     return item
 
 
+def spoken_since(device: str, t: float, skip=("voice-ack",)) -> bool:
+    """True if anything (other than our own digging line) was queued for device at/after t."""
+    with _cv:
+        return any(v["device"] == device and v["queued_at"] >= t and v.get("source") not in skip
+                   for v in _items.values())
+
+
 def enqueue_test(device: str) -> dict:
     return enqueue(device, random.choice(TEST_LINES), source="test")
 

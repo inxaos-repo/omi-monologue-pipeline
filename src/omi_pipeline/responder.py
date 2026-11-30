@@ -16,8 +16,9 @@ Backends (OMI_ANSWER_BACKEND):
       the recent transcript as context. Read-only by construction.
   openclaw: POST <OMI_OPENCLAW_HOOK_URL>/hooks/agent to Bob's gateway. Needs hooks enabled in
       openclaw.json and a read-only "voice" agent (boss approval; see the plan page). The hook
-      never returns model text, so the agent speaks by calling back POST /v1/speak itself; this
-      backend returns None and only the digging line is queued here.
+      never returns model text: the agent speaks with its omi__speak MCP tool and its reply goes to
+      Telegram; this backend returns None (digging line only if nothing spoken within ACK_S).
+      Any hook error falls back to the anthropic backend.
 """
 from __future__ import annotations
 
@@ -44,6 +45,7 @@ CONFIRM_LINES = [
 
 _lock = threading.Lock()
 _done: dict[str, float] = {}       # wake key -> handled at
+MAIN_SESSION = "agent:main:telegram:direct:321403065"
 _stats = {"answered": 0, "confirmations": 0, "errors": 0, "acks": 0, "last": None}
 
 
@@ -75,24 +77,52 @@ class AnthropicAnswer:
 
 
 class OpenClawAnswer:
-    """Behind a flag: needs hooks.enabled + a read-only agent in openclaw.json (boss approval)."""
+    """One Bob voice path: POST /hooks/agent to Bob's gateway as the read-only "voice" agent.
+
+    The agent speaks by calling its omi__speak MCP tool and its normal reply (the full answer) is
+    delivered to Damon in Telegram. The hook only returns {ok, runId}, so answer() returns None
+    ("delegated"). On any hook HTTP/transport error it falls back to AnthropicAnswer."""
+
+    def __init__(self, fallback=None):
+        self.fallback = fallback or AnthropicAnswer()
+
+    def prompt(self, question: str, context: str, device: str) -> str:
+        return (f"[VOICE REQUEST, READ-ONLY] {voiceguard.READ_ONLY_SYSTEM}\n\n"
+                f"Damon asked this out loud via his Omi pendant (device {device}).\n"
+                f"Recent things he said before the question (noisy speech-to-text):\n"
+                f"{context[-3000:] or '(nothing)'}\n\nQuestion: {question}\n\n"
+                f"How to answer:\n"
+                f"1. For context, first read the recent main Telegram session with sessions_history "
+                f"(sessionKey {MAIN_SESSION}).\n"
+                f"2. Speak the answer by calling the omi__speak tool once with text = 1-2 short plain "
+                f"sentences (no markdown) and device = \"{device}\". Use the tool, never curl or HTTP.\n"
+                f"3. Your normal reply is sent to Damon in Telegram: put the full answer there.\n"
+                f"4. Never act (no changes, messages, purchases, merges, restarts). If he asked for an "
+                f"action, propose it in your reply so he can confirm it in Telegram.")
 
     def answer(self, question: str, context: str, device: str) -> str | None:
         url = os.environ["OMI_OPENCLAW_HOOK_URL"].rstrip("/") + "/hooks/agent"
-        speak_url = os.environ.get("OMI_SPEAK_CALLBACK_URL", "http://omi-ingest.omi-ingest.svc:8080")
-        msg = (f"[VOICE REQUEST, READ-ONLY] {voiceguard.READ_ONLY_SYSTEM}\n\nContext: {context[-3000:]}\n"
-               f"Question: {question}\n\nDeliver the spoken answer by POST {speak_url}/v1/speak?device={device} "
-               f"with JSON {{\"text\": \"...\"}} (bearer OMI ingest token from your environment). "
-               f"Put any longer detail in your normal reply to Damon.")
-        body = {"message": msg, "name": "Hey Bob voice", "agentId": os.environ.get("OMI_OPENCLAW_AGENT", "voice"),
-                "deliver": True, "timeoutSeconds": int(_f("OMI_ANSWER_TIMEOUT_S", "25"))}
+        body = {"message": self.prompt(question, context, device), "name": "Hey Bob voice",
+                "agentId": os.environ.get("OMI_OPENCLAW_AGENT", "voice"),
+                "sessionKey": os.environ.get("OMI_OPENCLAW_SESSION_KEY", "hook:voice:damon"),
+                "sessionMode": "persistent", "deliver": True,
+                "channel": os.environ.get("OMI_OPENCLAW_CHANNEL", "telegram"),
+                "to": os.environ.get("OMI_OPENCLAW_TO", "321403065"),
+                "timeoutSeconds": int(_f("OMI_OPENCLAW_RUN_TIMEOUT_S", "120"))}
         req = urllib.request.Request(url, json.dumps(body).encode(), {
             "Authorization": f"Bearer {os.environ['OMI_OPENCLAW_HOOK_TOKEN']}",
-            "Content-Type": "application/json", "Idempotency-Key": f"omi-{device}-{int(time.time())}"},
+            "Content-Type": "application/json", "Idempotency-Key": f"omi-{device}-{int(time.time() * 1000)}"},
             method="POST")
-        with urllib.request.urlopen(req, timeout=20) as r:
-            r.read()
-        return None  # the agent speaks via its own /v1/speak callback
+        try:
+            with urllib.request.urlopen(req, timeout=_f("OMI_OPENCLAW_HOOK_TIMEOUT_S", "10")) as r:
+                d = json.loads(r.read() or b"{}")
+            if not d.get("ok", True):
+                raise RuntimeError(f"hook not ok: {str(d.get('error'))[:120]}")
+        except Exception as e:  # HTTPError/URLError/timeouts/bad JSON -> interim direct backend
+            _stats["fallbacks"] = _stats.get("fallbacks", 0) + 1
+            _stats["last_hook_error"] = f"{type(e).__name__}: {e}"[:200]
+            return self.fallback.answer(question, context, device)
+        return None  # delegated: the agent speaks via omi__speak and replies in Telegram
 
 
 BACKENDS = {"anthropic": AnthropicAnswer, "openclaw": OpenClawAnswer}
@@ -181,7 +211,15 @@ def handle(device: str, wake: dict, be=None) -> dict:
         rec.update(kind="answer", spoken=spoken, details=details, telegram=tg)
         _stats["answered"] += 1
     else:
-        rec.update(kind="delegated")  # openclaw backend speaks via callback
+        rec.update(kind="delegated")  # openclaw backend speaks via its omi__speak tool
+        if not rec.get("ack"):
+            left = _f("OMI_ANSWER_ACK_S", "1.5") - (time.time() - t0)
+            if left > 0:
+                time.sleep(left)
+            if not speak.spoken_since(device, t0):
+                _say(device, random.choice(DIGGING), "voice-ack")
+                rec["ack"] = True
+                _stats["acks"] += 1
     _log(rec)
     _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
     return rec
