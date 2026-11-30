@@ -37,6 +37,8 @@ COUNTER_HELP = {
     "omi_diarize_input_tokens_total": "Input tokens used for speaker labeling",
     "omi_diarize_output_tokens_total": "Output tokens used for speaker labeling",
     "omi_memory_dropped_total": "Outbox overflow: oldest item moved to memory-dead/ unsent",
+    "omi_lyrics_matched_total": "Transcript chunks flagged as song lyrics of recently played music",
+    "omi_lyrics_errors_total": "Lyrics filter failures (HA poll / LRCLIB), chunks stored normally",
 }
 # bridge health fields accepted by /v1/bridge-health (all numeric)
 BRIDGE_FIELDS = ("rssi", "wifi", "ble", "ram_q", "ram_kb", "spool", "spool_free_kb",
@@ -170,7 +172,7 @@ def render(intake: Path | None = None, whisper_url: str | None = None) -> str:
     for name, help_ in COUNTER_HELP.items():
         lines += [f"# HELP {name} {help_}", f"# TYPE {name} counter"]
         series = [(k[1], v) for k, v in counters.items() if k[0] == name]
-        if not series and name not in ("omi_bridge_health_reports_total", "omi_wiki_index_failures_total"):
+        if not series and name not in ("omi_bridge_health_reports_total", "omi_wiki_index_failures_total", "omi_lyrics_errors_total"):
             series = [((), 0)]
         lines += [_fmt(name, lab, v) for lab, v in sorted(series)]
     lines += _intake_gauges(intake)

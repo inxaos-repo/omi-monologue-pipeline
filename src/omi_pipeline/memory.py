@@ -56,6 +56,11 @@ def build_item(sess: list[dict], sid: str) -> dict:
         text = (c.get("transcript") or "").strip()
         if not text:
             continue
+        if c.get("music"):  # overheard song lyrics (lyrics.py): note only, not his words
+            from .lyrics import note
+            if not (lines and lines[-1].endswith(note(c["music"]))):  # one note per song run
+                lines.append(f"[{local(c['start']).strftime('%Y-%m-%d %H:%M')}] {note(c['music'])}")
+            continue
         spk = c.get("speaker") or "unlabeled"
         speakers.add(spk)
         wake = wake or bool(c.get("wake")) or has_wake(text)
