@@ -31,7 +31,9 @@ COUNTER_HELP = {
 }
 # bridge health fields accepted by /v1/bridge-health (all numeric)
 BRIDGE_FIELDS = ("rssi", "wifi", "ble", "ram_q", "ram_kb", "spool", "spool_free_kb",
-                 "posts_ok", "posts_fail", "lost", "psram_free_kb", "uptime_s")
+                 "posts_ok", "posts_fail", "lost", "psram_free_kb", "uptime_s",
+                 # phone bridge wake-word stats (scores x1000)
+                 "wake_on", "wake_samples", "wake_det", "wake_last_milli", "wake_peak_milli")
 _NAME_RE = re.compile(r"^omi-(?P<dev>.+)-(?P<ts>\d{8}-\d{6})(?:-\d+)?\.[A-Za-z0-9]+$")
 
 
