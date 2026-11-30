@@ -486,6 +486,20 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
         if not w:
             continue
         k = w.get("_key") or _key(d, w)
+        from . import outreach
+        if w.get("followup") and outreach.owns(w["followup"].get("parent_turn_id")):
+            # Damon answering a question Bob raised (voice outreach): wait for the full answer (no
+            # digging ack), then return it to the asker instead of starting a new voice-agent turn
+            if not ready(w, cs, now):
+                continue
+            with _lock:
+                if k in _done:
+                    continue
+                _done[k] = now
+            if outreach.answer(w["followup"]["parent_turn_id"], str(w.get("question") or ""), d,
+                               w["followup"].get("score")):
+                _stats["outreach_answers"] = _stats.get("outreach_answers", 0) + 1
+            continue
         mc = media.classify(w["question"]) if media.enabled() else None
         quick = bool(mc) or short_ack(w["question"])  # never a digging line for these
         if mc and not w.get("question_complete") and ack_due(w, cs, now):
@@ -514,6 +528,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                     _stats.get("dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed", 0) + 1
                 continue
             w = {**w, "ledger": {"event_id": ev["event_id"], "reason": ev["reason"]}}
+        with _lock:
             wch = [c["name"] for c in cs if c["end"] >= w["detected_at"] - 1
                    and c["start"] <= w.get("question_end", w["detected_at"]) + 0.5]
             # dictation gate: Omi overheard Gboard dictation sent (or about to be sent) to Telegram
