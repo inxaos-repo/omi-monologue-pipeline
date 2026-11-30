@@ -44,7 +44,10 @@ def _f(name: str, default: str) -> float:
 
 
 def enabled() -> bool:
-    return os.environ.get("OMI_FOLLOWUP", "1").lower() not in ("0", "false", "no", "off")
+    if os.environ.get("OMI_FOLLOWUP", "1").lower() in ("0", "false", "no", "off"):
+        return False
+    from . import mode
+    return mode.followup_allowed()  # silent mode: window stays closed (nothing is spoken to follow up on)
 
 
 def note_reply(device: str, turn_id: str | None, text: str, source: str) -> None:

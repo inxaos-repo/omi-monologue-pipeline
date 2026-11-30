@@ -36,7 +36,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import followup, haact, ledger, media, recent, speak, voiceguard
+from . import followup, haact, ledger, media, mode, recent, speak, voiceguard
 from . import turns
 
 DIGGING = [
@@ -108,8 +108,10 @@ class OpenClawAnswer:
                 f"How to answer:\n"
                 f"1. For context, first read the recent main Telegram session with sessions_history "
                 f"(sessionKey {MAIN_SESSION}).\n"
-                f"2. Speak the answer by calling the omi__speak tool once with text = 1-2 short plain "
-                f"sentences (no markdown) and device = \"{device}\". Use the tool, never curl or HTTP.\n"
+                + (f"2. SILENT MODE is on: do NOT call omi__speak and never speak; answer in text only.\n"
+                   if not mode.speech_allowed() else
+                   f"2. Speak the answer by calling the omi__speak tool once with text = 1-2 short plain "
+                   f"sentences (no markdown) and device = \"{device}\". Use the tool, never curl or HTTP.\n") +
                 f"3. Your normal reply is sent to Damon in Telegram: put the full answer there.\n"
                 f"4. Never act (no changes, messages, purchases, merges, restarts). If he asked for an "
                 f"action, propose it in your reply so he can confirm it in Telegram.\n"
@@ -269,6 +271,14 @@ def handle(device: str, wake: dict, be=None) -> dict:
         time.sleep(hold)
     if _dictated(device, lk, rec, "before-action"):
         return rec
+    rec["mode"] = mode.current()
+    turns.annotate(device, {"mode": rec["mode"]})
+    mcmd = mode.handle_command(q, source="voice", device=device)
+    if mcmd:  # "Bob, silent mode" / "no glasses" / "what mode are you in": confirmed in Telegram only
+        rec.update(kind="mode", mode_cmd=mcmd.get("action"), mode=mcmd.get("mode", rec["mode"]))
+        _stats["mode"] = _stats.get("mode", 0) + 1
+        _log(rec)
+        return rec
     if suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
         rec.update(kind="suppressed", reason="short-ack")
         _stats["suppressed"] = _stats.get("suppressed", 0) + 1
@@ -362,6 +372,14 @@ def handle(device: str, wake: dict, be=None) -> dict:
         return rec
     elif box.get("a"):
         spoken, details = shape(box["a"])
+        if not mode.speech_allowed():  # silent: the full answer goes to the text surfaces, nothing spoken
+            from . import surfaces
+            r = surfaces.deliver(f"🎙️ {q}\n\n{spoken}" + (f"\n\n{details}" if details else ""))
+            rec.update(kind="answer", spoken=None, details=details, telegram=any(x.get("sent") for x in r),
+                       surfaces=r)
+            _stats["answered"] += 1
+            _log(rec)
+            return rec
         tg = bool(details) and voiceguard.telegram_send(f"🎙️ {q}\n\n{spoken}\n\n{details}")
         if details:
             spoken += " Details in Telegram." if tg else " There's more on the Omi page."
