@@ -3,6 +3,7 @@ import os
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -94,7 +95,8 @@ def test_metrics_and_bridge_health(data):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
-        body = json.dumps({"rssi": -61, "ram_q": 2, "spool": 0, "posts_ok": 10, "posts_fail": 1, "ble": True}).encode()
+        body = json.dumps({"rssi": -61, "ram_q": 2, "spool": 0, "posts_ok": 10, "posts_fail": 1, "ble": True,
+                           "wake_on": 1, "wake_peak_milli": 412}).encode()
         req = urllib.request.Request(base + "/v1/bridge-health?device=omi-bridge", data=body, method="POST")
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(req, timeout=5)
@@ -107,6 +109,7 @@ def test_metrics_and_bridge_health(data):
         assert st == 200
         assert 'omi_bridge_rssi{device="omi-bridge"} -61' in text
         assert 'omi_bridge_ble{device="omi-bridge"} 1' in text
+        assert 'omi_bridge_wake_peak_milli{device="omi-bridge"} 412' in text
         assert "omi_pending_queue 1" in text  # the deferred one
         assert 'omi_last_segment_timestamp_seconds{device="omi-bridge"}' in text
         assert "omi_segments_stored_total 0" in text
@@ -125,3 +128,19 @@ def test_watcher_counts(tmp_path):
     w.scan()  # first scan only records the size/mtime signature
     text = metrics.render()
     assert "omi_segments_published_total 1" in text and "omi_segments_transcribed_total 1" in text
+
+
+def test_bridge_log_upload(data):
+    intake, _ = data
+    srv = ingest.make_server(intake, "127.0.0.1", 0, token="s3cret")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        req = urllib.request.Request(base + "/v1/bridge-log?device=omi-phone", data=b"I OmiWake: hi\n", method="POST")
+        req.add_header("Authorization", "Bearer s3cret")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.status == 200
+        f = Path(intake).parent / "bridge-logs" / "omi-phone.log"
+        assert "I OmiWake: hi" in f.read_text()
+    finally:
+        srv.shutdown()

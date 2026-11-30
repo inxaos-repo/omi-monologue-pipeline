@@ -7,7 +7,8 @@ then is atomically renamed, so the watcher only sees complete files.
 Endpoints (all POST bodies raw, `Authorization: Bearer $OMI_INGEST_TOKEN` if set):
   GET  /healthz                         -> 200 "ok"
   GET  /metrics                         -> Prometheus text format (no auth; counts only)
-  POST /v1/bridge-health?device=D       body = JSON health line (rssi, ram_q, spool, posts_ok, ...)
+  POST /v1/bridge-health?device=D       body = JSON health line (rssi, ram_q, spool, posts_ok, wake_*, ...)
+  POST /v1/bridge-log?device=D          body = UTF-8 app log lines, appended to <intake>/../bridge-logs/D.log
   POST /v1/segments?device=D&start=EPOCH&ext=ogg
         body = complete audio file (ogg/opus/wav/m4a/mp3/flac/webm)
   POST /v1/frames?device=D&start=EPOCH[&format=lp16|omi-sd][&codec=21]
@@ -80,6 +81,26 @@ def store(intake: Path, data: bytes, ext: str, device: str, start: float) -> Pat
     return final
 
 
+LOG_MAX_POST = 512 * 1024
+LOG_MAX_FILE = int(os.environ.get("OMI_BRIDGE_LOG_MAX_BYTES", 8 * 1024 * 1024))
+
+
+def append_bridge_log(intake: Path, device: str, data: bytes) -> Path:
+    """Append bridge app log lines to <intake>/../bridge-logs/<device>.log (rotated once to .log.1)."""
+    d = Path(intake).parent / "bridge-logs"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{device}.log"
+    if f.exists() and f.stat().st_size + len(data) > LOG_MAX_FILE:
+        os.replace(f, d / f"{device}.log.1")
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    text = data.decode("utf-8", "replace").replace("\r", "")
+    if not text.endswith("\n"):
+        text += "\n"
+    with open(f, "a", encoding="utf-8") as fh:
+        fh.write(f"=== upload {stamp} {len(data)} bytes ===\n{text}")
+    return f
+
+
 def make_handler(intake: Path, token: str | None, whisper_url: str | None = None):
     from . import metrics
     class H(BaseHTTPRequestHandler):
@@ -136,6 +157,11 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(400, {"error": f"bad json: {e}"})
                 vals = metrics.record_bridge(device, data)
                 return self._reply(200, {"device": device, "fields": len(vals) - 1})
+            if u.path == "/v1/bridge-log":
+                if n > LOG_MAX_POST:
+                    return self._reply(413, {"error": f"log body > {LOG_MAX_POST}"})
+                f = append_bridge_log(intake, device, body)
+                return self._reply(200, {"device": device, "file": f.name, "bytes": n})
             try:
                 start = float(q.get("start", "0"))
             except ValueError:
