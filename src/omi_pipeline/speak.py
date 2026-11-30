@@ -68,6 +68,9 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
         raise ValueError("empty text")
     if len(text) > max_chars():
         raise ValueError(f"text > {max_chars()} chars")
+    from . import mode
+    if not mode.speech_allowed():
+        return _silenced(device, text, source)
     item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text,
             "voice": voice or os.environ.get("OMI_TTS_VOICE", "bob"),
             "queued_at": time.time(), "source": source}
@@ -79,6 +82,31 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     from . import turns
     turns.on_speak(device, item)
     return item
+
+
+# Silent mode: what happens to a line that would have been spoken, by source.
+#   None  -> dropped (fast-ack digging, media/approval lines: their Telegram record is sent elsewhere)
+#   True  -> routed to the output surfaces, Telegram already holds it (voice agent reply via omi__speak)
+#   False -> routed to the output surfaces including Telegram
+SILENT_ROUTE = {"api": True, "voice-answer": False, "followup": False}
+
+
+def _silenced(device: str, text: str, source: str) -> dict:
+    from . import mode, surfaces, turns
+    route = SILENT_ROUTE.get(source)
+    sent = surfaces.deliver(text, record_sent=route) if route is not None else []
+    item = {"id": None, "device": device, "text": text, "source": source, "queued_at": time.time(),
+            "suppressed": True, "mode": mode.current(), "routed": sent}
+    _silenced_log.append(item)
+    del _silenced_log[:-50]
+    try:
+        turns.annotate(device, {"silenced": source})
+    except Exception:
+        pass
+    return item
+
+
+_silenced_log: list[dict] = []
 
 
 def spoken_since(device: str, t: float, skip=("voice-ack",)) -> bool:

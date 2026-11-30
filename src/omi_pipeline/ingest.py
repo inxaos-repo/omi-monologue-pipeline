@@ -9,6 +9,7 @@ Endpoints (all POST bodies raw, `Authorization: Bearer $OMI_INGEST_TOKEN` if set
   GET  /metrics                         -> Prometheus text format (no auth; counts only)
   GET  /v1/transcripts/recent?minutes=15[&device=D]  recent chunk transcripts + latest Hey Bob question (recent.py)
   POST /v1/speak, /v1/speak/test, /v1/speak/played; GET /v1/speak/next, /v1/speak/audio  (speak.py)
+  GET/POST /v1/mode, POST /v1/mode/command, POST /v1/surface  (mode.py / surfaces.py)
   POST /v1/bridge-health?device=D       body = JSON health line (rssi, ram_q, spool, posts_ok, wake_*, ...)
   POST /v1/bridge-log?device=D          body = UTF-8 app log lines, appended to <intake>/../bridge-logs/D.log
   POST /v1/segments?device=D&start=EPOCH&ext=ogg
@@ -118,8 +119,21 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             self.send_response(code)
             self.send_header("content-type", "application/json" if not isinstance(obj, str) else "text/plain")
             self.send_header("content-length", str(len(body)))
+            self._mode_headers()
             self.end_headers()
             self.wfile.write(body)
+
+        def _mode_headers(self) -> None:
+            """Every reply carries the shared mode so the phone app's speech toggle stays in sync
+            from its /v1/speak/next long-poll (two-way sync; see mode.py)."""
+            try:
+                from . import mode
+                st = mode.state()
+                self.send_header("x-omi-mode", st["mode"])
+                self.send_header("x-omi-mode-version", str(st.get("version", 0)))
+                self.send_header("x-omi-surfaces-off", ",".join(st.get("surfaces_off") or []))
+            except Exception:
+                pass
 
         def do_GET(self):
             if urlparse(self.path).path == "/healthz":
@@ -184,6 +198,14 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(200, lyrics.matches(Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive")), hours))
                 except (ValueError, OSError) as e:
                     return self._reply(400, {"error": str(e)})
+            if urlparse(self.path).path == "/v1/mode":
+                if not self._authed():
+                    return self._reply(401, {"error": "unauthorized"})
+                from . import mode, surfaces
+                st = mode.state()
+                return self._reply(200, {**st, "modes": list(mode.MODES), "describe": mode.describe(st),
+                                         "targets": surfaces.targets(st["mode"]),
+                                         "surfaces": sorted(set(surfaces.KNOWN) | set(surfaces.REGISTRY))})
             if urlparse(self.path).path.startswith("/v1/speak"):
                 return self._speak_get()
             self._reply(404, {"error": "not found"})
@@ -205,6 +227,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 item = speak.next_item(_safe(q.get("device", ""), "bridge"), wait)
                 if not item:
                     self.send_response(204)
+                    self._mode_headers()
                     self.end_headers()
                     return None
                 return self._reply(200, speak.public(item))
@@ -285,9 +308,40 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(404, {"error": "not found"})
             except ValueError as e:
                 return self._reply(400, {"error": str(e)})
+            if item.get("suppressed"):  # silent mode: nothing spoken; text routed to surfaces
+                metrics.inc("omi_speak_silenced_total", device=device)
+                log(f"speak silenced for {device} ({item['source']}, mode {item['mode']})")
+                return self._reply(200, {"id": None, "suppressed": True, "mode": item["mode"],
+                                         "routed": item.get("routed"),
+                                         "message": "Silent mode: not spoken. Put the answer in your text reply."})
             metrics.inc("omi_speak_queued_total", device=device)
             log(f"speak queued {item['id']} for {device} ({len(item['text'])} chars, {item['source']})")
             return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"])})
+
+        def _mode_post(self, u, body: bytes):
+            """POST /v1/mode {mode, until?, minutes?, source?} (phone app toggle, main Bob, scripts);
+            POST /v1/mode/command {text, source?} (raw phrase or /mode, /surface slash command);
+            POST /v1/surface {surface, on, source?}."""
+            from . import mode, surfaces
+            try:
+                data = json.loads(body) if body.strip() else {}
+                if not isinstance(data, dict):
+                    raise ValueError("not an object")
+                src = str(data.get("source") or "api")[:32]
+                if u.path == "/v1/mode/command":
+                    r = mode.handle_command(str(data.get("text", "")), source=src)
+                    return self._reply(200 if r else 422, r or {"error": "not a mode/surface command"})
+                if u.path == "/v1/surface":
+                    return self._reply(200, surfaces.set_enabled(str(data.get("surface", "")),
+                                                                 bool(data.get("on")), src))
+                until = data.get("until")
+                if until is None and data.get("minutes"):
+                    until = time.time() + float(data["minutes"]) * 60
+                return self._reply(200, mode.set_mode(str(data.get("mode", "")), until, source=src,
+                                                      device=data.get("device"),
+                                                      notify=data.get("notify", True) is not False))
+            except (ValueError, TypeError) as e:
+                return self._reply(400, {"error": str(e)})
 
         def do_POST(self):
             u = urlparse(self.path)
@@ -331,6 +385,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                                transcript=j.get("transcript") or (ot or {}).get("transcript"),
                                session_key=j.get("session_key"))
                 return self._reply(200, r)
+            if u.path in ("/v1/mode", "/v1/mode/command", "/v1/surface"):
+                return self._mode_post(u, self.rfile.read(min(n, 4096)) if n > 0 else b"")
             if u.path.startswith("/v1/speak"):
                 if n > 16384:
                     return self._reply(413, {"error": "speak body > 16384"})
