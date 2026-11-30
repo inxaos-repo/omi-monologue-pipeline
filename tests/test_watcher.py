@@ -102,3 +102,18 @@ def test_settle_counts_from_arrival_not_recording_start(tmp_path):
     assert w.scan() == [] and w.scan() == []   # stable but only just arrived
     clock[0] += 1.5
     assert w.scan() == ["v.ogg"]
+
+
+def test_slow_tick_does_not_block_scan(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMI_TICK_MIN_S", "0")
+    import threading as th
+    gate = th.Event()
+    w = Watcher(tmp_path, lambda f: {"status": "published"}, settle=0, tick=lambda: gate.wait(5) and False)
+    w._tick()                      # starts the (blocked) tick in the background
+    mk(tmp_path, "n.ogg", age=100)
+    w.scan()
+    assert w.scan() == ["n.ogg"]   # processed while the tick is still running
+    w._tick()                      # no second overlapping tick
+    gate.set()
+    w._tick_thread.join(2)
+    assert not w._tick_thread.is_alive()

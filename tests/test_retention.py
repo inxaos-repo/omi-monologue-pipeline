@@ -75,7 +75,8 @@ def test_periodic_throttles(tmp_path):
     assert len(calls) == 2
 
 
-def test_watcher_tick_reloads_state(tmp_path):
+def test_watcher_tick_reloads_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMI_TICK_INLINE", "1")  # tick normally runs on a background thread
     f = mk(tmp_path, "a.ogg", 10)
     (tmp_path / STATE_NAME).write_text(json.dumps({"a.ogg": {"status": "published"}}))
     w = Watcher(tmp_path, lambda p: {"status": "published"},

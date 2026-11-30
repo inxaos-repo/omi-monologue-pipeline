@@ -157,18 +157,47 @@ class Watcher:
                 observer.stop()
 
     def _tick(self) -> None:
+        """Run closer/memory/retention off the scan thread. They walk the whole archive (seconds at
+        20k+ files); inline they held new chunks 3-8 s before STT (voice latency). Throttled to one
+        run per OMI_TICK_MIN_S (15 s); a run never overlaps the previous one."""
         if self.tick is None:
             return
-        # closer/memory/retention walk the whole archive (seconds at 20k+ files); throttle them so
-        # new chunks reach STT quickly instead of waiting behind a tick (OMI_TICK_MIN_S, default 15)
+        if getattr(self, "_tick_reload", False):
+            self._tick_reload = False
+            self._reload_state()
+        th = getattr(self, "_tick_thread", None)
+        if th is not None and th.is_alive():
+            return
         gap = float(os.environ.get("OMI_TICK_MIN_S", "15"))
         if gap and time.monotonic() - getattr(self, "_last_tick", float("-inf")) < gap:
             return
         self._last_tick = time.monotonic()
-        if self.tick():  # retention may have updated the state file
-            p = self.folder / STATE_NAME
-            if p.exists():
-                self.state = json.loads(p.read_text())
+
+        def run():
+            try:
+                if self.tick():  # retention may have updated the state file
+                    self._tick_reload = True
+            except Exception as e:  # never kill the watcher
+                log(f"tick failed: {type(e).__name__}: {e}")
+        if os.environ.get("OMI_TICK_INLINE") == "1":
+            run()
+            if self._tick_reload:
+                self._tick_reload = False
+                self._reload_state()
+            return
+        self._tick_thread = threading.Thread(target=run, daemon=True, name="omi-tick")
+        self._tick_thread.start()
+
+    def _reload_state(self) -> None:
+        """Take retention's state file, keeping entries this loop added for files still present."""
+        p = self.folder / STATE_NAME
+        if not p.exists():
+            return
+        disk = json.loads(p.read_text())
+        for k, v in self.state.items():
+            if k not in disk and (self.folder / k).exists():
+                disk[k] = v
+        self.state = disk
 
     def _pending(self) -> bool:
         return any(f.name not in self.state for f in self.candidates())
