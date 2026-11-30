@@ -64,7 +64,7 @@ Keep network code in `providers.py` and pure logic in `core.py` so it stays test
   must target a read-only agent) plus `voiceguard.READ_ONLY_SYSTEM`. Don't weaken the classifier:
   a false "action" costs one tap, a false "read" could cost a real side effect.
 - `responder.py`: a 1 s ticker started in `serve` finds completed wake questions (`recent.find_wake`,
-  or `OMI_WAKE_PAUSE_S` of silence), dedupes them and answers through `speak.enqueue`. Queues a
+  or no new chunk for `OMI_WAKE_QUIET_S` (4 s) after the newest chunk was transcribed, 14 s if it ends without . ? ! or with '...', hard cap `OMI_WAKE_MAX_S` 30 s; issue #49 endpointing fix), dedupes them and answers through `speak.enqueue`. Queues a
   "digging" line if nothing is back after `OMI_ANSWER_ACK_S` (1.5). Long answers become 1-2 spoken
   sentences plus "details in Telegram". Log: `GET /v1/voice/answers`.
 - Env: `OMI_ANSWER_ENABLED` (default off), `OMI_ANSWER_BACKEND` = `anthropic` (interim, uses

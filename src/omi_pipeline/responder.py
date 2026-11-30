@@ -1,8 +1,9 @@
 """Hey Bob spoken answers (issue #49). Off unless OMI_ANSWER_ENABLED=1.
 
 Flow, per device, run after every transcribed chunk and by a 1 s ticker:
-  recent.find_wake over the last few minutes -> once the question is complete (a later chunk
-  arrived, or OMI_WAKE_PAUSE_S of silence after its last chunk) and not yet answered:
+  recent.find_wake over the last few minutes -> once the question is complete (see ready():
+  an empty follow-up chunk, ~4 s quiet after the newest chunk is transcribed, or a 30 s cap)
+  and not yet answered:
   1. voiceguard.classify. "action" -> confirmation request, spoken "needs a Telegram tap", stop.
   2. "read" -> backend.answer(question, context) in a thread. If nothing is back after
      OMI_ANSWER_ACK_S (1.5 s), queue a short in-character "digging" line first.
@@ -191,12 +192,31 @@ def _key(device: str, w: dict) -> str:
 
 
 def ready(w: dict, chunks: list[dict], now: float) -> bool:
+    """Endpointing (issue #49 endpointing fix). Chunks are ~10 s and transcribed after they end, so a question
+    is done only when:
+      (a) a following chunk came back (near-)empty, music, or after a real gap (find_wake), or
+      (b) nothing new for OMI_WAKE_QUIET_S (4 s) after the newest chunk was *transcribed*
+          (its end + transcription lag); if the text looks unfinished ('...' or no . ? !) the
+          wait is a full chunk longer (OMI_WAKE_UNFINISHED_S, 14 s) for the next piece, or
+      (c) the question has run OMI_WAKE_MAX_S (30 s) of speech, or that long past detection
+          plus the transcription lag (safety net)."""
     if not w or not w.get("question"):
         return False
     if w.get("question_complete"):
         return True
-    last = max((c["end"] for c in chunks if c["start"] >= w["detected_at"] - 60), default=0)
-    return now - last > _f("OMI_WAKE_PAUSE_S", "3")
+    cap = _f("OMI_WAKE_MAX_S", "30")
+    if w.get("question_end", 0) - w["detected_at"] >= cap:
+        return True
+    recent_cs = [c for c in chunks if c["end"] >= w["detected_at"]]  # playback counts as "still streaming"
+    newest = max(recent_cs, key=lambda c: c["end"], default=None)
+    if newest is None:
+        return False
+    arrived = max(newest.get("transcribed_at") or newest["end"], newest["end"])
+    lag = max(0.0, arrived - newest["end"])
+    if now - w["detected_at"] >= cap + lag + _f("OMI_WAKE_QUIET_S", "4"):
+        return True
+    wait = _f("OMI_WAKE_UNFINISHED_S", "14") if w.get("unfinished") else _f("OMI_WAKE_QUIET_S", "4")
+    return now - arrived > wait
 
 
 def check(archive: Path, device: str | None = None, now: float | None = None, be=None) -> list[dict]:
@@ -209,7 +229,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
     devs = sorted({c["device"] for c in chunks})
     started = []
     for d in devs:
-        cs = [c for c in chunks if c["device"] == d and not c.get("bob_playback")]
+        cs = [c for c in chunks if c["device"] == d]  # find_wake skips bob-playback text itself
         w = recent.find_wake(cs)
         if not ready(w, cs, now):
             continue
