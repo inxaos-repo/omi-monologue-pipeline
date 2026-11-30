@@ -44,3 +44,12 @@ server and the transcript to the LLM, but writes nothing to the wiki or Todoist.
 
 ## Home receiver (k8s ingest + ESP32 bridges)
 ESP32-S3 BLE bridges POST Opus to the ingest service, which runs in k8s together with the watcher: [docs/ingest.md](docs/ingest.md). BLE protocol and ESP32 porting notes: [docs/omi-ble-protocol.md](docs/omi-ble-protocol.md). The bleak desk tool is documented in [docs/receiver.md](docs/receiver.md).
+
+## Voice turn latency telemetry
+
+Every "Hey Bob" turn gets one record in `<intake>/voice-turns.jsonl` (also `GET /v1/voice/turns`) with stage
+timestamps `wake_phone, chunk_sent` (phone clock), `chunk_recv, asr_start, asr_end, endpoint, action_done,
+ack_queued, speak_queued, playback_start, playback_end`, per-stage `deltas` and `from_chunk_recv` totals.
+Prometheus (`/metrics`): `omi_voice_stage_seconds{stage}` and `omi_voice_turn_seconds{until}` histograms.
+Watcher latency knobs: `OMI_WATCH_SETTLE_S` (default 1 s since a chunk *arrived*), `OMI_WATCH_RESCAN_S` (0.25 s);
+endpointing: `OMI_WAKE_QUIET_S`, `OMI_WAKE_ACK_QUIET_S`. `OMI_TURN_TIMEOUT_S` (120) closes unanswered turns.

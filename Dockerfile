@@ -20,4 +20,5 @@ WORKDIR /data
 EXPOSE 8080
 HEALTHCHECK CMD python -c "import urllib.request,os;urllib.request.urlopen(f'http://127.0.0.1:{os.environ[\"OMI_INGEST_PORT\"]}/healthz',timeout=3)"
 ENTRYPOINT ["omi-pipeline"]
-CMD ["--serve", "/data/intake", "--interval", "60", "--settle", "15"]
+# no --settle: default OMI_WATCH_SETTLE_S (1 s since arrival); was 15 s since recording start (~5 s voice lag)
+CMD ["--serve", "/data/intake", "--interval", "60"]

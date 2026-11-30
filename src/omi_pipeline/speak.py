@@ -76,6 +76,8 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
         _items[item["id"]] = item
         _queues.setdefault(device, deque()).append(item["id"])
         _cv.notify_all()
+    from . import turns
+    turns.on_speak(device, item)
     return item
 
 

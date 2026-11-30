@@ -37,6 +37,7 @@ import urllib.request
 from pathlib import Path
 
 from . import media, recent, speak, voiceguard
+from . import turns
 
 DIGGING = [
     "Hang on, digging.", "One sec, let me look.", "Give me a moment.", "Checking.",
@@ -235,14 +236,17 @@ def handle(device: str, wake: dict, be=None) -> dict:
     q = wake["question"]
     rec = {"ts": t0, "device": device, "question": q, "chunk": wake.get("chunk"),
            "detected_at": wake.get("detected_at")}
+    turns.start(device, wake, t0)
     if suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
         rec.update(kind="suppressed", reason="short-ack")
+        turns.end(device, "suppressed")
         _stats["suppressed"] = _stats.get("suppressed", 0) + 1
         _log(rec)
         return rec
     mc = wake.get("media_cmd") or (media.classify(q) if media.enabled() else None)
     if mc:  # voice media transport control: act on HA directly, no LLM round-trip
         r = media.execute(mc)
+        turns.mark(device, "action_done", kind="media")
         _say(device, r["spoken"], "voice-media")
         tg = voiceguard.telegram_send(f"🎙️ {q} -> {r.get('service') or 'media'} "
                                       f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}")
@@ -255,6 +259,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
         return rec
     if voiceguard.classify(q) == "action":
         c = voiceguard.request_confirmation(q, device, wake)
+        turns.mark(device, "action_done", kind="confirmation")
         _say(device, random.choice(CONFIRM_LINES), "voice-confirm")
         rec.update(kind="confirmation", telegram=c["telegram"], latency_s=round(time.time() - t0, 2))
         _stats["confirmations"] += 1
@@ -280,6 +285,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
     if th.is_alive():
         th.join(_f("OMI_ANSWER_TIMEOUT_S", "25") + 5)
     rec["answer_latency_s"] = round(time.time() - t0, 2)
+    turns.mark(device, "action_done", kind="agent")
     if "err" in box or (th.is_alive()):
         rec.update(kind="error", error=box.get("err", "timeout"))
         _stats["errors"] += 1
@@ -445,6 +451,7 @@ def start_ticker(archive: Path) -> None:
         while True:
             try:
                 check(archive)
+                turns.flush()
             except Exception:
                 _stats["errors"] += 1
             time.sleep(_f("OMI_ANSWER_TICK_S", "1"))

@@ -105,7 +105,8 @@ def append_bridge_log(intake: Path, device: str, data: bytes) -> Path:
 
 
 def make_handler(intake: Path, token: str | None, whisper_url: str | None = None):
-    from . import metrics
+    from . import metrics, turns
+    turns.configure(intake)
     class H(BaseHTTPRequestHandler):
         server_version = "omi-ingest/1"
 
@@ -139,10 +140,12 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(200, recent.query(Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive")), q))
                 except (ValueError, OSError) as e:
                     return self._reply(400, {"error": str(e)})
-            if urlparse(self.path).path in ("/v1/voice/answers", "/v1/voice/confirmations"):
+            if urlparse(self.path).path in ("/v1/voice/answers", "/v1/voice/confirmations", "/v1/voice/turns"):
                 if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
                     return self._reply(401, {"error": "unauthorized"})
                 from . import responder, voiceguard
+                if self.path.startswith("/v1/voice/turns"):
+                    return self._reply(200, {"turns": turns.recent()})
                 if self.path.startswith("/v1/voice/answers"):
                     return self._reply(200, {"status": responder.status(), "answers": responder.answers()})
                 return self._reply(200, {"confirmations": voiceguard.confirmations()})
@@ -236,7 +239,9 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     metrics.set_gauge(f"omi_speak_last_{k}", v, device=device)
                 metrics.inc("omi_speak_played_total", device=device)
                 from . import playback
-                playback.record(intake, device, speak.get(str(data.get("id", ""))), data)
+                w = playback.record(intake, device, speak.get(str(data.get("id", ""))), data)
+                from . import turns
+                turns.on_played(str(data.get("id", "")), (w or {}).get("start"), (w or {}).get("end"))
                 log(f"speak played on {device}: id={data.get('id')} ttfa={data.get('ttfa_ms')}ms "
                     f"played={data.get('played_ms')}ms bytes={data.get('bytes')}")
                 return self._reply(200, {"ok": True})
@@ -323,6 +328,16 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             except ValueError as e:
                 return self._reply(400, {"error": str(e)})
             metrics.inc("omi_segments_stored_total", device=device)
+            from . import turns
+
+            def _ms(k):
+                try:
+                    v = float(q.get(k, "")) / 1000
+                    return v if 1_600_000_000 < v < time.time() + 86400 else None
+                except ValueError:
+                    return None
+            turns.chunk(f.stem, device=device, chunk_recv=time.time(), chunk_sent=_ms("sent_ms"),
+                        wake_phone=_ms("wake_ms"))
             log(f"stored {f.name} ({len(body)} B, frames={frames}) from {device}")
             self._reply(201, {"file": f.name, "frames": frames, "bytes": len(body)})
 

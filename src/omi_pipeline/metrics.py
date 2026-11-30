@@ -180,6 +180,8 @@ def render(intake: Path | None = None, whisper_url: str | None = None) -> str:
             series = [((), 0)]
         lines += [_fmt(name, lab, v) for lab, v in sorted(series)]
     lines += _intake_gauges(intake)
+    from . import turns
+    lines += turns.render()
     for gname in sorted({k[0] for k in gauges}):
         lines += [f"# TYPE {gname} gauge"]
         lines += [_fmt(gname, lab, v) for (n, lab), v in sorted(gauges.items()) if n == gname]
