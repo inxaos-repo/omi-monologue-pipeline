@@ -33,7 +33,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import recent, speak, voiceguard
+from . import media, recent, speak, voiceguard
 
 DIGGING = [
     "Hang on, digging.", "One sec, let me look.", "Give me a moment.", "Checking.",
@@ -177,6 +177,19 @@ def handle(device: str, wake: dict, be=None) -> dict:
     q = wake["question"]
     rec = {"ts": t0, "device": device, "question": q, "chunk": wake.get("chunk"),
            "detected_at": wake.get("detected_at")}
+    mc = media.classify(q) if media.enabled() else None
+    if mc:  # voice media transport control: act on HA directly, no LLM round-trip
+        r = media.execute(mc)
+        _say(device, r["spoken"], "voice-media")
+        tg = voiceguard.telegram_send(f"🎙️ {q} -> {r.get('service') or 'media'} "
+                                      f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}")
+        rec.update(kind="media", media_cmd=mc, ok=r["ok"], service=r.get("service"), entity=r.get("entity"),
+                   data=r.get("data"), error=r.get("error"), spoken=r["spoken"], telegram=tg,
+                   answer_latency_s=round(time.time() - t0, 2))
+        _stats["media"] = _stats.get("media", 0) + 1
+        _log(rec)
+        _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
+        return rec
     if voiceguard.classify(q) == "action":
         c = voiceguard.request_confirmation(q, device, wake)
         _say(device, random.choice(CONFIRM_LINES), "voice-confirm")
