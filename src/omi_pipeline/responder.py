@@ -37,7 +37,7 @@ import urllib.request
 from pathlib import Path
 
 from . import media, recent, speak, voiceguard
-from . import turns
+from . import ledger, turns
 
 DIGGING = [
     "Hang on, digging.", "One sec, let me look.", "Give me a moment.", "Checking.",
@@ -239,6 +239,8 @@ def handle(device: str, wake: dict, be=None) -> dict:
     rec = {"ts": t0, "device": device, "question": q, "chunk": wake.get("chunk"),
            "detected_at": wake.get("detected_at")}
     turns.start(device, wake, t0)
+    if wake.get("ledger"):
+        rec["ledger"] = wake["ledger"]
     if suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
         rec.update(kind="suppressed", reason="short-ack")
         _stats["suppressed"] = _stats.get("suppressed", 0) + 1
@@ -249,6 +251,8 @@ def handle(device: str, wake: dict, be=None) -> dict:
         turns.mark(device, "dispatch")
         r = media.execute(mc)
         turns.mark(device, "action_done")
+        if r.get("already"):
+            ledger.already_done(wake.get("ledger"), r["already"])
         _say(device, r["spoken"], "voice-media")
         tg = voiceguard.telegram_send(f"🎙️ {q} -> {r.get('service') or 'media'} "
                                       f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}")
@@ -331,27 +335,8 @@ def suppressed(device: str, wake: dict, now: float | None = None) -> bool:
 
 
 def claim(key: str, now: float | None = None) -> bool:
-    """Cross-pod/restart idempotency: atomically create <intake>/.voice-claims/<sha1(key)>.
-    False if another pod (rolling-update overlap: both share the PVC) or an earlier run already
-    handled this wake. Errors fail open (in-memory _done still dedupes within the pod)."""
-    import hashlib
-    now = now or time.time()
-    d = Path(os.environ.get("OMI_INTAKE_DIR", "/data/intake")) / ".voice-claims"
-    try:
-        d.mkdir(parents=True, exist_ok=True)
-        fd = os.open(d / hashlib.sha1(key.encode()).hexdigest(), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(fd, f"{key}\t{now}\n".encode()); os.close(fd)
-    except FileExistsError:
-        return False
-    except OSError:
-        return True
-    try:
-        for f in d.iterdir():
-            if now - f.stat().st_mtime > 3600:
-                f.unlink(missing_ok=True)
-    except OSError:
-        pass
-    return True
+    """Cross-pod/restart idempotency (moved to the shared input ledger)."""
+    return ledger.claim(key, now)
 
 
 def _key(device: str, w: dict) -> str:
@@ -437,9 +422,12 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             if k in _done:
                 continue
             _done[k] = now
-            if not claim(k, now):
-                _stats["dup_claims"] = _stats.get("dup_claims", 0) + 1
+            ev = ledger.admit("omi-wake", d, str(w.get("question") or ""), key=k, ts=now)
+            if not ev["act"]:
+                _stats["dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed"] = \
+                    _stats.get("dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed", 0) + 1
                 continue
+            w = {**w, "ledger": {"event_id": ev["event_id"], "reason": ev["reason"]}}
             for old in [x for x, t in _done.items() if now - t > 3600]:
                 _done.pop(old, None)
             for old in [x for x, t in _acked.items() if now - t > 3600]:

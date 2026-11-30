@@ -140,10 +140,13 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(200, recent.query(Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive")), q))
                 except (ValueError, OSError) as e:
                     return self._reply(400, {"error": str(e)})
-            if urlparse(self.path).path in ("/v1/voice/answers", "/v1/voice/confirmations", "/v1/voice/turns"):
+            if urlparse(self.path).path in ("/v1/voice/answers", "/v1/voice/confirmations", "/v1/voice/turns", "/v1/ledger"):
                 if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
                     return self._reply(401, {"error": "unauthorized"})
                 from . import responder, voiceguard
+                if urlparse(self.path).path == "/v1/ledger":
+                    from . import ledger
+                    return self._reply(200, {"events": ledger.recent(int((parse_qs(urlparse(self.path).query).get("limit") or ["50"])[0]))})
                 if self.path.startswith("/v1/voice/turns"):
                     return self._reply(200, {"turns": turns.recent(int((parse_qs(urlparse(self.path).query).get("limit") or ["50"])[0]))})
                 if self.path.startswith("/v1/voice/answers"):
@@ -269,6 +272,15 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 n = int(self.headers.get("content-length", "0"))
             except ValueError:
                 return self._reply(400, {"error": "bad content-length"})
+            if u.path == "/v1/ledger/event":
+                from . import ledger
+                try:
+                    b = json.loads(self.rfile.read(min(n, 16384)) or b"{}")
+                    ev = ledger.admit(str(b.get("source") or "other"), b.get("device"), str(b.get("text") or ""),
+                                      key=b.get("key"), ts=b.get("ts"), intent=b.get("intent"))
+                except (ValueError, TypeError) as e:
+                    return self._reply(400, {"error": str(e)})
+                return self._reply(200, ev)
             if u.path.startswith("/v1/speak"):
                 if n > 16384:
                     return self._reply(413, {"error": "speak body > 16384"})

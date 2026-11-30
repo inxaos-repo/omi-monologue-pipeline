@@ -104,6 +104,8 @@ def start(device: str, wake: dict, t0: float) -> dict:
         wakes = [c["wake_phone"] for c in mine + [wc] if c.get("wake_phone")]
         if wakes:
             tr["_t"]["wake_phone"] = min(wakes)
+        if wake.get("ledger"):
+            tr["ledger"] = wake["ledger"]
         _open[device] = tr
         return tr
 
@@ -194,6 +196,8 @@ def flush(now: float | None = None) -> None:
     if now - _pruned[0] > 3600:
         _pruned[0] = now
         prune(now)
+        from . import ledger
+        ledger.prune(now)
 
 
 def prune(now: float | None = None) -> list[str]:

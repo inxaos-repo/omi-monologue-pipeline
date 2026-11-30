@@ -204,6 +204,9 @@ def execute(cmd: dict) -> dict:
         player = resolve(_ha("GET", "/api/states") or [], cmd["cmd"])
         if not player:
             return {"ok": False, "error": "no active player", "spoken": "Nothing's playing."}
+        if cmd["cmd"] == "play" and player.get("state") == "playing":  # ledger: already true -> no-op
+            return {"ok": True, "already": f"{player['entity_id']} already playing", "entity": player["entity_id"],
+                    "spoken": "It's already playing.", "track_before": track(player)}
         svc, data, spoken = plan(cmd, player)
         _ha("POST", f"/api/services/media_player/{svc}", data)
         return {"ok": True, "service": f"media_player.{svc}", "entity": data["entity_id"], "data": data,
