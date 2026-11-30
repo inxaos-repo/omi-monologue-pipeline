@@ -117,3 +117,20 @@ def test_slow_tick_does_not_block_scan(tmp_path, monkeypatch):
     gate.set()
     w._tick_thread.join(2)
     assert not w._tick_thread.is_alive()
+
+
+def test_concurrent_state_writes_do_not_crash(tmp_path):
+    import threading as th
+    from omi_pipeline.watcher import STATE_NAME, write_state
+    errs = []
+
+    def hammer():
+        try:
+            for i in range(200):
+                write_state(tmp_path / STATE_NAME, {"i": i})
+        except Exception as e:  # pragma: no cover
+            errs.append(e)
+    ts = [th.Thread(target=hammer) for _ in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errs and not list(tmp_path.glob("*.tmp"))

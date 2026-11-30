@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from .watcher import AUDIO_EXT, STATE_NAME
+from .watcher import AUDIO_EXT, STATE_NAME, write_state
 
 DEFAULT_DAYS = 7.0
 DONE = "published"
@@ -72,9 +72,7 @@ def purge(intake: Path | None, archive: Path | None, days: float,
                 s["purged"] = now()
                 changed = True
         if changed:
-            tmp = sp.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
-            tmp.replace(sp)
+            write_state(sp, state)
     if archive is not None and (intake is None or Path(archive).resolve() != Path(intake).resolve()):
         for f in _audio(Path(archive)):
             if _published_in_archive(f):

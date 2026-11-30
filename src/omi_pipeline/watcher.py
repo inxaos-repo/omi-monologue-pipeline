@@ -27,6 +27,16 @@ from pathlib import Path
 
 AUDIO_EXT = {".m4a", ".mp3", ".wav", ".opus", ".ogg", ".webm", ".flac"}
 STATE_NAME = ".omi-state.json"
+STATE_LOCK = threading.Lock()  # watcher scan and the background tick (retention) both rewrite the state
+
+
+def write_state(p: Path, state: dict) -> None:
+    """Atomic state write with a per-writer tmp name (pod + thread), so concurrent writers in this
+    process (background tick) or another pod sharing the PVC never rename each other's tmp away."""
+    tmp = p.with_name(f"{p.name}.{socket.gethostname()}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with STATE_LOCK:
+        tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+        tmp.replace(p)
 
 
 def is_transient(e: BaseException) -> bool:
@@ -68,10 +78,7 @@ class Watcher:
             self.state = json.loads(p.read_text())
 
     def save(self) -> None:
-        p = self.folder / STATE_NAME
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state, indent=2, sort_keys=True))
-        tmp.replace(p)
+        write_state(self.folder / STATE_NAME, self.state)
 
     def candidates(self) -> list[Path]:
         return sorted(f for f in self.folder.iterdir()
