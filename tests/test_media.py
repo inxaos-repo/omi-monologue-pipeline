@@ -77,6 +77,12 @@ def test_execute_and_handle(monkeypatch, tmp_path):
     monkeypatch.setenv("OMI_HASS_TOKEN", "x")
     monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path))
     monkeypatch.setattr(media, "_ha", fake_ha)
+    monkeypatch.setenv("OMI_HA_LOG", str(tmp_path / "ha.jsonl"))
+    from omi_pipeline import haact, hawire
+
+    def no_ws(*a):
+        raise hawire.WSError("test: no ws")
+    monkeypatch.setattr(haact, "_ws_call", no_ws)
     said = []
     monkeypatch.setattr(responder, "_say", lambda d, t, s: said.append((t, s)))
     monkeypatch.setattr(responder.voiceguard, "telegram_send", lambda t: True)

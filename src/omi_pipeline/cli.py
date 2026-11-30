@@ -306,6 +306,11 @@ def serve(folder: Path, args) -> None:
         review = serve_review_background(folder, Path(args.archive_dir).expanduser(), args.host, args.review_port)
     from . import responder  # Hey Bob spoken answers (#49); no-op unless OMI_ANSWER_ENABLED=1
     responder.start_ticker(Path(args.archive_dir).expanduser())
+    from . import halisten  # HA action log listener; OMI_HA_LISTEN=0 disables
+    try:
+        halisten.start()
+    except Exception as e:  # never block ingest on HA
+        print(f"[halisten] start failed: {e}", file=sys.stderr)
     try:
         watch(folder, args)
     finally:

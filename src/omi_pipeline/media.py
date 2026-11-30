@@ -196,7 +196,7 @@ def now_playing(entity: str) -> tuple[str | None, str | None]:
         return None, None
 
 
-def execute(cmd: dict) -> dict:
+def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, transcript: str | None = None) -> dict:
     """Run cmd on the active player. -> {ok, service, entity, spoken[, error]}. Never raises."""
     try:
         if not os.environ.get("OMI_HASS_URL") or not os.environ.get("OMI_HASS_TOKEN"):
@@ -208,8 +208,13 @@ def execute(cmd: dict) -> dict:
             return {"ok": True, "already": f"{player['entity_id']} already playing", "entity": player["entity_id"],
                     "spoken": "It's already playing.", "track_before": track(player)}
         svc, data, spoken = plan(cmd, player)
-        _ha("POST", f"/api/services/media_player/{svc}", data)
-        return {"ok": True, "service": f"media_player.{svc}", "entity": data["entity_id"], "data": data,
+        from . import haact  # logged + context-attributed as bob_voice_fast
+        d = {k: v for k, v in data.items() if k != "entity_id"}
+        r = haact.call("media_player", svc, d, entities=[data["entity_id"]], path="fast", device=device,
+                       turn_id=turn_id, transcript=transcript)
+        if not r.get("ok"):
+            raise RuntimeError(r.get("error") or "call failed")
+        return {"ok": True, "context_id": r.get("context_id"), "service": f"media_player.{svc}", "entity": data["entity_id"], "data": data,
                 "spoken": spoken, "track_before": track(player)}
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"[:200], "spoken": "Couldn't reach the player."}
