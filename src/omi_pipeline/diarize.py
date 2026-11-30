@@ -108,10 +108,16 @@ def anthropic(system: str, user: str, timeout: float = 120) -> dict:
 
 
 def _parse(text: str) -> dict:
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        raise ValueError("no JSON object in model reply")
-    return json.loads(m.group(0))
+    """First JSON object containing "lines" in the reply (tolerates fences and trailing prose)."""
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):
+        try:
+            obj, _ = dec.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and "lines" in obj:
+            return obj
+    raise ValueError("no JSON object with 'lines' in model reply")
 
 
 class Budget:

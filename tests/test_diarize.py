@@ -104,3 +104,8 @@ def test_disabled(tmp_path, monkeypatch):
     memory.Outbox(tmp_path).enqueue(_sess(), "s5")
     rec = json.loads((tmp_path / memory.OUTBOX / "s5.json").read_text())
     assert rec["diarize"] == "off"
+
+
+def test_parse_tolerates_trailing_text():
+    t = 'Sure:\n```json\n{"lines": [{"i": 0, "speaker": "Damon"}], "notes": "x"}\n```\n{"extra": 1}\nDone.'
+    assert diarize._parse(t)["lines"][0]["speaker"] == "Damon"
