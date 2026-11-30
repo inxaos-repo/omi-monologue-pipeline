@@ -85,7 +85,9 @@ class Watcher:
         self._seen[f.name] = sig
         if st.st_size == 0 or prev != sig:
             return False
-        return self.now() - st.st_mtime >= self.settle
+        # age since the file appeared (ctime: rename/utime in ingest), not mtime: mtime is the phone's
+        # recording *start*, so settling on it held every chunk ~settle s after arrival (voice latency).
+        return self.now() - max(st.st_ctime, st.st_mtime) >= self.settle
 
     def due(self, name: str) -> bool:
         s = self.state.get(name)
@@ -148,7 +150,7 @@ class Watcher:
                     self.scan()
                     return
                 # 1s re-scan while files are pending: stability check needs a 2nd look (low STT lag)
-                wake.wait(interval if not self._pending() else min(interval, 1))
+                wake.wait(interval if not self._pending() else min(interval, float(os.environ.get("OMI_WATCH_RESCAN_S", "0.25"))))
                 wake.clear()
         finally:
             if observer:

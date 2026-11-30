@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from . import core
@@ -58,6 +59,17 @@ def process(audio: Path, args) -> dict:
 
 
 def _transcribe(audio: Path, args) -> str:
+    from . import turns
+    turns.chunk(audio.stem, asr_start=time.time())
+    text = ""
+    try:
+        text = _transcribe_inner(audio, args)
+        return text
+    finally:
+        turns.chunk(audio.stem, chars=len((text or "").strip()), asr_end=time.time())
+
+
+def _transcribe_inner(audio: Path, args) -> str:
     log = lambda m: print(f"[omi] {m}", file=sys.stderr)
     if args.transcriber == "local":
         log(f"transcribing {audio.name} locally on CPU ({args.local_model})")
@@ -315,7 +327,8 @@ def main(argv=None) -> int:
                     help="seconds to wait before retrying after a transient (network) failure")
     ap.add_argument("--once", action="store_true", help="with --watch: single scan")
     ap.add_argument("--interval", type=int, default=30, help="with --watch: max seconds between scans")
-    ap.add_argument("--settle", type=float, default=10, help="with --watch: min file age before processing")
+    ap.add_argument("--settle", type=float, default=float(os.environ.get("OMI_WATCH_SETTLE_S", "1")),
+                    help="with --watch: min seconds since a file appeared (ctime) before processing (env OMI_WATCH_SETTLE_S)")
     ap.add_argument("--max-attempts", type=int, default=3, help="with --watch: retries per failing file")
     ap.add_argument("--dry-run", action="store_true", help="transcribe+LLM only; write nothing external")
     ap.add_argument("--test", action="store_true", help="tag wiki page 'test'")

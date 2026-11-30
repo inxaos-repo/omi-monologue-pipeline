@@ -37,6 +37,7 @@ import urllib.request
 from pathlib import Path
 
 from . import media, recent, speak, voiceguard
+from . import turns
 
 DIGGING = [
     "Hang on, digging.", "One sec, let me look.", "Give me a moment.", "Checking.",
@@ -213,6 +214,8 @@ def shape(answer: str) -> tuple[str, str | None]:
 
 
 def _log(rec: dict) -> None:
+    if rec.get("device"):
+        turns.annotate(rec["device"], rec)
     f = Path(os.environ.get("OMI_INTAKE_DIR", "/data/intake")) / "voice-answers.jsonl"
     with _lock:
         f.parent.mkdir(parents=True, exist_ok=True)
@@ -235,6 +238,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
     q = wake["question"]
     rec = {"ts": t0, "device": device, "question": q, "chunk": wake.get("chunk"),
            "detected_at": wake.get("detected_at")}
+    turns.start(device, wake, t0)
     if suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
         rec.update(kind="suppressed", reason="short-ack")
         _stats["suppressed"] = _stats.get("suppressed", 0) + 1
@@ -242,7 +246,9 @@ def handle(device: str, wake: dict, be=None) -> dict:
         return rec
     mc = wake.get("media_cmd") or (media.classify(q) if media.enabled() else None)
     if mc:  # voice media transport control: act on HA directly, no LLM round-trip
+        turns.mark(device, "dispatch")
         r = media.execute(mc)
+        turns.mark(device, "action_done")
         _say(device, r["spoken"], "voice-media")
         tg = voiceguard.telegram_send(f"🎙️ {q} -> {r.get('service') or 'media'} "
                                       f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}")
@@ -254,7 +260,9 @@ def handle(device: str, wake: dict, be=None) -> dict:
         _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
         return rec
     if voiceguard.classify(q) == "action":
+        turns.mark(device, "dispatch")
         c = voiceguard.request_confirmation(q, device, wake)
+        turns.mark(device, "action_done")
         _say(device, random.choice(CONFIRM_LINES), "voice-confirm")
         rec.update(kind="confirmation", telegram=c["telegram"], latency_s=round(time.time() - t0, 2))
         _stats["confirmations"] += 1
@@ -268,7 +276,9 @@ def handle(device: str, wake: dict, be=None) -> dict:
             box["a"] = be.answer(q, wake.get("context", ""), device)
         except Exception as e:  # never raise into the watcher
             box["err"] = f"{type(e).__name__}: {e}"[:200]
+        box["t"] = time.time()
     th = threading.Thread(target=run, daemon=True)
+    turns.mark(device, "dispatch")
     th.start()
     if wake.get("early_ack"):
         rec["ack"] = rec["early_ack"] = True  # digging line already spoken during endpointing
@@ -280,6 +290,8 @@ def handle(device: str, wake: dict, be=None) -> dict:
     if th.is_alive():
         th.join(_f("OMI_ANSWER_TIMEOUT_S", "25") + 5)
     rec["answer_latency_s"] = round(time.time() - t0, 2)
+    turns.mark(device, "agent_return", box.get("t"))
+    turns.mark(device, "action_done")
     if "err" in box or (th.is_alive()):
         rec.update(kind="error", error=box.get("err", "timeout"))
         _stats["errors"] += 1
@@ -445,6 +457,7 @@ def start_ticker(archive: Path) -> None:
         while True:
             try:
                 check(archive)
+                turns.flush()
             except Exception:
                 _stats["errors"] += 1
             time.sleep(_f("OMI_ANSWER_TICK_S", "1"))

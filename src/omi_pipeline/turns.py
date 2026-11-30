@@ -1,0 +1,292 @@
+"""Per-wake voice turn telemetry ("Hey Bob ..." -> endpoint -> dispatch -> action -> spoken reply).
+
+One JSON line per wake, keyed by ``turn_id``, appended to
+``$OMI_TELEMETRY_DIR/turns-YYYY-MM-DD.jsonl`` (default ``/data/telemetry``; kept
+``OMI_TELEMETRY_RETENTION_DAYS`` = 30 days; no audio is stored). Read back with
+``GET /v1/voice/turns?limit=N`` or ``kubectl -n omi-ingest exec deploy/omi-ingest -- sh -c 'tail -n 20 /data/telemetry/turns-$(date -u +%F).jsonl'``.
+
+``t`` holds unix epoch **milliseconds** per stage (missing = not reached / not observable):
+
+  wake_phone        phone wake-word detection (``wake_ms`` on the chunk POST, phone clock)
+  speech_end_est    estimated end of speech = phone end-of-chunk (``sent_ms``) of the last chunk with text
+  chunk_sent        phone sent that chunk (phone clock)
+  chunk_recv        server stored that chunk
+  asr_start/asr_end whisper on that chunk
+  endpoint          responder endpoint fired (command complete)
+  dispatch          path chosen (``path``: fast-media | confirmation | agent | suppressed)
+  agent_return      agent backend returned (hook accepted for openclaw = no streamed first token)
+  action_done       media service call returned / answer or delegation finished
+  ack_queued        first filler ("digging"/confirm) queued
+  speak_queued      first real reply queued for TTS (for delegated turns = agent done, via omi__speak)
+  tts_first_byte    TTS stream opened for that reply
+  playback_start/playback_end  phone-reported playback of that reply (``/v1/speak/played``)
+
+Also: ``transcript``, ``intent`` (media command), ``result``, ``errors``, ``timers`` (endpoint / settle
+values in effect), ``d_ms`` (delta from the previous present server-clock stage) and ``from_recv_ms``.
+Prometheus: ``omi_voice_stage_seconds{stage}`` and ``omi_voice_turn_seconds{until}`` histograms.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+STAGES = ("wake_phone", "speech_end_est", "chunk_sent", "chunk_recv", "asr_start", "asr_end", "endpoint",
+          "dispatch", "agent_return", "action_done", "ack_queued", "speak_queued", "tts_first_byte",
+          "playback_start", "playback_end")
+PHONE = ("wake_phone", "speech_end_est", "chunk_sent")  # phone clock: shown, not in delta histograms
+SIDE = ("ack_queued",)  # parallel branch: not a delta anchor
+BUCKETS = (0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 7.5, 10, 15, 20, 30, 60)
+ACK_SOURCES = ("voice-ack", "voice-confirm")
+TIMER_ENV = (("OMI_WAKE_QUIET_S", "4"), ("OMI_WAKE_ACK_QUIET_S", "1.5"), ("OMI_WAKE_UNFINISHED_S", "14"),
+             ("OMI_WAKE_MAX_S", "30"), ("OMI_WATCH_SETTLE_S", "1"), ("OMI_WATCH_RESCAN_S", "0.25"),
+             ("OMI_ANSWER_ACK_S", "1.5"))
+PATHS = {"media": "fast-media", "confirmation": "confirmation", "suppressed": "suppressed",
+         "answer": "agent", "delegated": "agent", "error": "agent"}
+
+_lock = threading.Lock()
+_chunks: dict[str, dict] = {}       # chunk stem -> {device, stage: epoch s, chars}
+_open: dict[str, dict] = {}         # device -> open turn
+_by_item: dict[str, dict] = {}      # speak item id -> turn (reply)
+_hist: dict[tuple[str, str], list] = {}
+_pruned = [0.0]
+
+
+def _dir() -> Path:
+    return Path(os.environ.get("OMI_TELEMETRY_DIR", "/data/telemetry"))
+
+
+def _timeout() -> float:
+    return float(os.environ.get("OMI_TURN_TIMEOUT_S", "120"))
+
+
+def configure(intake: Path | str) -> None:
+    """Default the telemetry dir to <intake parent>/telemetry (/data/telemetry in the pod)."""
+    os.environ.setdefault("OMI_TELEMETRY_DIR", str(Path(intake).resolve().parent / "telemetry"))
+
+
+def chunk(stem: str, device: str | None = None, chars: int | None = None, **stages) -> None:
+    with _lock:
+        c = _chunks.setdefault(stem, {})
+        if device:
+            c["device"] = device
+        if chars is not None:
+            c["chars"] = chars
+        c.update({k: v for k, v in stages.items() if v})
+        if len(_chunks) > 2000:
+            for k in list(_chunks)[:1000]:
+                _chunks.pop(k, None)
+
+
+def start(device: str, wake: dict, t0: float) -> dict:
+    flush()
+    with _lock:
+        if device in _open:
+            _finish_locked(_open.pop(device), "superseded")
+        wc = _chunks.get(str(wake.get("chunk") or ""), {})
+        t_from = wc.get("chunk_recv", t0 - 60)
+        mine = sorted((c for c in _chunks.values() if c.get("device") == device
+                       and t_from <= c.get("chunk_recv", 0) <= t0), key=lambda c: c.get("chunk_recv", 0))
+        spoken = [c for c in mine if c.get("chars", 1) > 0] or mine or [wc]
+        last = spoken[-1]
+        tr = {"turn_id": uuid.uuid4().hex[:16], "device": device, "chunk": wake.get("chunk"),
+              "transcript": wake.get("question"), "chunks": len(mine), "errors": [], "_t": {"endpoint": t0},
+              "timers": {k.removeprefix("OMI_").lower(): float(os.environ.get(k, d)) for k, d in TIMER_ENV}}
+        for k in ("chunk_sent", "chunk_recv", "asr_start", "asr_end"):
+            if k in last:
+                tr["_t"][k] = last[k]
+        if last.get("chunk_sent"):
+            tr["_t"]["speech_end_est"] = last["chunk_sent"]
+        wakes = [c["wake_phone"] for c in mine + [wc] if c.get("wake_phone")]
+        if wakes:
+            tr["_t"]["wake_phone"] = min(wakes)
+        _open[device] = tr
+        return tr
+
+
+def mark(device: str, stage: str, t: float | None = None) -> None:
+    with _lock:
+        tr = _open.get(device)
+        if tr is not None:
+            tr["_t"].setdefault(stage, time.time() if t is None else t)
+
+
+def annotate(device: str, rec: dict) -> None:
+    """Responder's answer record: path, intent, result and errors for the open turn."""
+    with _lock:
+        tr = _open.get(device)
+        if tr is None:
+            return
+        kind = rec.get("kind")
+        tr["kind"], tr["path"] = kind, PATHS.get(kind, kind)
+        if rec.get("media_cmd"):
+            tr["intent"] = rec["media_cmd"]
+        res = {k: rec[k] for k in ("ok", "service", "entity", "spoken", "telegram", "reason") if k in rec}
+        if res:
+            tr["result"] = res
+        if rec.get("error"):
+            tr["errors"].append(str(rec["error"])[:200])
+        if kind == "suppressed":
+            _finish_locked(_open.pop(device), "suppressed")
+
+
+def error(device: str, msg: str) -> None:
+    with _lock:
+        if device in _open:
+            _open[device]["errors"].append(str(msg)[:200])
+
+
+def on_speak(device: str, item: dict) -> None:
+    with _lock:
+        tr = _open.get(device)
+        if tr is None:
+            return
+        q = (item.get("queued_at") or time.time())
+        if (item.get("source") or "") in ACK_SOURCES:
+            tr["_t"].setdefault("ack_queued", q)
+        elif "speak_queued" not in tr["_t"]:
+            tr["_t"]["speak_queued"] = q
+            tr["speak_id"], tr["speak_source"] = item.get("id"), item.get("source")
+            _by_item[str(item.get("id"))] = tr
+
+
+def on_tts(item_id: str) -> None:
+    with _lock:
+        tr = _by_item.get(str(item_id))
+        if tr is not None:
+            tr["_t"].setdefault("tts_first_byte", time.time())
+
+
+def on_played(item_id: str, start: float | None, end: float | None) -> None:
+    with _lock:
+        tr = _by_item.pop(str(item_id), None)
+        if tr is None:
+            return
+        if start:
+            tr["_t"]["playback_start"] = start
+        if end:
+            tr["_t"]["playback_end"] = end
+        if _open.get(tr["device"]) is tr:
+            _open.pop(tr["device"])
+        if "closed" not in tr:
+            _finish_locked(tr, "played")
+
+
+def end(device: str, reason: str) -> None:
+    with _lock:
+        if device in _open:
+            _finish_locked(_open.pop(device), reason)
+
+
+def flush(now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    with _lock:
+        for dev, tr in list(_open.items()):
+            if now - tr["_t"].get("endpoint", now) > _timeout():
+                _finish_locked(_open.pop(dev), "timeout")
+        for k, tr in list(_by_item.items()):
+            if "closed" in tr:
+                _by_item.pop(k, None)
+    if now - _pruned[0] > 3600:
+        _pruned[0] = now
+        prune(now)
+
+
+def prune(now: float | None = None) -> list[str]:
+    """Delete turns-*.jsonl older than OMI_TELEMETRY_RETENTION_DAYS (30)."""
+    now = time.time() if now is None else now
+    keep = float(os.environ.get("OMI_TELEMETRY_RETENTION_DAYS", "30")) * 86400
+    out = []
+    if keep <= 0 or not _dir().is_dir():
+        return out
+    for f in _dir().glob("turns-*.jsonl"):
+        try:
+            day = datetime.strptime(f.stem[6:], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+        if now - (day + 86400) > keep:
+            f.unlink(missing_ok=True)
+            out.append(f.name)
+    return out
+
+
+def _observe(metric: str, label: str, v: float) -> None:
+    h = _hist.setdefault((metric, label), [0] * (len(BUCKETS) + 2))
+    for i, b in enumerate(BUCKETS):
+        if v <= b:
+            h[i] += 1
+    h[-2] += v
+    h[-1] += 1
+
+
+def _finish_locked(tr: dict, reason: str) -> dict:
+    tr["closed"] = reason
+    ts = tr.pop("_t")
+    tr["t"] = {s: int(round(ts[s] * 1000)) for s in STAGES if isinstance(ts.get(s), (int, float))}
+    d, prev = {}, None
+    for s in tr["t"]:
+        if s in PHONE:
+            continue
+        if prev is not None:
+            d[s] = tr["t"][s] - tr["t"][prev]
+            _observe("omi_voice_stage_seconds", s, max(d[s], 0) / 1000)
+        if s not in SIDE:
+            prev = s
+    tr["d_ms"] = d
+    anchor = tr["t"].get("chunk_recv") or tr["t"].get("endpoint")
+    tr["from_recv_ms"] = {}
+    for s in ("endpoint", "dispatch", "action_done", "ack_queued", "speak_queued", "tts_first_byte",
+              "playback_start", "playback_end"):
+        if anchor and s in tr["t"]:
+            tr["from_recv_ms"][s] = tr["t"][s] - anchor
+            _observe("omi_voice_turn_seconds", s, max(tr["from_recv_ms"][s], 0) / 1000)
+    tr["t"]["closed"] = int(time.time() * 1000)
+    try:
+        _dir().mkdir(parents=True, exist_ok=True)
+        day = datetime.fromtimestamp(tr["t"].get("endpoint", time.time() * 1000) / 1000, timezone.utc)
+        with (_dir() / f"turns-{day:%Y-%m-%d}.jsonl").open("a") as f:
+            f.write(json.dumps(tr, default=str) + "\n")
+    except OSError:
+        pass
+    return tr
+
+
+def render() -> list[str]:
+    out: list[str] = []
+    with _lock:
+        hist = {k: list(v) for k, v in _hist.items()}
+    for metric, help_, lab in (
+            ("omi_voice_stage_seconds", "Voice turn: seconds from the previous stage to this stage", "stage"),
+            ("omi_voice_turn_seconds", "Voice turn: seconds from the command's last speech chunk arriving", "until")):
+        out += [f"# HELP {metric} {help_}", f"# TYPE {metric} histogram"]
+        for (m, label), h in sorted(hist.items()):
+            if m != metric:
+                continue
+            for i, b in enumerate(BUCKETS):
+                out.append(f'{m}_bucket{{{lab}="{label}",le="{b}"}} {h[i]}')
+            out.append(f'{m}_bucket{{{lab}="{label}",le="+Inf"}} {h[-1]}')
+            out.append(f'{m}_sum{{{lab}="{label}"}} {round(h[-2], 3)}')
+            out.append(f'{m}_count{{{lab}="{label}"}} {h[-1]}')
+    return out
+
+
+def recent(limit: int = 50) -> list[dict]:
+    files = sorted(_dir().glob("turns-*.jsonl")) if _dir().is_dir() else []
+    rows: list[dict] = []
+    for f in reversed(files):
+        rows = [json.loads(x) for x in f.read_text().splitlines() if x.strip()] + rows
+        if len(rows) >= limit:
+            break
+    return rows[-limit:]
+
+
+def reset() -> None:  # tests
+    with _lock:
+        _chunks.clear()
+        _open.clear()
+        _by_item.clear()
+        _hist.clear()

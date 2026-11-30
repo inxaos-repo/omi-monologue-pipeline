@@ -17,14 +17,14 @@ def test_requires_two_stable_scans_and_skips_part(tmp_path):
     mk(tmp_path, "b.ogg.part")
     mk(tmp_path, "notes.txt")
     seen = []
-    w = Watcher(tmp_path, lambda f: seen.append(f.name) or {"status": "published"}, settle=1)
+    w = Watcher(tmp_path, lambda f: seen.append(f.name) or {"status": "published"}, settle=0)
     assert w.scan() == []          # first sighting
     assert w.scan() == ["a.ogg"]   # stable
     assert w.scan() == []          # never twice
     assert seen == ["a.ogg"]
     assert (tmp_path / STATE_NAME).exists()
     # state persists across restarts
-    w2 = Watcher(tmp_path, lambda f: seen.append(f.name) or {"status": "published"}, settle=1)
+    w2 = Watcher(tmp_path, lambda f: seen.append(f.name) or {"status": "published"}, settle=0)
     w2.scan(); w2.scan()
     assert seen == ["a.ogg"]
 
@@ -48,7 +48,7 @@ def test_retry_with_backoff_and_cap(tmp_path):
         calls.append(1)
         raise RuntimeError("whisper down")
 
-    w = Watcher(tmp_path, boom, settle=1, max_attempts=2, backoff=60, now=lambda: clock[0])
+    w = Watcher(tmp_path, boom, settle=0, max_attempts=2, backoff=60, now=lambda: clock[0])
     w.scan(); w.scan()
     assert len(calls) == 1 and w.state["d.m4a"]["status"] == "failed"
     w.scan()
@@ -72,7 +72,7 @@ def test_transient_errors_defer_without_using_attempts(tmp_path):
         calls.append(1)
         raise urllib.error.URLError(ConnectionRefusedError(111, "refused"))
 
-    w = Watcher(tmp_path, down, settle=1, max_attempts=1, defer=60, now=lambda: clock[0])
+    w = Watcher(tmp_path, down, settle=0, max_attempts=1, defer=60, now=lambda: clock[0])
     w.scan(); w.scan()
     assert w.state["e.ogg"]["status"] == "deferred" and w.state["e.ogg"].get("attempts", 0) == 0
     for _ in range(5):              # speaches down for a long time: keeps retrying, never gives up
@@ -92,3 +92,13 @@ def test_is_transient():
     assert is_transient(urllib.error.HTTPError("u", 503, "x", {}, None))
     assert not is_transient(urllib.error.HTTPError("u", 400, "x", {}, None))
     assert not is_transient(ValueError("bad json"))
+
+
+def test_settle_counts_from_arrival_not_recording_start(tmp_path):
+    # ingest sets mtime = phone recording start (10 s ago); settling must count from arrival (ctime)
+    mk(tmp_path, "v.ogg", age=10)
+    clock = [time.time()]
+    w = Watcher(tmp_path, lambda f: {"status": "published"}, settle=1, now=lambda: clock[0])
+    assert w.scan() == [] and w.scan() == []   # stable but only just arrived
+    clock[0] += 1.5
+    assert w.scan() == ["v.ogg"]
