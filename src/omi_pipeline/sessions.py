@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import threading
 import os
 import sys
 import time
@@ -192,7 +193,7 @@ class SessionCloser:
                 (self.archive / f"{Path(c['name']).stem}.result.json").write_text(json.dumps(res, indent=2))
                 if st == "published":
                     metrics.inc("omi_segments_published_total")
-            tmp = p.with_suffix(".tmp")
+            tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")  # bg tick + watcher may both write
             tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
             tmp.replace(p)
             metrics.inc("omi_sessions_published_total" if st == "published" else "omi_sessions_held_total")

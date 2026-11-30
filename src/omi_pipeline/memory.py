@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import threading
 import os
 import sys
 import time
@@ -152,7 +153,7 @@ class Outbox:
 
 
 def _write(p: Path, rec: dict) -> None:
-    tmp = p.with_suffix(".tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")  # bg tick + watcher may both write
     tmp.write_text(json.dumps(rec, indent=2))
     tmp.replace(p)
 
