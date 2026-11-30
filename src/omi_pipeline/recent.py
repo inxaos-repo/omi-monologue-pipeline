@@ -58,6 +58,17 @@ def load(archive: Path, since: float, until: float, device: str | None = None) -
     return out
 
 
+def near_empty(text: str) -> bool:
+    """A chunk with (almost) no words: the speaker has stopped."""
+    return len(re.sub(r"[^\w]", "", text or "")) < 3
+
+
+def unfinished(text: str) -> bool:
+    """Text that looks cut mid-sentence: trailing '...' or no closing . ? !"""
+    t = (text or "").strip().rstrip("\"')\u201d\u2019 ")
+    return not t or t.endswith(("...", "\u2026")) or t[-1] not in ".?!"
+
+
 def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     pause = float(os.environ.get("OMI_WAKE_PAUSE_S", "3")) if pause is None else pause
     idx = [i for i, c in enumerate(chunks) if c["wake"]]
@@ -66,21 +77,32 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     i = idx[-1]
     c = chunks[i]
     m = list(WAKE_RE.finditer(c["text"]))[-1]
-    before = [x["text"] for x in chunks[:i] if x["text"] and not x.get("music")] + [c["text"][: m.start()].strip()]
+    before = [x["text"] for x in chunks[:i] if x["text"] and not x.get("music") and not x.get("bob_playback")] + [c["text"][: m.start()].strip()]
     q = [c["text"][m.end():].strip()]
     prev_end = c["end"]
+    ended = False  # issue #49 endpointing fix: an explicit end-of-question signal was seen
     for x in chunks[i + 1:]:
+        if x.get("bob_playback"):
+            prev_end = x["end"]  # Bob's own voice is never part of the question, but not a gap
+            continue
         # before any question words, tolerate the gap after "Hey Bob." (people wait for a reply)
         gap = pause if any(q) else max(pause, float(os.environ.get("OMI_WAKE_FIRST_GAP_S", "12")))
-        if not x["text"] or x.get("music") or x["start"] - prev_end > gap:
+        if x.get("music") or x["start"] - prev_end > gap:
+            ended = True
             break
+        if near_empty(x["text"]):
+            if any(q):
+                ended = True
+                break
+            continue  # bare "Hey Bob." then a quiet chunk: still waiting for the question
         q.append(x["text"])
         prev_end = x["end"]
+    question = " ".join(t for t in q if t).strip()
     # detection time: interpolate the phrase position inside the chunk
     frac = m.start() / max(1, len(c["text"]))
     return {"detected_at": round(c["start"] + frac * (c["end"] - c["start"]), 2), "chunk": c["name"],
-            "question": " ".join(t for t in q if t).strip(),
-            "question_complete": i + len(q) < len(chunks) or not q[-1],
+            "question": question, "question_complete": ended and bool(question),
+            "question_end": prev_end, "unfinished": unfinished(question),
             "context": " ".join(t for t in before if t).strip()}
 
 

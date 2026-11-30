@@ -1,0 +1,79 @@
+"""Hey Bob endpointing over 10 s chunks (live failures 2026-11-30 11:46-11:52)."""
+from omi_pipeline import recent as R, responder
+
+T0 = 1_800_000_000.0
+LAG = 3.0  # transcription lag after a chunk ends
+
+
+def ch(i, text, lag=LAG, **kw):
+    s = T0 + 10 * i
+    return {"name": f"c{i}", "device": "d", "start": s, "end": s + 10, "text": text,
+            "transcribed_at": s + 10 + lag, "music": False, "wake": R.has_wake(text), **kw}
+
+
+def arrived(cs, now):
+    return [c for c in cs if c["transcribed_at"] <= now]
+
+
+def answer_at(cs, until=120):
+    """First tick (1 s) at which the responder would fire, and the question it would send."""
+    t = cs[0]["start"]
+    while t < T0 + until:
+        got = arrived(cs, t)
+        w = R.find_wake(got)
+        if responder.ready(w, got, t):
+            return t, w["question"]
+        t += 1
+    return None, None
+
+
+def test_dwarf_names_joined_across_chunks():
+    cs = [ch(0, "Hey, Bob, why were you just suggesting..."), ch(1, "dwarf names."), ch(2, "")]
+    t, q = answer_at(cs)
+    assert q == "why were you just suggesting... dwarf names."
+    # not mid-sentence after chunk 0: 4 s quiet after "dwarf names." is transcribed
+    assert t == T0 + 20 + LAG + 4 + 1
+
+
+def test_empty_follow_up_ends_immediately():
+    cs = [ch(0, "Hey Bob, why were you just suggesting"), ch(1, "dwarf names", lag=1), ch(2, "", lag=1)]
+    t, q = answer_at(cs)
+    assert q == "why were you just suggesting dwarf names"
+    assert t == T0 + 30 + 1
+
+
+def test_unfinished_text_waits_for_next_chunk_even_when_slow():
+    cs = [ch(0, "Hey Bob, what's the name of the"), ch(1, "guy who fixed the roof?", lag=8)]
+    t, q = answer_at(cs)
+    assert q == "what's the name of the guy who fixed the roof?"
+    assert t == T0 + 20 + 8 + 4 + 1  # quiet window after the second chunk is transcribed
+
+
+def test_finished_sentence_answers_after_quiet_window():
+    cs = [ch(0, "talking. Hey Bob, what time is it?")]
+    t, q = answer_at(cs)
+    assert q == "what time is it?"
+    assert t == T0 + 10 + LAG + 4 + 1
+
+
+def test_three_chunk_question_and_playback_excluded():
+    cs = [ch(0, "Hey Bob, can you tell me what we decided"), ch(1, "Sorry, digging.", bob_playback=True),
+          ch(2, "about the kitchen tiles yesterday?"), ch(3, "uh")]
+    t, q = answer_at(cs)
+    assert q == "can you tell me what we decided about the kitchen tiles yesterday?"
+    assert "digging" not in q
+
+
+def test_hard_cap():
+    cs = [ch(0, "Hey Bob, so")] + [ch(i, f"and then part {i}") for i in range(1, 8)]
+    t, q = answer_at(cs)
+    assert t is not None and t <= T0 + 30 + LAG + 4 + 1
+    assert "part 1" in q
+
+
+def test_unfinished_helper():
+    assert R.unfinished("why were you just suggesting...")
+    assert R.unfinished("what is the")
+    assert not R.unfinished("dwarf names.")
+    assert not R.unfinished('what time is it?"')
+    assert R.near_empty("") and R.near_empty(" uh ") and not R.near_empty("dwarf names")

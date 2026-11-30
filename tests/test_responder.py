@@ -86,8 +86,9 @@ def test_check_dedupes(tmp_path, monkeypatch):
     (arch / f"{name}.chunk.json").write_text(json.dumps(
         {"device": "devD", "start": now - 10, "end": now - 6, "transcript": "Hey Bob, what time is it?"}))
     be = Fake(0)
-    assert len(responder.check(arch, now=now, be=be)) == 1
-    assert responder.check(arch, now=now + 1, be=be) == []
+    assert responder.check(arch, now=now, be=be) == []  # just transcribed: quiet window open
+    assert len(responder.check(arch, now=now + 5, be=be)) == 1
+    assert responder.check(arch, now=now + 6, be=be) == []
 
 
 def test_disabled_by_default(tmp_path, monkeypatch):
