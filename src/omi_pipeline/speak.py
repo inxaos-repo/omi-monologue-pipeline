@@ -19,6 +19,7 @@ OMI_SPEAK_MAX_CHARS (600; Higgs max-model-len is 2048 tokens).
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import random
@@ -112,7 +113,50 @@ def open_tts(item: dict, timeout: float = 30):
                        "response_format": "pcm", "stream": True}).encode()
     req = urllib.request.Request(tts_url(), data=body, method="POST",
                                  headers={"content-type": "application/json"})
-    return urllib.request.urlopen(req, timeout=timeout)
+    return PcmStream(urllib.request.urlopen(req, timeout=timeout))
+
+
+class PcmStream:
+    """Wrap the Higgs response and yield raw PCM bytes.
+
+    With stream=true vLLM-Omni answers text/event-stream: `speech.audio.delta`
+    events whose JSON `audio` field is base64 PCM. Passing that text straight to
+    the phone plays as noise. Non-SSE responses pass through unchanged.
+    """
+
+    def __init__(self, resp):
+        self._r = resp
+        self._sse = "event-stream" in (resp.headers.get("content-type") or "")
+        self._buf = b""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self._r.close()
+
+    def read(self, n: int = 8192) -> bytes:
+        if not self._sse:
+            return self._r.read1(n) if hasattr(self._r, "read1") else self._r.read(n)
+        while True:
+            line = self._r.readline()
+            if not line:
+                return b""
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            try:
+                ev = json.loads(line[5:].strip())
+            except ValueError:
+                continue
+            if ev.get("type") == "speech.audio.delta" and ev.get("audio"):
+                pcm = self._buf + base64.b64decode(ev["audio"])
+                cut = len(pcm) - len(pcm) % 2  # keep s16 samples aligned
+                self._buf = pcm[cut:]
+                if cut:
+                    return pcm[:cut]
+            elif ev.get("type") == "speech.audio.done":
+                return b""
 
 
 def public(item: dict) -> dict:

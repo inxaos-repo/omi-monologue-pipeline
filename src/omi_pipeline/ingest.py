@@ -194,7 +194,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 n, first = 0, None
                 try:
                     with up:
-                        while chunk := up.read1(8192) if hasattr(up, "read1") else up.read(8192):
+                        while chunk := up.read(8192):
                             if first is None:
                                 first = time.time() - t0
                             self.wfile.write(chunk)
