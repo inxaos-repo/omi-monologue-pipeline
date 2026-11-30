@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import os
 import shutil
+import re
 import sys
 import time
 from pathlib import Path
@@ -67,6 +68,10 @@ def _transcribe(audio: Path, args) -> str:
         return text
     finally:
         turns.chunk(audio.stem, chars=len((text or "").strip()), asr_end=time.time())
+        if (text or "").strip():
+            from . import ledger
+            m = re.match(r"omi-(.+)-\d{8}-\d{6}", audio.stem)
+            ledger.admit("omi-segment", m.group(1) if m else None, text, key=None)
 
 
 def _transcribe_inner(audio: Path, args) -> str:

@@ -58,3 +58,13 @@ Pull: `GET /v1/voice/turns?limit=50`, or
 Prometheus `/metrics`: `omi_voice_stage_seconds{stage}`, `omi_voice_turn_seconds{until}` histograms.
 Latency knobs: `OMI_WATCH_SETTLE_S` (1 s since a chunk *arrived*), `OMI_WATCH_RESCAN_S` (0.25 s),
 `OMI_WAKE_QUIET_S`, `OMI_WAKE_ACK_QUIET_S`, `OMI_TURN_TIMEOUT_S` (120 s closes unanswered turns).
+
+## Shared input ledger
+
+Every input path asks `ledger.admit(source, device, text, key=...)` before acting (`src/omi_pipeline/ledger.py`):
+Hey Bob wakes (`omi-wake`, replaces the old per-wake claim file check), Omi segments (`omi-segment`), and other
+paths such as Telegram via `POST /v1/ledger/event {"source":"telegram","text":...}`. Decisions
+(`new | duplicate-key | duplicate | dictation | continuation | already-done`) go to
+`$OMI_TELEMETRY_DIR/ledger-YYYY-MM-DD.jsonl` (30 d) and `GET /v1/ledger?limit=N`; the wake decision is also
+in the turn record (`ledger`). Windows: `OMI_LEDGER_DUP_S` 20, `OMI_LEDGER_CONT_S` 120, `OMI_LEDGER_DICTATION_S` 300.
+Fails open on errors.

@@ -1,0 +1,13 @@
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolated_telemetry(tmp_path, monkeypatch):
+    """Turn telemetry + input ledger write to a per-test dir and start empty."""
+    from omi_pipeline import ledger, turns
+    monkeypatch.setenv("OMI_TELEMETRY_DIR", str(tmp_path / "telemetry"))
+    ledger.reset()
+    turns.reset()
+    yield
+    ledger.reset()
+    turns.reset()
