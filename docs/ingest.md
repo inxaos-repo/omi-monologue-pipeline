@@ -88,3 +88,18 @@ shows them after the session closes; the Hey Bob path is untouched). Tags: `spea
 `speaker:other`, `speaker:<name>`. Failure (no key, API error, cap, >`OMI_DIARIZE_WAIT_S`) ->
 retained unlabeled, `omi_diarize_failures_total`. Cost guards: `OMI_DIARIZE_CHUNK_TOKENS` (12000),
 `OMI_DIARIZE_MAX_INPUT_TOKENS` (60000/session), `OMI_DIARIZE_DAILY_CALLS` (200/day).
+
+## Outbound speech (Bob's voice, Higgs TTS)
+
+This is the speech OUTPUT path only (see `speak.py`). Nothing here acts on voice input. Set `OMI_TTS_URL`
+(Higgs on Ix: `http://192.168.2.25:8040/v1/audio/speech`). Optional: `OMI_TTS_MODEL`,
+`OMI_TTS_VOICE` (default `bob`), `OMI_SPEAK_TTL_S` (120), `OMI_SPEAK_MAX_CHARS` (600).
+
+- `POST /v1/speak?device=D` `{"text": "..."}`: queue an utterance for device D (202)
+- `POST /v1/speak/test?device=D`: queue a canned test line
+- `GET /v1/speak/next?device=D&wait=25`: long-poll, returns 200 with item JSON or 204
+- `GET /v1/speak/audio?id=ID`: raw PCM s16le mono 24 kHz, streamed live from Higgs
+- `POST /v1/speak/played?device=D` `{"id","ttfa_ms","played_ms","bytes"}`: phone playback report (log + gauges)
+
+The queue is in-memory and items expire after the TTL, so stale speech never plays late.
+Measured 2026-11-30: Higgs first audio byte arrives in ~0.42-0.72 s, and rendering runs at ~0.6x realtime.
