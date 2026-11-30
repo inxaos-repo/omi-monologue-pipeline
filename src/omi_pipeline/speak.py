@@ -1,0 +1,120 @@
+"""Outbound speech (Bob's voice) for phone bridges: queue -> Higgs TTS on the GPU host -> phone plays.
+
+Speech OUTPUT path only. Nothing here acts on voice input; queued utterances come only from
+authenticated callers (test trigger / future Bob reply path). See plans/one-bob-architecture.
+
+Endpoints (Bearer $OMI_INGEST_TOKEN):
+  POST /v1/speak?device=D             body JSON {"text": "...", "voice"?: "bob"} -> 202 {"id", "device", "chars"}
+  POST /v1/speak/test?device=D        queue a canned test line (body optional)  -> 202 {...}
+  GET  /v1/speak/next?device=D&wait=25  long-poll: 200 {"id","text","voice","queued_at","audio"} or 204
+  GET  /v1/speak/audio?id=ID          streams raw PCM s16le mono (X-Sample-Rate: 24000) from Higgs as it renders
+  POST /v1/speak/played?device=D      body JSON {"id","ttfa_ms","played_ms","bytes"} -> 200 (logged + metrics)
+
+The queue is in-memory (utterances are ephemeral; a pod restart drops undelivered ones) and
+items expire after OMI_SPEAK_TTL_S (default 120s) so stale speech never plays late.
+
+Env: OMI_TTS_URL (e.g. http://<ix-host>:8040/v1/audio/speech; unset -> /v1/speak* return 503),
+OMI_TTS_MODEL (bosonai/higgs-tts-3-4b), OMI_TTS_VOICE (bob), OMI_SPEAK_TTL_S (120),
+OMI_SPEAK_MAX_CHARS (600; Higgs max-model-len is 2048 tokens).
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections import deque
+
+SAMPLE_RATE = 24000
+TEST_LINES = [
+    "Testing, testing. This is Bob, coming to you live from a GPU in the basement.",
+    "Voice check. If you can hear this, the speech path works, and I'm insufferably pleased about it.",
+    "Hello, boss. This is a test of Bob's outbound voice. No actions were taken. Probably.",
+]
+
+_cv = threading.Condition()
+_queues: dict[str, deque] = {}
+_items: dict[str, dict] = {}
+
+
+def tts_url() -> str | None:
+    return os.environ.get("OMI_TTS_URL") or None
+
+
+def ttl() -> float:
+    return float(os.environ.get("OMI_SPEAK_TTL_S", "120"))
+
+
+def max_chars() -> int:
+    return int(os.environ.get("OMI_SPEAK_MAX_CHARS", "600"))
+
+
+def _expire(now: float) -> None:
+    for d, q in _queues.items():
+        while q and now - _items.get(q[0], {}).get("queued_at", 0) > ttl():
+            _items.pop(q.popleft(), None)
+    for k in [k for k, v in _items.items() if now - v["queued_at"] > ttl() + 600]:
+        _items.pop(k, None)
+
+
+def enqueue(device: str, text: str, voice: str | None = None, source: str = "api") -> dict:
+    text = " ".join((text or "").split())
+    if not text:
+        raise ValueError("empty text")
+    if len(text) > max_chars():
+        raise ValueError(f"text > {max_chars()} chars")
+    item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text,
+            "voice": voice or os.environ.get("OMI_TTS_VOICE", "bob"),
+            "queued_at": time.time(), "source": source}
+    with _cv:
+        _expire(item["queued_at"])
+        _items[item["id"]] = item
+        _queues.setdefault(device, deque()).append(item["id"])
+        _cv.notify_all()
+    return item
+
+
+def enqueue_test(device: str) -> dict:
+    return enqueue(device, random.choice(TEST_LINES), source="test")
+
+
+def next_item(device: str, wait: float) -> dict | None:
+    deadline = time.time() + max(0.0, min(wait, 55.0))
+    with _cv:
+        while True:
+            _expire(time.time())
+            q = _queues.get(device)
+            if q:
+                item = _items.get(q.popleft())
+                if item:
+                    item["delivered_at"] = time.time()
+                    return item
+                continue
+            left = deadline - time.time()
+            if left <= 0:
+                return None
+            _cv.wait(left)
+
+
+def get(item_id: str) -> dict | None:
+    with _cv:
+        return _items.get(item_id)
+
+
+def open_tts(item: dict, timeout: float = 30):
+    """Open a streaming PCM response from Higgs (OpenAI /v1/audio/speech, vLLM-Omni)."""
+    body = json.dumps({"model": os.environ.get("OMI_TTS_MODEL", "bosonai/higgs-tts-3-4b"),
+                       "input": item["text"], "voice": item["voice"],
+                       "response_format": "pcm", "stream": True}).encode()
+    req = urllib.request.Request(tts_url(), data=body, method="POST",
+                                 headers={"content-type": "application/json"})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def public(item: dict) -> dict:
+    return {k: item[k] for k in ("id", "device", "text", "voice", "queued_at", "source")} | {
+        "audio": f"/v1/speak/audio?id={item['id']}", "format": "pcm_s16le", "sample_rate": SAMPLE_RATE}

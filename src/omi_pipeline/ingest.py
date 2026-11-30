@@ -8,6 +8,7 @@ Endpoints (all POST bodies raw, `Authorization: Bearer $OMI_INGEST_TOKEN` if set
   GET  /healthz                         -> 200 "ok"
   GET  /metrics                         -> Prometheus text format (no auth; counts only)
   GET  /v1/transcripts/recent?minutes=15[&device=D]  recent chunk transcripts + latest Hey Bob question (recent.py)
+  POST /v1/speak, /v1/speak/test, /v1/speak/played; GET /v1/speak/next, /v1/speak/audio  (speak.py)
   POST /v1/bridge-health?device=D       body = JSON health line (rssi, ram_q, spool, posts_ok, wake_*, ...)
   POST /v1/bridge-log?device=D          body = UTF-8 app log lines, appended to <intake>/../bridge-logs/D.log
   POST /v1/segments?device=D&start=EPOCH&ext=ogg
@@ -34,6 +35,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -147,7 +149,100 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(200, lyrics.matches(Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive")), hours))
                 except (ValueError, OSError) as e:
                     return self._reply(400, {"error": str(e)})
+            if urlparse(self.path).path.startswith("/v1/speak"):
+                return self._speak_get()
             self._reply(404, {"error": "not found"})
+
+        def _authed(self) -> bool:
+            return not token or hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}")
+
+        def _speak_get(self):
+            from . import speak
+            if not self._authed():
+                return self._reply(401, {"error": "unauthorized"})
+            u = urlparse(self.path)
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            if u.path == "/v1/speak/next":
+                try:
+                    wait = float(q.get("wait", 25))
+                except ValueError:
+                    return self._reply(400, {"error": "bad wait"})
+                item = speak.next_item(_safe(q.get("device", ""), "bridge"), wait)
+                if not item:
+                    self.send_response(204)
+                    self.end_headers()
+                    return None
+                return self._reply(200, speak.public(item))
+            if u.path == "/v1/speak/audio":
+                item = speak.get(q.get("id", ""))
+                if not item:
+                    return self._reply(404, {"error": "unknown or expired id"})
+                if not speak.tts_url():
+                    return self._reply(503, {"error": "OMI_TTS_URL not set"})
+                t0 = time.time()
+                try:
+                    up = speak.open_tts(item)
+                except (urllib.error.URLError, OSError) as e:
+                    metrics.inc("omi_speak_tts_failures_total")
+                    log(f"speak {item['id']} TTS failed: {e}")
+                    return self._reply(502, {"error": f"tts: {e}"})
+                self.send_response(200)
+                self.send_header("content-type", "audio/L16; rate=24000; channels=1")
+                self.send_header("x-sample-rate", str(speak.SAMPLE_RATE))
+                self.send_header("x-audio-format", "pcm_s16le")
+                self.end_headers()
+                n, first = 0, None
+                try:
+                    with up:
+                        while chunk := up.read1(8192) if hasattr(up, "read1") else up.read(8192):
+                            if first is None:
+                                first = time.time() - t0
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                            n += len(chunk)
+                except (OSError, ValueError) as e:
+                    log(f"speak {item['id']} stream aborted after {n} B: {e}")
+                metrics.inc("omi_speak_rendered_total", device=item["device"])
+                log(f"speak {item['id']} rendered {n} B ({n / 2 / speak.SAMPLE_RATE:.1f}s audio) "
+                    f"tts_first_byte={int((first or 0) * 1000)}ms total={int((time.time() - t0) * 1000)}ms")
+                self.close_connection = True
+                return None
+            return self._reply(404, {"error": "not found"})
+
+        def _speak_post(self, u, q, body: bytes):
+            from . import speak
+            device = _safe(q.get("device", ""), "bridge")
+            if not speak.tts_url() and u.path != "/v1/speak/played":
+                return self._reply(503, {"error": "OMI_TTS_URL not set"})
+            try:
+                data = json.loads(body) if body.strip() else {}
+                if not isinstance(data, dict):
+                    raise ValueError("not an object")
+            except ValueError as e:
+                return self._reply(400, {"error": f"bad json: {e}"})
+            if u.path == "/v1/speak/played":
+                for k in ("ttfa_ms", "played_ms"):
+                    try:
+                        v = float(data.get(k, 0))
+                    except (TypeError, ValueError):
+                        v = 0
+                    metrics.set_gauge(f"omi_speak_last_{k}", v, device=device)
+                metrics.inc("omi_speak_played_total", device=device)
+                log(f"speak played on {device}: id={data.get('id')} ttfa={data.get('ttfa_ms')}ms "
+                    f"played={data.get('played_ms')}ms bytes={data.get('bytes')}")
+                return self._reply(200, {"ok": True})
+            try:
+                if u.path == "/v1/speak/test":
+                    item = speak.enqueue_test(device)
+                elif u.path == "/v1/speak":
+                    item = speak.enqueue(device, str(data.get("text", "")), data.get("voice"))
+                else:
+                    return self._reply(404, {"error": "not found"})
+            except ValueError as e:
+                return self._reply(400, {"error": str(e)})
+            metrics.inc("omi_speak_queued_total", device=device)
+            log(f"speak queued {item['id']} for {device} ({len(item['text'])} chars, {item['source']})")
+            return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"])})
 
         def do_POST(self):
             u = urlparse(self.path)
@@ -160,6 +255,10 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 n = int(self.headers.get("content-length", "0"))
             except ValueError:
                 return self._reply(400, {"error": "bad content-length"})
+            if u.path.startswith("/v1/speak"):
+                if n > 16384:
+                    return self._reply(413, {"error": "speak body > 16384"})
+                return self._speak_post(u, q, self.rfile.read(n) if n > 0 else b"")
             if n <= 0:
                 return self._reply(400, {"error": "empty body"})
             if n > MAX_BODY:
