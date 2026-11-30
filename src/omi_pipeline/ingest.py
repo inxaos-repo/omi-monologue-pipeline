@@ -137,6 +137,16 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(200, recent.query(Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive")), q))
                 except (ValueError, OSError) as e:
                     return self._reply(400, {"error": str(e)})
+            if urlparse(self.path).path == "/v1/lyrics/matches":
+                if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
+                    return self._reply(401, {"error": "unauthorized"})
+                from . import lyrics
+                q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                try:
+                    hours = float(q.get("hours", 24))
+                    return self._reply(200, lyrics.matches(Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive")), hours))
+                except (ValueError, OSError) as e:
+                    return self._reply(400, {"error": str(e)})
             self._reply(404, {"error": "not found"})
 
         def do_POST(self):

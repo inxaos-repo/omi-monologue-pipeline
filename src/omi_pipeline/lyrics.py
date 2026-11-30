@@ -14,6 +14,11 @@
    words). score >= OMI_LYRICS_THRESHOLD (0.6) and >= OMI_LYRICS_MIN_WORDS (4) words -> music.
    Result is stored in chunk.json as "music": {title, artist, album, player, score}.
 
+Mode (OMI_LYRICS_MODE, default "tag"): in tag mode the Hindsight doc keeps matched lines, marked
+`[lyrics-match: <title> - <artist>, score 0.94] <text>` (tags lyrics-match, track:...); "drop" swaps
+them for a `[music: ...]` note. The Hey Bob /recent path always excludes music.
+Every match is appended to <archive>/lyrics/matches.jsonl (GET /v1/lyrics/matches?hours=24).
+
 Fail open: every HA/LRCLIB/IO error is logged and the chunk is stored as normal speech.
 Disabled unless HASS_TOKEN is set (OMI_LYRICS_ENABLED=0 forces off).
 """
@@ -306,9 +311,55 @@ def tag(text: str, start: float, end: float) -> dict:
     if not m:
         return {}
     metrics.inc("omi_lyrics_matched_total")
+    log_match(m, text, start)
     log(f"chunk matched lyrics of {m['title']} - {m['artist']} (score {m['score']}, {m['player']})")
     return {"music": m}
 
 
 def note(m: dict) -> str:
     return f"[music: {m.get('title', '?')} - {m.get('artist', '?')}]"
+
+
+def mode() -> str:
+    return "drop" if os.environ.get("OMI_LYRICS_MODE", "tag").strip().lower() == "drop" else "tag"
+
+
+def marker(m: dict) -> str:
+    return f"[lyrics-match: {m.get('title', '?')} - {m.get('artist', '?')}, score {m.get('score', 0)}]"
+
+
+def track_tag(m: dict) -> str:
+    return f"track:{m.get('title', '?')} - {m.get('artist', '?')}"
+
+
+def _matches_path() -> Path | None:
+    return None if _root is None else _root / "matches.jsonl"
+
+
+def log_match(m: dict, text: str, start: float) -> None:
+    """Review aid: one JSON line per match. Never raises."""
+    try:
+        rec = {"ts": start, "time": dt.datetime.fromtimestamp(start, dt.timezone.utc).isoformat(),
+               "logged_at": time.time(), "title": m.get("title"), "artist": m.get("artist"),
+               "player": m.get("player"), "score": m.get("score"), "mode": mode(),
+               "text": text[:300]}
+        with _lock, open(_matches_path(), "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except Exception as e:
+        log(f"!!! could not log match: {type(e).__name__}: {e}")
+
+
+def matches(archive: Path, hours: float = 24, now: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    p = Path(archive) / "lyrics" / "matches.jsonl"
+    cut = now - hours * 3600
+    out = []
+    if p.exists():
+        for line in p.read_text().splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("ts", 0) >= cut:
+                out.append(r)
+    return {"hours": hours, "mode": mode(), "count": len(out), "matches": out}

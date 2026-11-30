@@ -68,6 +68,7 @@ def test_memory_and_recent_exclude_music(tmp_path, monkeypatch):
     sess = [{"start": T0, "end": T0 + 10, "transcript": "hey bob what time is it", "device": "d"},
             {"start": T0 + 10, "end": T0 + 20, "transcript": "caught in a landslide", "music": mus, "device": "d"},
             {"start": T0 + 20, "end": T0 + 30, "transcript": "open your eyes", "music": mus, "device": "d"}]
+    monkeypatch.setenv("OMI_LYRICS_MODE", "drop")
     content = M.build_item(sess, "s1")["item"]["content"]
     assert "landslide" not in content and content.count("[music: Bohemian Rhapsody - Queen]") == 1
 
@@ -89,8 +90,9 @@ def test_recent_flags_music_and_skips_it_for_wake(tmp_path):
     assert "real life" not in w["context"] and "4000" in w["context"]
 
 
-def test_diarize_apply_keeps_music_note():
+def test_diarize_apply_keeps_music_note(monkeypatch):
     from omi_pipeline import diarize
+    monkeypatch.setenv("OMI_LYRICS_MODE", "drop")
     mus = {"title": "Bohemian Rhapsody", "artist": "Queen", "score": 0.9}
     sess = [{"start": T0, "end": T0 + 10, "transcript": "turn it up", "device": "d"},
             {"start": T0 + 10, "end": T0 + 20, "transcript": "caught in a landslide", "music": mus, "device": "d"}]
@@ -98,3 +100,52 @@ def test_diarize_apply_keeps_music_note():
     assert all("landslide" not in ln["text"] for ln in rec.get("lines", []))
     out = diarize.apply(rec, {"labels": [{"speaker": "damon", "confidence": 0.9}] * len(rec.get("lines", []))})
     assert "[music: Bohemian Rhapsody - Queen]" in out["item"]["content"] and "landslide" not in out["item"]["content"]
+
+
+MUS = {"title": "Bohemian Rhapsody", "artist": "Queen", "score": 0.94}
+
+
+def test_tag_mode_default_keeps_marked_lines(monkeypatch):
+    monkeypatch.delenv("OMI_LYRICS_MODE", raising=False)
+    sess = [{"start": T0, "end": T0 + 10, "transcript": "turn it up", "device": "d"},
+            {"start": T0 + 10, "end": T0 + 20, "transcript": "caught in a landslide hey bob", "music": MUS, "device": "d"}]
+    rec = M.build_item(sess, "s1")
+    item = rec["item"]
+    assert "[lyrics-match: Bohemian Rhapsody - Queen, score 0.94] caught in a landslide" in item["content"]
+    assert item["content"].startswith(M.LYRICS_PREAMBLE)
+    assert "lyrics-match" in item["tags"] and "track:Bohemian Rhapsody - Queen" in item["tags"]
+    assert "wake:hey-bob" not in item["tags"]  # lyric lines never trigger the wake tag
+    assert rec["lines"][1]["music"] == MUS
+
+
+def test_tag_mode_diarize_sends_marker_and_keeps_it(monkeypatch):
+    from omi_pipeline import diarize
+    monkeypatch.delenv("OMI_LYRICS_MODE", raising=False)
+    sess = [{"start": T0, "end": T0 + 10, "transcript": "turn it up", "device": "d"},
+            {"start": T0 + 10, "end": T0 + 20, "transcript": "caught in a landslide", "music": MUS, "device": "d"}]
+    rec = M.build_item(sess, "s1")
+    seen = {}
+
+    def call(sysmsg, user):
+        seen["sys"], seen["user"] = sysmsg, user
+        return {"content": [{"type": "text", "text": '{"lines":[{"i":0,"speaker":"Damon","confidence":0.9},'
+                             '{"i":1,"speaker":"music","confidence":0.8}]}'}], "usage": {}}
+    res = diarize.label(rec["lines"], call=call)
+    assert "[lyrics-match: Bohemian Rhapsody] caught in a landslide" in seen["user"]
+    assert "lyrics-match" in seen["sys"]
+    out = diarize.apply(rec, res)
+    c = out["item"]["content"]
+    assert c.startswith(M.LYRICS_PREAMBLE)
+    assert "(music) [lyrics-match: Bohemian Rhapsody - Queen, score 0.94] caught in a landslide" in c
+    assert "speaker:music" not in out["item"]["tags"] and "lyrics-match" in out["item"]["tags"]
+
+
+def test_matches_log_and_query(tmp_path, monkeypatch):
+    setup(tmp_path, monkeypatch)
+    L.record([{"entity_id": "media_player.k", "state": "playing",
+               "attributes": {"media_title": "Bohemian Rhapsody", "media_artist": "Queen"}}], now=T0)
+    assert L.tag("caught in a landslide no escape from reality", T0 + 30, T0 + 40)
+    r = L.matches(tmp_path, 24, now=T0 + 60)
+    assert r["count"] == 1 and r["matches"][0]["title"] == "Bohemian Rhapsody"
+    assert "landslide" in r["matches"][0]["text"] and r["mode"] == "tag"
+    assert L.matches(tmp_path, 24, now=T0 + 90000)["count"] == 0
