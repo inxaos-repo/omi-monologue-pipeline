@@ -52,3 +52,16 @@ Example:
   - A Service on port 8080 that the ESP32 bridges on the IoT VLAN can reach. Options: a LoadBalancer IP (MetalLB) on the LAN, or an ingress with TLS, but a plain-HTTP LB IP is simpler for ESP32. Firewall: IoT VLAN → that IP:8080 only.
   - Egress from the pod to the GPU host `<ix-host>:8001` (speaches), `<wiki-host>`, `api.anthropic.com` and `api.todoist.com`.
 - **Ghcr pull:** the package must be public, or the cluster needs an imagePullSecret.
+
+## Transcripts -> Hindsight memory (bank `bob`)
+
+When a session closes (before wiki publish, so a held/failed publish never blocks it) the closer
+queues one memory item in `<archive>/memory-outbox/<sid>.json`. A watcher tick retains it via
+`POST /v1/default/banks/bob/memories` (document_id `omi:<sid>`, idempotent) and moves it to
+`memory-sent/`. Tags: `source:omi`, `channel:omi-pendant`, `device:<id>`, `speaker:<label>`
+(`unlabeled` until diarization is wired), `wake:hey-bob` when a chunk carries a detection.
+Failures back off exponentially (cap `OMI_MEMORY_MAX_BACKOFF`, 1800s), log `!!! HINDSIGHT RETAIN
+FAILED`, and count `omi_memory_failures_total`; gauge `omi_memory_outbox_pending`. The outbox is
+bounded (`OMI_MEMORY_OUTBOX_MAX`, 5000): overflow moves the oldest to `memory-dead/` (kept on disk).
+Raw transcripts remain in the archive PVC chunk JSON regardless. Env: `HINDSIGHT_API_KEY`
+(required, enables), `HINDSIGHT_URL`, `OMI_MEMORY_BANK`, `OMI_MEMORY_ENABLED=0` to disable.
