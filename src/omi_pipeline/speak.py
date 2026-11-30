@@ -106,11 +106,39 @@ def get(item_id: str) -> dict | None:
         return _items.get(item_id)
 
 
+def sampling() -> dict:
+    """Higgs sampling knobs so it reads the text verbatim instead of ad-libbing.
+
+    vLLM-Omni's /v1/audio/speech takes a top-level `seed` and passes `extra_params` through to the
+    sampler. Env: OMI_TTS_TEMPERATURE (default 0.3), OMI_TTS_TOP_P (0.8), OMI_TTS_TOP_K (30),
+    OMI_TTS_SEED (1234; "" = server default). Set a knob to "" to omit it.
+    """
+    extra, out = {}, {}
+    for env, key, default, cast in (("OMI_TTS_TEMPERATURE", "temperature", "0.3", float),
+                                    ("OMI_TTS_TOP_P", "top_p", "0.8", float),
+                                    ("OMI_TTS_TOP_K", "top_k", "30", int)):
+        v = os.environ.get(env, default).strip()
+        if v:
+            try:
+                extra[key] = cast(v)
+            except ValueError:
+                pass
+    seed = os.environ.get("OMI_TTS_SEED", "1234").strip()
+    if seed:
+        try:
+            out["seed"] = int(seed)
+        except ValueError:
+            pass
+    if extra:
+        out["extra_params"] = extra
+    return out
+
+
 def open_tts(item: dict, timeout: float = 30):
     """Open a streaming PCM response from Higgs (OpenAI /v1/audio/speech, vLLM-Omni)."""
     body = json.dumps({"model": os.environ.get("OMI_TTS_MODEL", "bosonai/higgs-tts-3-4b"),
                        "input": item["text"], "voice": item["voice"],
-                       "response_format": "pcm", "stream": True}).encode()
+                       "response_format": "pcm", "stream": True, **sampling()}).encode()
     req = urllib.request.Request(tts_url(), data=body, method="POST",
                                  headers={"content-type": "application/json"})
     return PcmStream(urllib.request.urlopen(req, timeout=timeout))

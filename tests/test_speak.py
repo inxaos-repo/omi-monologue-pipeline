@@ -71,6 +71,7 @@ def test_speak_roundtrip(env):
     assert st == 200 and len(audio) == 3 * 4800 and h["x-sample-rate"] == "24000"
     req = FakeHiggs.seen[-1]
     assert req["stream"] is True and req["response_format"] == "pcm" and req["voice"] == "bob"
+    assert req["seed"] == 1234 and req["extra_params"] == {"temperature": 0.3, "top_p": 0.8, "top_k": 30}
     st, _, _ = _req(f"{env}/v1/speak/played?device=pixel", "POST", {"id": item_id, "ttfa_ms": 400, "played_ms": 900})
     assert st == 200
     st, _, _ = _req(f"{env}/v1/speak/next?device=pixel&wait=0")
@@ -112,3 +113,22 @@ def test_pcm_stream_decodes_sse():
         while c := s.read(8192):
             out += c
     assert out == pcm
+
+
+def test_sampling_env(monkeypatch):
+    monkeypatch.setenv("OMI_TTS_TEMPERATURE", "0.1")
+    monkeypatch.setenv("OMI_TTS_TOP_P", "")
+    monkeypatch.setenv("OMI_TTS_TOP_K", "junk")
+    monkeypatch.setenv("OMI_TTS_SEED", "")
+    assert speak.sampling() == {"extra_params": {"temperature": 0.1}}
+
+
+def test_played_records_window(env, tmp_path):
+    from omi_pipeline import playback
+    st, body, _ = _req(f"{env}/v1/speak?device=pixel", "POST", {"text": "Hello boss"})
+    item_id = json.loads(body)["id"]
+    st, _, _ = _req(f"{env}/v1/speak/played?device=pixel", "POST",
+                    {"id": item_id, "ttfa_ms": 400, "played_ms": 900, "started_at_ms": 1800000000000, "audio_ms": 2000})
+    assert st == 200
+    ws = playback.overlapping(tmp_path, "pixel", 1800000000.0, 1800000001.0)
+    assert ws and ws[0]["text"] == "Hello boss" and ws[0]["end"] == 1800000002.0
