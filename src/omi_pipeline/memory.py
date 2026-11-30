@@ -11,6 +11,7 @@ retry forever; they are logged loudly and counted in metrics. The outbox is boun
 (still on disk, plus the chunk.json transcripts stay in the archive), so nothing is deleted.
 
 Disabled unless HINDSIGHT_API_KEY is set (OMI_MEMORY_ENABLED=0 forces off).
+Speaker labels: see diarize.py (Sonnet, text-only; failure -> unlabeled).
 Tags: source:omi, channel:omi-pendant, device:<id>, speaker:<label>, wake:hey-bob (if detected).
 """
 from __future__ import annotations
@@ -41,11 +42,16 @@ def _iso(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _diarize_on() -> bool:
+    from . import diarize
+    return diarize.enabled()
+
+
 def build_item(sess: list[dict], sid: str) -> dict:
     """One Hindsight memory item per session; per-chunk lines keep timestamps + speaker labels."""
     from .sessions import local
     from .recent import has_wake
-    lines, speakers, wake = [], set(), False
+    lines, raw, speakers, wake = [], [], set(), False
     for c in sess:
         text = (c.get("transcript") or "").strip()
         if not text:
@@ -53,7 +59,10 @@ def build_item(sess: list[dict], sid: str) -> dict:
         spk = c.get("speaker") or "unlabeled"
         speakers.add(spk)
         wake = wake or bool(c.get("wake")) or has_wake(text)
-        lines.append(f"[{local(c['start']).strftime('%Y-%m-%d %H:%M')}] ({spk}) {text}")
+        ts = local(c['start']).strftime('%Y-%m-%d %H:%M')
+        lines.append(f"[{ts}] ({spk}) {text}")
+        raw.append({"ts": ts, "t": local(c['start']).strftime('%H:%M:%S'), "chunk": c.get("name"),
+                    "text": text})
     device = sess[0].get("device", "unknown")
     start, end = sess[0]["start"], sess[-1].get("end", sess[-1]["start"])
     tags = ["source:omi", "channel:omi-pendant", f"device:{device}"]
@@ -73,6 +82,8 @@ def build_item(sess: list[dict], sid: str) -> dict:
                          "speakers": ",".join(sorted(speakers)),
                          "chunks": str(len(sess)), "wake_word": "1" if wake else "0"},
         },
+        "lines": raw,
+        "diarize": "pending" if _diarize_on() else "off",
         "attempts": 0,
         "next_try": 0.0,
         "queued_at": time.time(),
@@ -135,6 +146,7 @@ class Sender:
         self.box = Outbox(archive)
         self.send, self.now, self.batch = send, now, batch
         self.max_backoff = float(os.environ.get("OMI_MEMORY_MAX_BACKOFF", "1800"))
+        self.diarize_wait = float(os.environ.get("OMI_DIARIZE_WAIT_S", "600"))
 
     def __call__(self) -> bool:
         from . import metrics
@@ -146,6 +158,12 @@ class Sender:
                 rec = json.loads(p.read_text())
                 if rec.get("next_try", 0) > self.now():
                     continue
+                if rec.get("diarize") == "pending":
+                    if self.now() - rec.get("queued_at", 0) < self.diarize_wait:
+                        continue  # give the Diarizer thread time to label it
+                    metrics.inc("omi_diarize_failures_total")
+                    log(f"!!! {rec['id']}: diarization not done after {self.diarize_wait:.0f}s; "
+                        "retaining UNLABELED")
                 try:
                     self.send([rec["item"]])
                 except Exception as e:

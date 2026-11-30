@@ -76,3 +76,15 @@ window with `detected_at`, `question` (text after the phrase until an empty chun
 `OMI_WAKE_PAUSE_S`, 3s), `question_complete`, and `context` (everything said before it).
 Wake detection is a text match on the transcript (hey/hay/hi + bob); segments with a match are
 also tagged `wake:hey-bob` in Hindsight. The watcher re-scans pending files every 1s (was 5s).
+
+## Speaker labels (Sonnet, text-only)
+
+At session close the Hindsight outbox item is labeled by `diarize.Diarizer` (background thread,
+Anthropic Messages API, `OMI_DIARIZE_MODEL`, default `claude-sonnet-5-5`). This is text-only
+inference, not acoustic diarization: one dominant speaker per ~10 s line (`Damon` = wearer,
+`Speaker A/B` or a clearly established name) plus a confidence. Labels are persisted in
+`<archive>/<sid>.speakers.json` and in each `*.chunk.json` (`speaker`, so `/v1/transcripts/recent`
+shows them after the session closes; the Hey Bob path is untouched). Tags: `speaker:damon`,
+`speaker:other`, `speaker:<name>`. Failure (no key, API error, cap, >`OMI_DIARIZE_WAIT_S`) ->
+retained unlabeled, `omi_diarize_failures_total`. Cost guards: `OMI_DIARIZE_CHUNK_TOKENS` (12000),
+`OMI_DIARIZE_MAX_INPUT_TOKENS` (60000/session), `OMI_DIARIZE_DAILY_CALLS` (200/day).

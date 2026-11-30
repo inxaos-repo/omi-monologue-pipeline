@@ -247,6 +247,14 @@ def watch(folder: Path, args) -> None:
         if M.enabled():
             closer.memory = M.Outbox(archive)
             sender = M.Sender(archive)
+            from . import diarize as DZ
+            if DZ.enabled():
+                DZ.Diarizer(archive).start()
+                print("[omi-diarize] speaker labeling via "
+                      f"{os.environ.get('OMI_DIARIZE_MODEL', 'claude-sonnet-5-5')} (text-only) enabled"
+                      + ("" if os.environ.get("ANTHROPIC_API_KEY") else
+                         " BUT ANTHROPIC_API_KEY MISSING: sessions will be retained unlabeled"),
+                      file=sys.stderr)
             tick = lambda: bool(closer()) | bool(sender()) | bool(retention())
             print("[omi-memory] transcripts -> Hindsight bank "
                   f"{os.environ.get('OMI_MEMORY_BANK', 'bob')} enabled", file=sys.stderr)
