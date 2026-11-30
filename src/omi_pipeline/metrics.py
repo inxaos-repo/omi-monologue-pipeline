@@ -31,6 +31,11 @@ COUNTER_HELP = {
     "omi_memory_enqueued_total": "Closed sessions queued for Hindsight memory",
     "omi_memory_sent_total": "Sessions retained in Hindsight",
     "omi_memory_failures_total": "Failed Hindsight retain attempts (retried with backoff)",
+    "omi_diarize_calls_total": "Anthropic API calls made for speaker labeling",
+    "omi_diarize_sessions_total": "Sessions speaker-labeled by the LLM (text-only)",
+    "omi_diarize_failures_total": "Sessions retained UNLABELED because diarization failed/timed out",
+    "omi_diarize_input_tokens_total": "Input tokens used for speaker labeling",
+    "omi_diarize_output_tokens_total": "Output tokens used for speaker labeling",
     "omi_memory_dropped_total": "Outbox overflow: oldest item moved to memory-dead/ unsent",
 }
 # bridge health fields accepted by /v1/bridge-health (all numeric)

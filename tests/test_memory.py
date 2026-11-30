@@ -7,6 +7,7 @@ from omi_pipeline import memory as M, metrics
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
+    monkeypatch.setenv("OMI_DIARIZE_ENABLED", "0")
     monkeypatch.setenv("OMI_TZ", "America/Los_Angeles")
     monkeypatch.setenv("HINDSIGHT_API_KEY", "x")
     metrics.reset()
