@@ -23,7 +23,8 @@ PREFERRED = "media_player.spotify_damon"
 _FILLER = (r"(?:please|ok(?:ay)?|hey|yo|bob|can you|could you|would you|will you|just|now|and|go ahead and"
            r"|thanks|thank you)")
 _OBJ = (r"(?:the|this|that|it|a|one|music|song|track|tune|spotify|playback|audio|sound|volume|"
-        r"some|me|please|for me|now|again|back|thanks|thank you|current|player)")
+        r"some|me|please|for me|now|again|back|thanks|thank you|current|player|my|your|our|on|in|to|speaker|speakers|sonos|tv|phone|youtube|radio|podcast|"
+        r"playlist|album|stuff|whatever|tunes|songs|for a sec|for a second|a sec|a second|real quick)")
 # Each command is the transport verb plus only filler/object words, nothing else -> tight match.
 _COMMANDS: list[tuple[str, re.Pattern]] = [
     ("next", re.compile(r"^(?:skip|next|next (?:song|track|one)|skip ahead|skip forward)$")),
@@ -123,9 +124,13 @@ def classify(text: str) -> dict | None:
             return {"cmd": "volume_set", "level": n}
     core = _strip(t)
     # 'turn it up' -> 'turn up' after object strip; 'turn the music down' likewise
-    for cmd, rx in _COMMANDS:
-        if rx.match(core):
-            return {"cmd": cmd}
+    # 2nd pass: drop every object/app/device word too ('pause the music' -> 'pause')
+    bare = " ".join(w for w in core.split() if (w == "back" or not re.fullmatch(_OBJ, w))
+                    and w not in ("song", "track", "music", "playback", "playing"))
+    for cand in dict.fromkeys((core, bare)):
+        for cmd, rx in _COMMANDS:
+            if cand and rx.match(cand):
+                return {"cmd": cmd}
     return None
 
 

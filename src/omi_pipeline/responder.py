@@ -318,6 +318,30 @@ def suppressed(device: str, wake: dict, now: float | None = None) -> bool:
     return last > 0 and ref - last <= win
 
 
+def claim(key: str, now: float | None = None) -> bool:
+    """Cross-pod/restart idempotency: atomically create <intake>/.voice-claims/<sha1(key)>.
+    False if another pod (rolling-update overlap: both share the PVC) or an earlier run already
+    handled this wake. Errors fail open (in-memory _done still dedupes within the pod)."""
+    import hashlib
+    now = now or time.time()
+    d = Path(os.environ.get("OMI_INTAKE_DIR", "/data/intake")) / ".voice-claims"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        fd = os.open(d / hashlib.sha1(key.encode()).hexdigest(), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, f"{key}\t{now}\n".encode()); os.close(fd)
+    except FileExistsError:
+        return False
+    except OSError:
+        return True
+    try:
+        for f in d.iterdir():
+            if now - f.stat().st_mtime > 3600:
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True
+
+
 def _key(device: str, w: dict) -> str:
     return f"{device}:{w.get('chunk')}:{w.get('detected_at')}"
 
@@ -401,6 +425,9 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             if k in _done:
                 continue
             _done[k] = now
+            if not claim(k, now):
+                _stats["dup_claims"] = _stats.get("dup_claims", 0) + 1
+                continue
             for old in [x for x, t in _done.items() if now - t > 3600]:
                 _done.pop(old, None)
             for old in [x for x, t in _acked.items() if now - t > 3600]:
