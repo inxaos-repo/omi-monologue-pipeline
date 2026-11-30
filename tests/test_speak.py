@@ -93,3 +93,22 @@ def test_expiry(monkeypatch):
     import time
     time.sleep(0.01)
     assert speak.next_item("exp", 0) is None
+
+
+def test_pcm_stream_decodes_sse():
+    import base64, io
+    from omi_pipeline import speak
+
+    pcm = bytes(range(10))
+    sse = (b"event: speech.audio.delta\ndata: " + json.dumps({"type": "speech.audio.delta", "audio": base64.b64encode(pcm[:5]).decode()}).encode()
+           + b"\n\nevent: speech.audio.delta\ndata: " + json.dumps({"type": "speech.audio.delta", "audio": base64.b64encode(pcm[5:]).decode()}).encode()
+           + b"\n\nevent: speech.audio.done\ndata: {\"type\":\"speech.audio.done\"}\n\n")
+
+    class R(io.BytesIO):
+        headers = {"content-type": "text/event-stream; charset=utf-8"}
+
+    out = b""
+    with speak.PcmStream(R(sse)) as s:
+        while c := s.read(8192):
+            out += c
+    assert out == pcm
