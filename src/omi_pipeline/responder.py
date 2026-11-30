@@ -9,6 +9,9 @@ Flow, per device, run after every transcribed chunk and by a 1 s ticker:
      OMI_ANSWER_ACK_S (1.5 s), queue a short in-character "digging" line first.
    Early ack: while the endpoint window is still open, once the newest user chunk has been quiet for
    OMI_WAKE_ACK_QUIET_S (1.5 s) after transcription, ONE digging line is queued right away (check/ack_due).
+  Media commands (media.classify) never get a digging line and run at the 1.5 s quiet gap; short
+  acks ("Yep.") within OMI_ACK_SUPPRESS_S (8 s) of Bob speaking / a media action are suppressed.
+  Backend prompts carry the last 5 min of media actions framed as Bob's own (media_context).
   3. speak.enqueue(device, spoken). Long answers are cut to 1-2 sentences plus "details in
      Telegram" (full text sent to Damon when OMI_TELEGRAM_BOT_TOKEN is set, always kept in
      <intake>/voice-answers.jsonl and GET /v1/voice/answers).
@@ -48,6 +51,10 @@ CONFIRM_LINES = [
 _lock = threading.Lock()
 _done: dict[str, float] = {}       # wake key -> handled at
 _acked: dict[str, float] = {}      # wake key -> early digging ack spoken at (one per wake)
+_ACK_RE = re.compile(r"^(?:yep|yup|yes|yeah|yea|ya|ok|okay|k|cool|nice|great|good|perfect|sure|right|"
+                     r"alright|all right|thanks|thank you|thank you bob|thanks bob|cheers|got it|"
+                     r"gotcha|awesome|sweet|nope|no|nah|mhm|uh huh|ok thanks|okay thanks|"
+                     r"ok cool|okay cool|yep thanks|great thanks|perfect thanks|that's it|thats it)$")
 MAIN_SESSION = "agent:main:telegram:direct:321403065"
 _stats = {"answered": 0, "confirmations": 0, "errors": 0, "acks": 0, "last": None}
 
@@ -67,7 +74,8 @@ class AnthropicAnswer:
         model = os.environ.get("OMI_ANSWER_MODEL") or os.environ.get("OMI_ANTHROPIC_MODEL", "claude-sonnet-5-5")
         now = time.strftime("%A %Y-%m-%d %H:%M %Z", time.localtime())
         user = (f"Local time: {now}.\nRecent things Damon said before the question (may be noisy "
-                f"speech-to-text):\n{context[-3000:] or '(nothing)'}\n\nQuestion: {question}")
+                f"speech-to-text):\n{context[-3000:] or '(nothing)'}\n\n"
+                + (f"{mc}\n\n" if (mc := media_context(device)) else "") + f"Question: {question}")
         body = {"model": model, "max_tokens": int(_f("OMI_ANSWER_MAX_TOKENS", "500")),
                 "system": voiceguard.READ_ONLY_SYSTEM,
                 "messages": [{"role": "user", "content": user}]}  # no "tools": read-only by construction
@@ -93,7 +101,9 @@ class OpenClawAnswer:
         return (f"[VOICE REQUEST, READ-ONLY] {voiceguard.READ_ONLY_SYSTEM}\n\n"
                 f"Damon asked this out loud via his Omi pendant (device {device}).\n"
                 f"Recent things he said before the question (noisy speech-to-text):\n"
-                f"{context[-3000:] or '(nothing)'}\n\nQuestion: {question}\n\n"
+                f"{context[-3000:] or '(nothing)'}\n\n"
+                + (f"{mc}\n\n" if (mc := media_context(device)) else "") +
+                f"Question: {question}\n\n"
                 f"How to answer:\n"
                 f"1. For context, first read the recent main Telegram session with sessions_history "
                 f"(sessionKey {MAIN_SESSION}).\n"
@@ -133,6 +143,54 @@ BACKENDS = {"anthropic": AnthropicAnswer, "openclaw": OpenClawAnswer}
 
 def backend():
     return BACKENDS[os.environ.get("OMI_ANSWER_BACKEND", "anthropic")]()
+
+
+def short_ack(text: str) -> bool:
+    """'Yep.' / 'ok thanks' / 'got it': <= 3 words, no question mark, from the ack vocabulary."""
+    if not text or "?" in text:
+        return False
+    t = " ".join(re.sub(r"[^a-z' ]+", " ", text.lower().replace("’", "'")).split())
+    t = re.sub(r"^(?:hey |hi |ok |okay )?bob\b ?", "", t).strip() or t
+    return bool(t) and len(t.split()) <= 3 and bool(_ACK_RE.match(t))
+
+
+def media_recent(device: str | None = None, now: float | None = None) -> list[dict]:
+    """Media actions from voice-answers.jsonl in the last OMI_MEDIA_CONTEXT_S (300 s)."""
+    now = now or time.time()
+    win = _f("OMI_MEDIA_CONTEXT_S", "300")
+    try:
+        recs = answers(200)
+    except Exception:
+        return []
+    return [r for r in recs if r.get("kind") == "media" and now - (r.get("ts") or 0) <= win
+            and (device is None or r.get("device") == device)]
+
+
+def media_context(device: str | None = None, now: float | None = None, live: bool = True) -> str:
+    """Framing + recent media actions for the backend prompt ('' when none)."""
+    now = now or time.time()
+    recs = media_recent(device, now)
+    if not recs:
+        return ""
+    lines = []
+    for r in recs[-5:]:
+        cmd = (r.get("media_cmd") or {}).get("cmd") or r.get("service") or "media"
+        ago = int(now - r["ts"])
+        s = f"- {ago}s ago Damon said \"{r.get('question')}\" -> you ran {cmd}"
+        s += f" ({r['service']})" if r.get("service") else ""
+        s += f" on {r.get('entity')}" if r.get("entity") else ""
+        s += ": ok" if r.get("ok") else f": FAILED ({r.get('error')})"
+        if r.get("track_before"):
+            s += f"; was playing {r['track_before']}"
+        lines.append(s)
+    last = next((r for r in reversed(recs) if r.get("ok") and r.get("entity")), None)
+    if live and last:
+        st, tr = media.now_playing(last["entity"])
+        if st or tr:
+            lines.append(f"- right now {last['entity']} is {st or 'unknown'}" + (f", playing {tr}" if tr else ""))
+    return ("Recent playback commands. These were YOUR actions (Bob's own voice media control in the "
+            "Omi pipeline): answer in first person, e.g. 'I skipped it, now playing X'. Never say you "
+            "don't control media or can't tell whether it happened; use these records.\n" + "\n".join(lines))
 
 
 # ---------------------------------------------------------------- shaping
@@ -177,14 +235,19 @@ def handle(device: str, wake: dict, be=None) -> dict:
     q = wake["question"]
     rec = {"ts": t0, "device": device, "question": q, "chunk": wake.get("chunk"),
            "detected_at": wake.get("detected_at")}
-    mc = media.classify(q) if media.enabled() else None
+    if suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
+        rec.update(kind="suppressed", reason="short-ack")
+        _stats["suppressed"] = _stats.get("suppressed", 0) + 1
+        _log(rec)
+        return rec
+    mc = wake.get("media_cmd") or (media.classify(q) if media.enabled() else None)
     if mc:  # voice media transport control: act on HA directly, no LLM round-trip
         r = media.execute(mc)
         _say(device, r["spoken"], "voice-media")
         tg = voiceguard.telegram_send(f"🎙️ {q} -> {r.get('service') or 'media'} "
                                       f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}")
         rec.update(kind="media", media_cmd=mc, ok=r["ok"], service=r.get("service"), entity=r.get("entity"),
-                   data=r.get("data"), error=r.get("error"), spoken=r["spoken"], telegram=tg,
+                   data=r.get("data"), track_before=r.get("track_before"), error=r.get("error"), spoken=r["spoken"], telegram=tg,
                    answer_latency_s=round(time.time() - t0, 2))
         _stats["media"] = _stats.get("media", 0) + 1
         _log(rec)
@@ -242,6 +305,17 @@ def handle(device: str, wake: dict, be=None) -> dict:
     _log(rec)
     _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
     return rec
+
+
+def suppressed(device: str, wake: dict, now: float | None = None) -> bool:
+    """Short acknowledgement within OMI_ACK_SUPPRESS_S (8 s) after Bob spoke or a media action."""
+    if not short_ack(wake.get("question", "")):
+        return False
+    win = _f("OMI_ACK_SUPPRESS_S", "8")
+    ref = wake.get("detected_at") or now or time.time()
+    last = speak.last_spoken(device)
+    last = max([last] + [r["ts"] + (r.get("answer_latency_s") or 0) for r in media_recent(device, now)])
+    return last > 0 and ref - last <= win
 
 
 def _key(device: str, w: dict) -> str:
@@ -305,8 +379,14 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
         if not w:
             continue
         k = _key(d, w)
-        if not ready(w, cs, now):
-            if ack_due(w, cs, now):
+        mc = media.classify(w["question"]) if media.enabled() else None
+        quick = bool(mc) or short_ack(w["question"])  # never a digging line for these
+        if mc and not w.get("question_complete") and ack_due(w, cs, now):
+            w = {**w, "media_cmd": mc}  # media command: act at the 1.5 s quiet gap, not the full endpoint
+        elif short_ack(w["question"]) and suppressed(d, w, now) and ack_due(w, cs, now):
+            pass  # handle() logs it as suppressed without waiting for the endpoint
+        elif not ready(w, cs, now):
+            if not quick and ack_due(w, cs, now):
                 with _lock:
                     first = k not in _acked and k not in _done
                     if first:

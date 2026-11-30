@@ -215,3 +215,85 @@ def test_no_early_ack_when_endpoint_already_done(tmp_path, monkeypatch):
     time.sleep(0.3)
     assert [i["source"] for i in _drain(dev)] == ["voice-answer"]
     assert responder.check(arch, now=now + 6, be=Fake(0)) == [] and _drain(dev) == []
+
+
+# ---------------------------------------------------------------- voice media UX (2026-11-30)
+@pytest.mark.parametrize("t", ["Yep.", "ok", "Yeah", "Thanks!", "got it", "Okay, thanks.", "thank you Bob"])
+def test_short_ack_yes(t):
+    assert responder.short_ack(t)
+
+
+@pytest.mark.parametrize("t", ["Yep?", "yeah what time is it", "ok skip the next one too", "what", "", "skip"])
+def test_short_ack_no(t):
+    assert not responder.short_ack(t)
+
+
+class FakeMedia:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, cmd):
+        self.calls.append(cmd)
+        return {"ok": True, "service": "media_player.media_next_track", "entity": "media_player.spotify_damon",
+                "data": {}, "spoken": "Skipped.", "track_before": "Song A - Band"}
+
+
+def test_media_no_ack_and_fast(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMI_ANSWER_ENABLED", "1")
+    fm = FakeMedia(); monkeypatch.setattr(responder.media, "execute", fm)
+    arch = tmp_path / "archive"; arch.mkdir()
+    dev = "devM"; _drain(dev)
+    now = time.time()
+    _chunk(arch, dev, now, "Hey Bob, skip?", 0)
+    be = Fake(0)
+    assert responder.check(arch, now=now + 0.5, be=be) == [] and _drain(dev) == []
+    assert len(responder.check(arch, now=now + 2, be=be)) == 1  # at the 1.5 s gap, before the 4 s endpoint
+    time.sleep(0.3)
+    assert [i["source"] for i in _drain(dev)] == ["voice-media"]  # no digging line
+    assert be.calls == 0 and len(fm.calls) == 1
+    r = responder.answers()[-1]
+    assert r["kind"] == "media" and r["track_before"] == "Song A - Band" and not r.get("ack")
+
+
+def test_yep_after_media_suppressed(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMI_ANSWER_ENABLED", "1")
+    monkeypatch.setattr(responder.media, "execute", FakeMedia())
+    arch = tmp_path / "archive"; arch.mkdir()
+    dev = "devY"; _drain(dev)
+    now = time.time()
+    responder.handle(dev, {"question": "skip", "chunk": "c1", "detected_at": now - 3})
+    _drain(dev)
+    _chunk(arch, dev, now, "Hey Bob, yep.", 0)
+    be = Fake(0)
+    assert responder.check(arch, now=now + 0.5, be=be) == [] and _drain(dev) == []
+    assert len(responder.check(arch, now=now + 2, be=be)) == 1
+    time.sleep(0.3)
+    assert _drain(dev) == [] and be.calls == 0
+    assert responder.answers()[-1]["kind"] == "suppressed"
+
+
+def test_yep_long_after_is_not_suppressed(monkeypatch):
+    dev = "devZ"; _drain(dev)
+    assert not responder.suppressed(dev, {"question": "Yep.", "detected_at": time.time()})
+    speak.enqueue(dev, "Skipped.", source="voice-media")
+    assert responder.suppressed(dev, {"question": "Yep.", "detected_at": time.time() + 2})
+    assert not responder.suppressed(dev, {"question": "Yep.", "detected_at": time.time() + 20})
+    assert not responder.suppressed(dev, {"question": "what's playing", "detected_at": time.time() + 2})
+
+
+def test_media_context_in_hook_prompt(monkeypatch):
+    monkeypatch.setattr(responder.media, "execute", FakeMedia())
+    monkeypatch.setattr(responder.media, "now_playing", lambda e: ("playing", "Song B - Band"))
+    dev = "devP"
+    responder.handle(dev, {"question": "skip", "chunk": "c2", "detected_at": time.time()})
+    _drain(dev)
+    p = responder.OpenClawAnswer().prompt("did that skip work", "", dev)
+    assert "YOUR actions" in p and "first person" in p and "media_next_track" in p
+    assert "Song A - Band" in p and "Song B - Band" in p
+    assert "media_context" not in p and "Recent playback" not in responder.OpenClawAnswer().prompt("q", "", "other")
+
+
+def test_media_context_window(monkeypatch):
+    monkeypatch.setattr(responder.media, "now_playing", lambda e: (None, None))
+    responder._log({"ts": time.time() - 600, "device": "d", "kind": "media", "question": "skip", "ok": True})
+    assert responder.media_context("d") == ""

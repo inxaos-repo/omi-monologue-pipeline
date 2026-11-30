@@ -86,6 +86,13 @@ def spoken_since(device: str, t: float, skip=("voice-ack",)) -> bool:
                    for v in _items.values())
 
 
+def last_spoken(device: str, skip=("voice-ack",)) -> float:
+    """queued_at of the newest Bob line for device (0 if none), digging lines excluded."""
+    with _cv:
+        return max((v["queued_at"] for v in _items.values()
+                    if v["device"] == device and v.get("source") not in skip), default=0.0)
+
+
 def enqueue_test(device: str) -> dict:
     return enqueue(device, random.choice(TEST_LINES), source="test")
 
