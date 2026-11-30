@@ -139,6 +139,13 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(200, recent.query(Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive")), q))
                 except (ValueError, OSError) as e:
                     return self._reply(400, {"error": str(e)})
+            if urlparse(self.path).path in ("/v1/voice/answers", "/v1/voice/confirmations"):
+                if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
+                    return self._reply(401, {"error": "unauthorized"})
+                from . import responder, voiceguard
+                if self.path.startswith("/v1/voice/answers"):
+                    return self._reply(200, {"status": responder.status(), "answers": responder.answers()})
+                return self._reply(200, {"confirmations": voiceguard.confirmations()})
             if urlparse(self.path).path == "/v1/lyrics/matches":
                 if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
                     return self._reply(401, {"error": "unauthorized"})

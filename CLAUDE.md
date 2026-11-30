@@ -53,6 +53,24 @@ uvx ruff check .                # optional; no linter is enforced in CI yet
 ```
 Keep network code in `providers.py` and pure logic in `core.py` so it stays testable.
 
+## Hey Bob answers / voice is read-only (#48, #49)
+
+- **Voice is read-only.** "Hey Bob" can be spoofed, so a voice question may only produce a read-only
+  answer. `voiceguard.classify` runs server-side before any answer backend. Anything that looks like
+  a write, delete, spend or external send is never passed to a backend. It is recorded in
+  `<intake>/voice-confirmations.jsonl` (`GET /v1/voice/confirmations`), sent to Damon (321403065, hard-coded)
+  by Telegram when `OMI_TELEGRAM_BOT_TOKEN` is set, and Bob only says it needs a Telegram confirmation.
+  The backends also get no write tools (the direct Anthropic call has no `tools`; the gateway path
+  must target a read-only agent) plus `voiceguard.READ_ONLY_SYSTEM`. Don't weaken the classifier:
+  a false "action" costs one tap, a false "read" could cost a real side effect.
+- `responder.py`: a 1 s ticker started in `serve` finds completed wake questions (`recent.find_wake`,
+  or `OMI_WAKE_PAUSE_S` of silence), dedupes them and answers through `speak.enqueue`. Queues a
+  "digging" line if nothing is back after `OMI_ANSWER_ACK_S` (1.5). Long answers become 1-2 spoken
+  sentences plus "details in Telegram". Log: `GET /v1/voice/answers`.
+- Env: `OMI_ANSWER_ENABLED` (default off), `OMI_ANSWER_BACKEND` = `anthropic` (interim, uses
+  `ANTHROPIC_API_KEY`, `OMI_ANSWER_MODEL`) | `openclaw` (gateway `/hooks/agent`, needs
+  `OMI_OPENCLAW_HOOK_URL`/`_TOKEN`/`_AGENT` and gateway config that boss has to approve).
+
 ## Rules
 - **Branch + PR only** (`bob/*`). Never push to `main`.
 - Run `--dry-run` before any real run on new audio/changes.
