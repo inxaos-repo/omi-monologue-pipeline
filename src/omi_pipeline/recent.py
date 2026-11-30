@@ -66,7 +66,9 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     q = [c["text"][m.end():].strip()]
     prev_end = c["end"]
     for x in chunks[i + 1:]:
-        if not x["text"] or x["start"] - prev_end > pause:
+        # before any question words, tolerate the gap after "Hey Bob." (people wait for a reply)
+        gap = pause if any(q) else max(pause, float(os.environ.get("OMI_WAKE_FIRST_GAP_S", "12")))
+        if not x["text"] or x["start"] - prev_end > gap:
             break
         q.append(x["text"])
         prev_end = x["end"]
