@@ -287,6 +287,8 @@ def serve(folder: Path, args) -> None:
     if args.review_port > 0:
         from .review import serve_review_background
         review = serve_review_background(folder, Path(args.archive_dir).expanduser(), args.host, args.review_port)
+    from . import responder  # Hey Bob spoken answers (#49); no-op unless OMI_ANSWER_ENABLED=1
+    responder.start_ticker(Path(args.archive_dir).expanduser())
     try:
         watch(folder, args)
     finally:
