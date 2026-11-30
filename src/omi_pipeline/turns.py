@@ -81,6 +81,8 @@ def chunk(stem: str, device: str | None = None, chars: int | None = None, **stag
             for k in list(_chunks)[:1000]:
                 _chunks.pop(k, None)
 
+_note: list = []
+
 
 def start(device: str, wake: dict, t0: float) -> dict:
     flush()
@@ -106,6 +108,16 @@ def start(device: str, wake: dict, t0: float) -> dict:
             tr["_t"]["wake_phone"] = min(wakes)
         if wake.get("ledger"):
             tr["ledger"] = wake["ledger"]
+        fu = wake.get("followup")
+        if fu:
+            tr["parent_turn_id"] = fu.get("parent_turn_id")
+            tr["conversation_id"] = fu.get("conversation_id") or fu.get("parent_turn_id")
+            tr["followup_depth"] = fu.get("depth", 1)
+            tr["followup"] = {k: fu[k] for k in ("score", "start_delta_s", "features") if k in fu}
+            if fu.get("playback_end"):
+                tr["followup"]["accept_after_playback_ms"] = int((t0 - fu["playback_end"]) * 1000)
+        else:
+            tr["conversation_id"] = tr["turn_id"]
         _open[device] = tr
         return tr
 
@@ -154,6 +166,10 @@ def on_speak(device: str, item: dict) -> None:
             tr["_t"]["speak_queued"] = q
             tr["speak_id"], tr["speak_source"] = item.get("id"), item.get("source")
             _by_item[str(item.get("id"))] = tr
+            _note.append((device, tr["turn_id"], item.get("text") or "", item.get("source") or ""))
+    while _note:
+        from . import followup
+        followup.note_reply(*_note.pop())
 
 
 def on_tts(item_id: str) -> None:
@@ -163,11 +179,20 @@ def on_tts(item_id: str) -> None:
             tr["_t"].setdefault("tts_first_byte", time.time())
 
 
-def on_played(item_id: str, start: float | None, end: float | None) -> None:
+def on_played(item_id: str, start: float | None, end: float | None) -> dict | None:
+    """Returns the follow-up window state when this reply opened one (phone buzzes on it)."""
+    tr = _played(item_id, start, end)
+    if tr is None:
+        return None
+    from . import followup
+    return followup.on_played(tr)
+
+
+def _played(item_id: str, start: float | None, end: float | None) -> dict | None:
     with _lock:
         tr = _by_item.pop(str(item_id), None)
         if tr is None:
-            return
+            return None
         if start:
             tr["_t"]["playback_start"] = start
         if end:
@@ -176,6 +201,7 @@ def on_played(item_id: str, start: float | None, end: float | None) -> None:
             _open.pop(tr["device"])
         if "closed" not in tr:
             _finish_locked(tr, "played")
+        return tr
 
 
 def end(device: str, reason: str) -> None:
