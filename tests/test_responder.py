@@ -297,3 +297,25 @@ def test_media_context_window(monkeypatch):
     monkeypatch.setattr(responder.media, "now_playing", lambda e: (None, None))
     responder._log({"ts": time.time() - 600, "device": "d", "kind": "media", "question": "skip", "ok": True})
     assert responder.media_context("d") == ""
+
+
+def test_media_once_across_pods(tmp_path, monkeypatch):
+    """Rolling-update overlap: a 2nd pod (fresh in-memory _done) must not replay 'Play.'."""
+    monkeypatch.setenv("OMI_ANSWER_ENABLED", "1")
+    fm = FakeMedia(); monkeypatch.setattr(responder.media, "execute", fm)
+    arch = tmp_path / "archive"; arch.mkdir()
+    dev = "devD"; _drain(dev)
+    now = time.time()
+    _chunk(arch, dev, now, "Hey Bob, play.", 0)
+    be = Fake(0)
+    assert len(responder.check(arch, now=now + 2, be=be)) == 1
+    responder._done.clear(); responder._acked.clear()  # other pod
+    assert responder.check(arch, now=now + 5, be=be) == []
+    assert responder.check(arch, now=now + 6, be=be) == []
+    time.sleep(0.3)
+    assert len(fm.calls) == 1
+
+
+def test_claim(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path))
+    assert responder.claim("a") and not responder.claim("a") and responder.claim("b")

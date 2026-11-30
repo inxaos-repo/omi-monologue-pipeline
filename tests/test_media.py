@@ -111,3 +111,19 @@ def test_track_and_now_playing(monkeypatch):
     monkeypatch.setenv("OMI_HASS_URL", "http://h"); monkeypatch.setenv("OMI_HASS_TOKEN", "t")
     monkeypatch.setattr(media, "_ha", lambda m, p, b=None: {"state": "playing", "attributes": {"media_title": "X"}})
     assert media.now_playing("media_player.x") == ("playing", "X")
+
+
+@pytest.mark.parametrize("t,cmd", [("Resume my Spotify?", "play"), ("resume my spotify", "play"),
+                                   ("play spotify", "play"), ("pause the music", "pause"),
+                                   ("skip this song", "next"), ("next track please", "next"),
+                                   ("unpause", "play"), ("Play.", "play"),
+                                   ("Hey Bob, pause the music on the speaker.", "pause")])
+def test_grammar_possessive_app_device(t, cmd):
+    from omi_pipeline import media
+    assert media.classify(t) == {"cmd": cmd}
+
+
+@pytest.mark.parametrize("t", ["play the album Abbey Road", "what song is this", "is it playing?", "skip back"])
+def test_grammar_still_tight(t):
+    from omi_pipeline import media
+    assert media.classify(t) is None
