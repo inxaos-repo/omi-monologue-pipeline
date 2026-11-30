@@ -71,7 +71,7 @@ def test_speak_roundtrip(env):
     assert st == 200 and len(audio) == 3 * 4800 and h["x-sample-rate"] == "24000"
     req = FakeHiggs.seen[-1]
     assert req["stream"] is True and req["response_format"] == "pcm" and req["voice"] == "bob"
-    assert req["seed"] == 1234 and req["extra_params"] == {"temperature": 0.3, "top_p": 0.8, "top_k": 30}
+    assert req["seed"] == 1234 and "extra_params" not in req
     st, _, _ = _req(f"{env}/v1/speak/played?device=pixel", "POST", {"id": item_id, "ttfa_ms": 400, "played_ms": 900})
     assert st == 200
     st, _, _ = _req(f"{env}/v1/speak/next?device=pixel&wait=0")
