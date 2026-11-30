@@ -228,3 +228,10 @@ def test_no_glasses_toggle(monkeypatch):
 def test_surface_parse(t, exp):
     c = surfaces.parse(t)
     assert (c and (c["surface"], c["on"])) == exp if exp else c is None
+
+
+def test_followup_window_closed_in_silent():
+    from omi_pipeline import followup
+    assert followup.enabled()
+    mode.set_mode("silent", source="test")
+    assert not followup.enabled()
