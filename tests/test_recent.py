@@ -51,3 +51,10 @@ def test_endpoint_requires_token(tmp_path, monkeypatch):
     r = json.load(urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer tok"})))
     assert r["wake"]["question"] == "how are you"
     srv.shutdown()
+
+
+def test_question_after_bare_wake_and_gap(tmp_path):
+    put(tmp_path, 0, "talking. Hey, Bob.")
+    put(tmp_path, 0, "what did I say?", start=T0 + 15)   # 5s gap after the bare wake chunk
+    w = R.query(tmp_path, {"minutes": "5"}, now=T0 + 60)["wake"]
+    assert w["question"] == "what did I say?"
