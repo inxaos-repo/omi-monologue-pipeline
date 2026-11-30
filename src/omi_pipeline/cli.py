@@ -61,10 +61,12 @@ def process(audio: Path, args) -> dict:
 def _transcribe(audio: Path, args) -> str:
     from . import turns
     turns.chunk(audio.stem, asr_start=time.time())
+    text = ""
     try:
-        return _transcribe_inner(audio, args)
+        text = _transcribe_inner(audio, args)
+        return text
     finally:
-        turns.chunk(audio.stem, asr_end=time.time())
+        turns.chunk(audio.stem, chars=len((text or "").strip()), asr_end=time.time())
 
 
 def _transcribe_inner(audio: Path, args) -> str:

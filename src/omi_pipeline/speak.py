@@ -160,7 +160,10 @@ def open_tts(item: dict, timeout: float = 30):
                        "response_format": "pcm", "stream": True, **sampling()}).encode()
     req = urllib.request.Request(tts_url(), data=body, method="POST",
                                  headers={"content-type": "application/json"})
-    return PcmStream(urllib.request.urlopen(req, timeout=timeout))
+    resp = urllib.request.urlopen(req, timeout=timeout)
+    from . import turns
+    turns.on_tts(str(item.get("id", "")))
+    return PcmStream(resp)
 
 
 class PcmStream:

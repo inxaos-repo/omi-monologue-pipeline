@@ -145,7 +145,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(401, {"error": "unauthorized"})
                 from . import responder, voiceguard
                 if self.path.startswith("/v1/voice/turns"):
-                    return self._reply(200, {"turns": turns.recent()})
+                    return self._reply(200, {"turns": turns.recent(int((parse_qs(urlparse(self.path).query).get("limit") or ["50"])[0]))})
                 if self.path.startswith("/v1/voice/answers"):
                     return self._reply(200, {"status": responder.status(), "answers": responder.answers()})
                 return self._reply(200, {"confirmations": voiceguard.confirmations()})

@@ -47,9 +47,14 @@ ESP32-S3 BLE bridges POST Opus to the ingest service, which runs in k8s together
 
 ## Voice turn latency telemetry
 
-Every "Hey Bob" turn gets one record in `<intake>/voice-turns.jsonl` (also `GET /v1/voice/turns`) with stage
-timestamps `wake_phone, chunk_sent` (phone clock), `chunk_recv, asr_start, asr_end, endpoint, action_done,
-ack_queued, speak_queued, playback_start, playback_end`, per-stage `deltas` and `from_chunk_recv` totals.
-Prometheus (`/metrics`): `omi_voice_stage_seconds{stage}` and `omi_voice_turn_seconds{until}` histograms.
-Watcher latency knobs: `OMI_WATCH_SETTLE_S` (default 1 s since a chunk *arrived*), `OMI_WATCH_RESCAN_S` (0.25 s);
-endpointing: `OMI_WAKE_QUIET_S`, `OMI_WAKE_ACK_QUIET_S`. `OMI_TURN_TIMEOUT_S` (120) closes unanswered turns.
+One JSON line per wake (shared `turn_id`, epoch-ms stage timestamps in `t`: wake_phone, speech_end_est,
+chunk_sent, chunk_recv, asr_start/end, endpoint, dispatch + `path` (fast-media|confirmation|agent|suppressed),
+agent_return, action_done, ack_queued, speak_queued, tts_first_byte, playback_start/end; plus transcript,
+intent, result, errors, `timers` in effect, `d_ms`, `from_recv_ms`) in `$OMI_TELEMETRY_DIR/turns-YYYY-MM-DD.jsonl`
+(default `/data/telemetry`, kept `OMI_TELEMETRY_RETENTION_DAYS`=30, no audio). See `src/omi_pipeline/turns.py`.
+
+Pull: `GET /v1/voice/turns?limit=50`, or
+`kubectl -n omi-ingest exec deploy/omi-ingest -- sh -c 'tail -n 20 /data/telemetry/turns-$(date -u +%F).jsonl'`.
+Prometheus `/metrics`: `omi_voice_stage_seconds{stage}`, `omi_voice_turn_seconds{until}` histograms.
+Latency knobs: `OMI_WATCH_SETTLE_S` (1 s since a chunk *arrived*), `OMI_WATCH_RESCAN_S` (0.25 s),
+`OMI_WAKE_QUIET_S`, `OMI_WAKE_ACK_QUIET_S`, `OMI_TURN_TIMEOUT_S` (120 s closes unanswered turns).
