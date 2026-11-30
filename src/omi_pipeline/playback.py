@@ -46,9 +46,24 @@ def log(m: str) -> None:
     print(f"[playback] {m}", file=sys.stderr, flush=True)
 
 
+_CONTRACT = {"i'm": "i am", "you're": "you are", "we're": "we are", "they're": "they are", "it's": "it is",
+             "that's": "that is", "there's": "there is", "i've": "i have", "i'll": "i will", "i'd": "i would",
+             "don't": "do not", "doesn't": "does not", "didn't": "did not", "can't": "cannot", "won't": "will not",
+             "isn't": "is not", "aren't": "are not", "wasn't": "was not", "let's": "let us", "can not": "cannot"}
+_NUM = {w: str(i) for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve "
+                                         "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
+_NUM.update({"thirty": "30", "forty": "40", "fifty": "50"})
+
+
 def words(s: str) -> list[str]:
+    """Normalized words: lowercase, no punctuation, contractions expanded, number words -> digits
+    (Whisper writes "3.15" for "three fifteen" and "I am" for "I'm"; neither is an ad-lib)."""
     s = (s or "").lower().replace("\u2019", "'")
-    return re.sub(r"[^a-z0-9' ]+", " ", s).replace(" '", " ").split()
+    s = re.sub(r"(\d)[.:](\d)", r"\1 \2", s)
+    out = []
+    for w in re.sub(r"[^a-z0-9' ]+", " ", s).replace(" '", " ").split():
+        out.extend(_CONTRACT.get(w, w).split())
+    return [_NUM.get(w, w) for w in out]
 
 
 def _edit(r: list[str], h: list[str]) -> int:

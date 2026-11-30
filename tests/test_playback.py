@@ -27,6 +27,11 @@ def test_wer_and_span_wer():
     assert 0.15 < e < 0.3
 
 
+def test_normalization_not_adlib():
+    assert playback.wer("I'm insufferably pleased", "I am insufferably pleased.") == 0
+    assert playback.wer("Thursday at three fifteen", "Thursday at 3.15") == 0
+
+
 def test_record_window_from_started_at(tmp_path):
     w = rec(tmp_path)
     assert w["start"] == T0 + 2 and w["end"] == T0 + 6
