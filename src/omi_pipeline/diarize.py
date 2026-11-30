@@ -315,6 +315,8 @@ class Diarizer:
                     cf = self.archive / f"{Path(ln['chunk']).stem}.chunk.json"
                     try:
                         c = json.loads(cf.read_text())
+                        if c.get("bob_playback"):  # Bob's own playback: never relabel as a person
+                            continue
                         c.update(speaker=lab["speaker"], speaker_confidence=lab["confidence"])
                         tmp = cf.with_suffix(".tmp")
                         tmp.write_text(json.dumps(c, indent=2))

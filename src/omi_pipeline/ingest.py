@@ -228,6 +228,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                         v = 0
                     metrics.set_gauge(f"omi_speak_last_{k}", v, device=device)
                 metrics.inc("omi_speak_played_total", device=device)
+                from . import playback
+                playback.record(intake, device, speak.get(str(data.get("id", ""))), data)
                 log(f"speak played on {device}: id={data.get('id')} ttfa={data.get('ttfa_ms')}ms "
                     f"played={data.get('played_ms')}ms bytes={data.get('bytes')}")
                 return self._reply(200, {"ok": True})

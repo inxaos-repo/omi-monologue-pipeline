@@ -106,11 +106,42 @@ def get(item_id: str) -> dict | None:
         return _items.get(item_id)
 
 
+def sampling() -> dict:
+    """Higgs sampling knobs so it reads the text verbatim instead of ad-libbing.
+
+    vLLM-Omni's /v1/audio/speech takes a top-level `seed` and passes `extra_params` through to the
+    sampler. Env: OMI_TTS_TEMPERATURE, OMI_TTS_TOP_P, OMI_TTS_TOP_K (default unset = Higgs' own
+    sampling) and OMI_TTS_SEED (default 1234; "" = server default).
+    Measured 2026-11-30 (90 renders, Whisper WER): server sampling + fixed seed read every line
+    verbatim (WER 0); temperature 0.3/top_p 0.8/top_k 30 with varying seeds ad-libbed once ("Probably."
+    -> "Thank you.") and pushed peaks to full scale, so lower temperature is NOT the default.
+    """
+    extra, out = {}, {}
+    for env, key, default, cast in (("OMI_TTS_TEMPERATURE", "temperature", "", float),
+                                    ("OMI_TTS_TOP_P", "top_p", "", float),
+                                    ("OMI_TTS_TOP_K", "top_k", "", int)):
+        v = os.environ.get(env, default).strip()
+        if v:
+            try:
+                extra[key] = cast(v)
+            except ValueError:
+                pass
+    seed = os.environ.get("OMI_TTS_SEED", "1234").strip()
+    if seed:
+        try:
+            out["seed"] = int(seed)
+        except ValueError:
+            pass
+    if extra:
+        out["extra_params"] = extra
+    return out
+
+
 def open_tts(item: dict, timeout: float = 30):
     """Open a streaming PCM response from Higgs (OpenAI /v1/audio/speech, vLLM-Omni)."""
     body = json.dumps({"model": os.environ.get("OMI_TTS_MODEL", "bosonai/higgs-tts-3-4b"),
                        "input": item["text"], "voice": item["voice"],
-                       "response_format": "pcm", "stream": True}).encode()
+                       "response_format": "pcm", "stream": True, **sampling()}).encode()
     req = urllib.request.Request(tts_url(), data=body, method="POST",
                                  headers={"content-type": "application/json"})
     return PcmStream(urllib.request.urlopen(req, timeout=timeout))

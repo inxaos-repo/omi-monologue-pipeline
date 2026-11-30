@@ -132,6 +132,14 @@ class SessionCloser:
             except (OSError, ValueError):
                 continue
             c["name"] = name
+            if not c.get("bob_playback_checked"):  # playback report may land after transcription
+                from . import playback
+                playback.check(c, self.intake)
+                if c.get("bob_playback_checked"):
+                    try:
+                        cf.write_text(json.dumps({k: v for k, v in c.items() if k != "name"}, indent=2))
+                    except OSError:
+                        pass
             chunks.append(c)
         return state, chunks
 

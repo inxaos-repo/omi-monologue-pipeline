@@ -51,12 +51,15 @@ def build_item(sess: list[dict], sid: str) -> dict:
     """One Hindsight memory item per session; per-chunk lines keep timestamps + speaker labels."""
     from .sessions import local
     from .recent import has_wake
+    from .playback import is_echo
     from . import lyrics
     lines, raw, speakers, wake, tracks = [], [], set(), False, []
     tag_mode = lyrics.mode() == "tag"
     for c in sess:
         text = (c.get("transcript") or "").strip()
         if not text:
+            continue
+        if is_echo(c):  # Bob's own voice from the phone speaker: not a memory of Damon's
             continue
         m = c.get("music")
         if m and not tag_mode:  # overheard song lyrics (lyrics.py): note only, not his words

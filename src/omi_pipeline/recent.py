@@ -49,11 +49,12 @@ def load(archive: Path, since: float, until: float, device: str | None = None) -
         out.append({"name": f.name[: -len(".chunk.json")], "device": d.get("device", m["dev"]),
                     "start": d["start"], "end": d.get("end", d["start"]),
                     "speaker": d.get("speaker", "unlabeled"),
+                    "bob_playback": bool(d.get("bob_playback")),
                     "text": (d.get("transcript") or "").strip(), "transcribed_at": f.stat().st_mtime,
                     "music": d.get("music")})
     out.sort(key=lambda c: c["start"])
     for c in out:
-        c["wake"] = not c["music"] and has_wake(c["text"])
+        c["wake"] = not c["music"] and not c.get("bob_playback") and has_wake(c["text"])
     return out
 
 

@@ -166,6 +166,8 @@ def transcribe_chunk(audio: Path, args) -> dict:
     meta.update(audio=str(audio), transcript=raw)
     from . import lyrics
     meta.update(lyrics.tag(raw, meta.get("start", 0), meta.get("end", meta.get("start", 0))))
+    from . import playback  # ad-lib check + bob-playback self-echo tag
+    playback.check(meta, audio.parent)
     if args.keep_in_archive and audio.parent.resolve() != archive.resolve():
         dest = archive / audio.name
         if not dest.exists():

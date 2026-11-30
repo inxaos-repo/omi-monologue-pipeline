@@ -39,6 +39,10 @@ COUNTER_HELP = {
     "omi_memory_dropped_total": "Outbox overflow: oldest item moved to memory-dead/ unsent",
     "omi_lyrics_matched_total": "Transcript chunks flagged as song lyrics of recently played music",
     "omi_lyrics_errors_total": "Lyrics filter failures (HA poll / LRCLIB), chunks stored normally",
+    "omi_speak_played_total": "Bob utterances the phone reported as played",
+    "omi_speak_checked_total": "Transcript chunks compared against an overlapping Bob playback window",
+    "omi_speak_mismatch_total": "Bob playback heard differently from the sent text (WER > OMI_SPEAK_MISMATCH_WER; TTS ad-lib)",
+    "omi_speak_self_echo_total": "Transcript chunks tagged speaker=bob-playback (Bob's own voice; not memory/wake/diarized)",
 }
 # bridge health fields accepted by /v1/bridge-health (all numeric)
 BRIDGE_FIELDS = ("rssi", "wifi", "ble", "ram_q", "ram_kb", "spool", "spool_free_kb",
