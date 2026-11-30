@@ -14,6 +14,7 @@ Semantics:
 from __future__ import annotations
 
 import json
+import os
 import signal
 import socket
 import urllib.error
@@ -156,6 +157,12 @@ class Watcher:
     def _tick(self) -> None:
         if self.tick is None:
             return
+        # closer/memory/retention walk the whole archive (seconds at 20k+ files); throttle them so
+        # new chunks reach STT quickly instead of waiting behind a tick (OMI_TICK_MIN_S, default 15)
+        gap = float(os.environ.get("OMI_TICK_MIN_S", "15"))
+        if gap and time.monotonic() - getattr(self, "_last_tick", float("-inf")) < gap:
+            return
+        self._last_tick = time.monotonic()
         if self.tick():  # retention may have updated the state file
             p = self.folder / STATE_NAME
             if p.exists():
