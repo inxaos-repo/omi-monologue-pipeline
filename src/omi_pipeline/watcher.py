@@ -146,7 +146,8 @@ class Watcher:
                     time.sleep(min(1.0, self.settle))
                     self.scan()
                     return
-                wake.wait(interval if not self._pending() else min(interval, 5))
+                # 1s re-scan while files are pending: stability check needs a 2nd look (low STT lag)
+                wake.wait(interval if not self._pending() else min(interval, 1))
                 wake.clear()
         finally:
             if observer:

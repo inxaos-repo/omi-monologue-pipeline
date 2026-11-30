@@ -28,6 +28,10 @@ COUNTER_HELP = {
     "omi_sessions_published_total": "Sessions closed and published",
     "omi_sessions_held_total": "Sessions closed while publishing was paused (not published)",
     "omi_sessions_failed_total": "Session publish attempts that failed (retried)",
+    "omi_memory_enqueued_total": "Closed sessions queued for Hindsight memory",
+    "omi_memory_sent_total": "Sessions retained in Hindsight",
+    "omi_memory_failures_total": "Failed Hindsight retain attempts (retried with backoff)",
+    "omi_memory_dropped_total": "Outbox overflow: oldest item moved to memory-dead/ unsent",
 }
 # bridge health fields accepted by /v1/bridge-health (all numeric)
 BRIDGE_FIELDS = ("rssi", "wifi", "ble", "ram_q", "ram_kb", "spool", "spool_free_kb",

@@ -117,6 +117,7 @@ class SessionCloser:
         self.intake, self.archive = Path(intake), Path(archive)
         self.publish, self.pause, self.retry, self.now = publish, pause, retry, now
         self._failed: dict[str, float] = {}
+        self.memory = None  # memory.Outbox, set by cli.watch when Hindsight is configured
 
     def _load(self) -> tuple[dict, list[dict]]:
         p = self.intake / STATE_NAME
@@ -154,6 +155,11 @@ class SessionCloser:
             sid = session_id(sess)
             if now - self._failed.get(sid, float("-inf")) < self.retry:
                 continue
+            if self.memory is not None:
+                try:
+                    self.memory.enqueue(sess, sid)
+                except Exception as e:  # never block publishing on memory
+                    log(f"{sid}: memory enqueue failed: {e}")
             try:
                 r = self.publish(sess, sid)
             except Exception as e:

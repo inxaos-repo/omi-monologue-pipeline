@@ -243,7 +243,16 @@ def watch(folder: Path, args) -> None:
         closer = SessionCloser(folder, archive, lambda sess, sid: publish_session(sess, sid, args),
                                pause=args.session_pause, retry=args.defer)
         handler = lambda f: transcribe_chunk(f, args)
-        tick = lambda: bool(closer()) | bool(retention())
+        from . import memory as M
+        if M.enabled():
+            closer.memory = M.Outbox(archive)
+            sender = M.Sender(archive)
+            tick = lambda: bool(closer()) | bool(sender()) | bool(retention())
+            print("[omi-memory] transcripts -> Hindsight bank "
+                  f"{os.environ.get('OMI_MEMORY_BANK', 'bob')} enabled", file=sys.stderr)
+        else:
+            tick = lambda: bool(closer()) | bool(retention())
+            print("[omi-memory] disabled (no HINDSIGHT_API_KEY)", file=sys.stderr)
         if not publish_enabled():
             print(f"[omi] {HELD_NOTE}: transcribing + storing only", file=sys.stderr)
         print(f"[omi-session] session mode: pause {args.session_pause:g}s or "
