@@ -45,7 +45,7 @@ ACK_SOURCES = ("voice-ack", "voice-confirm")
 TIMER_ENV = (("OMI_WAKE_QUIET_S", "4"), ("OMI_WAKE_ACK_QUIET_S", "1.5"), ("OMI_WAKE_UNFINISHED_S", "14"),
              ("OMI_WAKE_MAX_S", "30"), ("OMI_WATCH_SETTLE_S", "1"), ("OMI_WATCH_RESCAN_S", "0.25"),
              ("OMI_ANSWER_ACK_S", "1.5"))
-PATHS = {"media": "fast-media", "confirmation": "confirmation", "suppressed": "suppressed",
+PATHS = {"media": "fast-media", "ha": "fast-ha", "ha_done": "fast-ha", "confirmation": "confirmation", "suppressed": "suppressed",
          "answer": "agent", "delegated": "agent", "error": "agent"}
 
 _lock = threading.Lock()
@@ -82,6 +82,26 @@ def chunk(stem: str, device: str | None = None, chars: int | None = None, **stag
                 _chunks.pop(k, None)
 
 _note: list = []
+
+
+def note(device: str, key: str, value) -> bool:
+    """Append `value` to list field `key` of the open turn (e.g. ledger decisions). -> False if no open turn."""
+    with _lock:
+        tr = _open.get(device)
+        if tr is None:
+            return False
+        tr.setdefault(key, []).append(value)
+        return True
+
+
+def open_turn(device: str | None = None) -> dict | None:
+    """Open turn for `device`, or the most recent open turn when device is None (copy, no timers)."""
+    with _lock:
+        if device:
+            tr = _open.get(device)
+        else:
+            tr = max(_open.values(), key=lambda t: t["_t"].get("endpoint", 0), default=None)
+        return {k: v for k, v in tr.items() if k != "_t"} if tr else None
 
 
 def start(device: str, wake: dict, t0: float) -> dict:
@@ -139,7 +159,12 @@ def annotate(device: str, rec: dict) -> None:
         tr["kind"], tr["path"] = kind, PATHS.get(kind, kind)
         if rec.get("media_cmd"):
             tr["intent"] = rec["media_cmd"]
-        res = {k: rec[k] for k in ("ok", "service", "entity", "spoken", "telegram", "reason") if k in rec}
+        if rec.get("ha_cmd"):
+            tr["intent"] = rec["ha_cmd"]
+        if rec.get("ha_fallback"):
+            tr["fallback_reason"] = rec["ha_fallback"]
+        res = {k: rec[k] for k in ("ok", "service", "entity", "entities", "context_id", "spoken", "telegram",
+                                   "reason") if k in rec}
         if res:
             tr["result"] = res
         if rec.get("error"):

@@ -158,6 +158,22 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 from . import followup
                 q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
                 return self._reply(200, followup.state(_safe(q.get("device", ""), "bridge")))
+            if urlparse(self.path).path in ("/v1/ha/actions", "/v1/ha/search", "/v1/ha/status"):
+                if not self._authed():
+                    return self._reply(401, {"error": "unauthorized"})
+                from . import haact, halisten
+                q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                pth = urlparse(self.path).path
+                try:
+                    if pth == "/v1/ha/actions":
+                        rows = haact.recent(int(q.get("limit", 50)), q.get("source"),
+                                            time.time() - float(q["hours"]) * 3600 if q.get("hours") else None)
+                        return self._reply(200, {"actions": rows, "lines": [haact.summary_line(r) for r in rows]})
+                    if pth == "/v1/ha/search":
+                        return self._reply(200, {"entities": haact.search(q.get("q", ""), q.get("domain"))})
+                    return self._reply(200, {"listener": halisten.status(), "log": str(haact.log_path())})
+                except Exception as e:
+                    return self._reply(502, {"error": f"{type(e).__name__}: {e}"[:200]})
             if urlparse(self.path).path == "/v1/lyrics/matches":
                 if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
                     return self._reply(401, {"error": "unauthorized"})
@@ -293,6 +309,28 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 except (ValueError, TypeError) as e:
                     return self._reply(400, {"error": str(e)})
                 return self._reply(200, ev)
+            if u.path == "/v1/ha/call":
+                if n > 16384:
+                    return self._reply(413, {"error": "too large"})
+                try:
+                    j = json.loads(self.rfile.read(n) or b"{}")
+                except ValueError:
+                    return self._reply(400, {"error": "bad json"})
+                from . import haact
+                if not j.get("domain") or not j.get("service"):
+                    return self._reply(400, {"error": "domain and service required"})
+                agent = j.get("agent")
+                ot = turns.open_turn(j.get("device"))
+                if agent not in ("voice", "main"):
+                    agent = "voice" if ot else "main"
+                tid = j.get("turn_id") or (ot or {}).get("turn_id") if agent == "voice" else j.get("turn_id")
+                ents = j.get("entity_id") or j.get("entities") or []
+                r = haact.call(str(j["domain"]), str(j["service"]), j.get("data") or {},
+                               entities=[ents] if isinstance(ents, str) else list(ents), path="agent", agent=agent,
+                               device=j.get("device") or (ot or {}).get("device"), turn_id=tid,
+                               transcript=j.get("transcript") or (ot or {}).get("transcript"),
+                               session_key=j.get("session_key"))
+                return self._reply(200, r)
             if u.path.startswith("/v1/speak"):
                 if n > 16384:
                     return self._reply(413, {"error": "speak body > 16384"})

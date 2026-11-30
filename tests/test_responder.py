@@ -232,7 +232,7 @@ class FakeMedia:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, cmd):
+    def __call__(self, cmd, **kw):
         self.calls.append(cmd)
         return {"ok": True, "service": "media_player.media_next_track", "entity": "media_player.spotify_damon",
                 "data": {}, "spoken": "Skipped.", "track_before": "Song A - Band"}

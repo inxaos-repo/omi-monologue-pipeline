@@ -36,7 +36,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import followup, ledger, media, recent, speak, voiceguard
+from . import followup, haact, ledger, media, recent, speak, voiceguard
 from . import turns
 
 DIGGING = [
@@ -112,7 +112,10 @@ class OpenClawAnswer:
                 f"sentences (no markdown) and device = \"{device}\". Use the tool, never curl or HTTP.\n"
                 f"3. Your normal reply is sent to Damon in Telegram: put the full answer there.\n"
                 f"4. Never act (no changes, messages, purchases, merges, restarts). If he asked for an "
-                f"action, propose it in your reply so he can confirm it in Telegram.")
+                f"action, propose it in your reply so he can confirm it in Telegram.\n"
+                f"5. One exception to 4: if the text above has a [Home control: ...] note, do that one Home "
+                f"Assistant action with omi__ha_call as the note says (it is logged and gated), then speak a "
+                f"one-line confirmation. If it returns APPROVAL NEEDED, say so and end your reply with that line.")
 
     def answer(self, question: str, context: str, device: str) -> str | None:
         url = os.environ["OMI_OPENCLAW_HOOK_URL"].rstrip("/") + "/hooks/agent"
@@ -252,6 +255,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
     rec = {"ts": t0, "device": device, "question": q, "chunk": wake.get("chunk"),
            "detected_at": wake.get("detected_at")}
     tr = turns.start(device, wake, t0)
+    tid = tr.get("turn_id")
     if wake.get("ledger"):
         rec["ledger"] = wake["ledger"]
     lk = wake.get("_lkey")
@@ -273,7 +277,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
     mc = wake.get("media_cmd") or (media.classify(q) if media.enabled() else None)
     if mc:  # voice media transport control: act on HA directly, no LLM round-trip
         turns.mark(device, "dispatch")
-        r = media.execute(mc)
+        r = media.execute(mc, device=device, turn_id=tid, transcript=q)
         turns.mark(device, "action_done")
         if r.get("already"):
             ledger.already_done(wake.get("ledger"), r["already"])
@@ -287,7 +291,33 @@ def handle(device: str, wake: dict, be=None) -> dict:
         _log(rec)
         _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
         return rec
-    if voiceguard.classify(q) == "action":
+    hc = haact.classify(q) if haact.enabled() else None
+    ha_hint = ""
+    if hc:  # direct home control (lights/switch/climate/scene/cover): act on HA, no LLM round-trip
+        turns.mark(device, "dispatch")
+        r = haact.fast(hc, device=device, turn_id=tid, transcript=q, source_event=wake.get("ledger"))
+        if r.get("handled"):
+            turns.mark(device, "action_done")
+            _say(device, r["spoken"], "voice-ha")
+            tg = voiceguard.telegram_send(f"🏠 {q} -> {r.get('service')} {', '.join(r.get('entities') or [])}: "
+                                          f"{r.get('already') or ('ok' if r['ok'] else r.get('error'))}")
+            rec.update(kind="ha_done" if r.get("already") else "ha", ha_cmd=hc, ok=r["ok"], service=r.get("service"),
+                       entities=r.get("entities"), data=r.get("data"), context_id=r.get("context_id"),
+                       already=r.get("already"), error=r.get("error"), spoken=r["spoken"], telegram=tg,
+                       answer_latency_s=round(time.time() - t0, 2))
+            _stats["ha"] = _stats.get("ha", 0) + 1
+            turns.annotate(device, rec)
+            _log(rec)
+            _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
+            return rec
+        rec.update(ha_cmd=hc, ha_fallback=r.get("fallback_reason"))
+        turns.annotate(device, {"kind": "answer", "ha_cmd": hc, "ha_fallback": r.get("fallback_reason")})
+        _stats["ha_fallback"] = _stats.get("ha_fallback", 0) + 1
+        ha_hint = (f"\n[Home control: the fast path could not do this ({r.get('fallback_reason')}). Do it with the "
+                   f"omi__ha_call tool, agent=\"voice\", turn_id=\"{tid}\", device=\"{device}\". Use omi__ha_search "
+                   f"to find the entity. Unlock, garage open, alarm disarm and deletes return APPROVAL NEEDED: say "
+                   f"that and stop.]")
+    if not hc and voiceguard.classify(q) == "action":
         turns.mark(device, "dispatch")
         c = voiceguard.request_confirmation(q, device, wake)
         turns.mark(device, "action_done")
@@ -305,7 +335,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
 
     def run():
         try:
-            box["a"] = be.answer(q, ctx, device)
+            box["a"] = be.answer(q, ctx + ha_hint, device)
         except Exception as e:  # never raise into the watcher
             box["err"] = f"{type(e).__name__}: {e}"[:200]
         box["t"] = time.time()
