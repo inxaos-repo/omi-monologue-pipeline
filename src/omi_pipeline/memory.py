@@ -51,29 +51,40 @@ def build_item(sess: list[dict], sid: str) -> dict:
     """One Hindsight memory item per session; per-chunk lines keep timestamps + speaker labels."""
     from .sessions import local
     from .recent import has_wake
-    lines, raw, speakers, wake = [], [], set(), False
+    from . import lyrics
+    lines, raw, speakers, wake, tracks = [], [], set(), False, []
+    tag_mode = lyrics.mode() == "tag"
     for c in sess:
         text = (c.get("transcript") or "").strip()
         if not text:
             continue
-        if c.get("music"):  # overheard song lyrics (lyrics.py): note only, not his words
+        m = c.get("music")
+        if m and not tag_mode:  # overheard song lyrics (lyrics.py): note only, not his words
             from .lyrics import note
             if not (lines and lines[-1].endswith(note(c["music"]))):  # one note per song run
                 lines.append(f"[{local(c['start']).strftime('%Y-%m-%d %H:%M')}] {note(c['music'])}")
             continue
         spk = c.get("speaker") or "unlabeled"
         speakers.add(spk)
-        wake = wake or bool(c.get("wake")) or has_wake(text)
         ts = local(c['start']).strftime('%Y-%m-%d %H:%M')
-        lines.append(f"[{ts}] ({spk}) {text}")
-        raw.append({"ts": ts, "t": local(c['start']).strftime('%H:%M:%S'), "chunk": c.get("name"),
-                    "text": text})
+        r = {"ts": ts, "t": local(c['start']).strftime('%H:%M:%S'), "chunk": c.get("name"), "text": text}
+        if m:  # tag mode: keep the words, marked (may be the recording or him singing along)
+            r["music"] = m
+            if lyrics.track_tag(m) not in tracks:
+                tracks.append(lyrics.track_tag(m))
+        else:
+            wake = wake or bool(c.get("wake")) or has_wake(text)
+        lines.append(render_line(r, spk))
+        raw.append(r)
     device = sess[0].get("device", "unknown")
     start, end = sess[0]["start"], sess[-1].get("end", sess[-1]["start"])
     tags = ["source:omi", "channel:omi-pendant", f"device:{device}"]
     tags += [f"speaker:{s}" for s in sorted(speakers)]
     if wake:
         tags.append("wake:hey-bob")
+    if tracks:
+        tags += ["lyrics-match"] + tracks
+        lines.insert(0, LYRICS_PREAMBLE)
     return {
         "id": sid,
         "item": {
@@ -93,6 +104,17 @@ def build_item(sess: list[dict], sid: str) -> dict:
         "next_try": 0.0,
         "queued_at": time.time(),
     }
+
+
+LYRICS_PREAMBLE = ("Note: lines marked [lyrics-match: ...] matched the lyrics of a song playing "
+                   "at that time; they may be the recording or Damon singing along, not his own words.")
+
+
+def render_line(r: dict, spk: str) -> str:
+    if r.get("music"):
+        from .lyrics import marker
+        return f"[{r['ts']}] ({spk}) {marker(r['music'])} {r['text']}"
+    return f"[{r['ts']}] ({spk}) {r['text']}"
 
 
 class Outbox:

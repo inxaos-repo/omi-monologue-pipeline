@@ -74,7 +74,9 @@ SYSTEM = (
     "line is ~10 seconds of speech; give each line ONE label for its dominant speaker. Use \"{w}\" "
     "for the wearer, a real first name only if the conversation clearly establishes it (e.g. "
     "someone is addressed by name and answers), otherwise \"Speaker A\", \"Speaker B\", ... Keep "
-    "labels consistent with the roster you are given. Confidence is 0..1 and should be low when "
+    "labels consistent with the roster you are given. Lines prefixed [lyrics-match: ...] matched "
+    "the lyrics of a song playing then: label them \"music\" if it is likely the recording, or "
+    "{w} if he seems to be singing along. Confidence is 0..1 and should be low when "
     "you are guessing. Reply with ONLY a JSON object: "
     "{{\"lines\":[{{\"i\":<line number>,\"speaker\":\"...\",\"confidence\":0.0}}],"
     "\"notes\":\"<one short sentence>\"}}"
@@ -169,7 +171,8 @@ def label(lines: list[dict], budget: Budget | None = None, call=anthropic, sid: 
     chunk_cap = int(_num("OMI_DIARIZE_CHUNK_TOKENS", 12000))
     total_cap = int(_num("OMI_DIARIZE_MAX_INPUT_TOKENS", 60000))
     p_in, p_out = _num("OMI_DIARIZE_PRICE_IN", 3.0), _num("OMI_DIARIZE_PRICE_OUT", 15.0)
-    rendered = [f"{i}. [{ln['t']}] {ln['text']}" for i, ln in enumerate(lines)]
+    rendered = [f"{i}. [{ln['t']}] " + (f"[lyrics-match: {ln['music'].get('title', '?')}] " if ln.get("music") else "")
+                + ln["text"] for i, ln in enumerate(lines)]
     batches, cur, cur_t, used = [], [], 0, 0
     for i, r in enumerate(rendered):
         t = est_tokens(r)
@@ -244,14 +247,18 @@ def apply(rec: dict, res: dict) -> dict:
     """Rewrite an outbox record's content/tags/metadata with the labels."""
     item, lines = rec["item"], rec.get("lines") or []
     labs = res["labels"]
+    from .memory import LYRICS_PREAMBLE, render_line
     content, speakers = [], set()
     for ln, lab in zip(lines, labs):
         spk = lab["speaker"] if lab else "unlabeled"
-        speakers.add(spk)
-        content.append(f"[{ln['ts']}] ({spk}) {ln['text']}")
+        if not ln.get("music"):
+            speakers.add(spk)
+        content.append(render_line(ln, spk))
     # keep lyrics.py '[music: ...]' notes (never sent to Sonnet), in time order
     notes = [x for x in item["content"].splitlines() if "] [music: " in x]
     content = sorted(content + notes, key=lambda x: x[1:17])
+    if any(ln.get("music") for ln in lines):
+        content.insert(0, LYRICS_PREAMBLE)
     item["content"] = "\n".join(content)
     tags = [t for t in item["tags"] if not t.startswith("speaker:")]
     stags = {tag_for(s) for s in speakers if s != "unlabeled"}
