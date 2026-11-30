@@ -107,6 +107,8 @@ def append_bridge_log(intake: Path, device: str, data: bytes) -> Path:
 def make_handler(intake: Path, token: str | None, whisper_url: str | None = None):
     from . import metrics, turns
     turns.configure(intake)
+    from . import outreach
+    outreach.configure(Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive")))
     class H(BaseHTTPRequestHandler):
         server_version = "omi-ingest/1"
 
@@ -131,6 +133,20 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 self.send_header("content-length", str(len(body)))
                 self.end_headers()
                 return self.wfile.write(body)
+            if urlparse(self.path).path.startswith("/v1/outreach"):
+                if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
+                    return self._reply(401, {"error": "unauthorized"})
+                from . import outreach
+                q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                oid = urlparse(self.path).path[len("/v1/outreach"):].strip("/")
+                if not oid:
+                    return self._reply(200, {"outreach": outreach.recent_list(int(q.get("limit", 20)))})
+                try:
+                    wait = float(q.get("wait", 0))
+                except ValueError:
+                    return self._reply(400, {"error": "bad wait"})
+                rec = outreach.get(oid, wait)
+                return self._reply(200, rec) if rec else self._reply(404, {"error": "unknown outreach id"})
             if urlparse(self.path).path == "/v1/transcripts/recent":
                 if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
                     return self._reply(401, {"error": "unauthorized"})
@@ -207,7 +223,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     self.send_response(204)
                     self.end_headers()
                     return None
-                return self._reply(200, speak.public(item))
+                from . import outreach
+                return self._reply(200, {**speak.public(item), **outreach.speak_meta(item["id"])})
             if u.path == "/v1/speak/audio":
                 item = speak.get(q.get("id", ""))
                 if not item:
@@ -267,6 +284,9 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 w = playback.record(intake, device, speak.get(str(data.get("id", ""))), data)
                 from . import turns
                 fu = turns.on_played(str(data.get("id", "")), (w or {}).get("start"), (w or {}).get("end"))
+                if not fu:
+                    from . import outreach
+                    fu = outreach.on_played(str(data.get("id", "")), (w or {}).get("end"))
                 log(f"speak played on {device}: id={data.get('id')} ttfa={data.get('ttfa_ms')}ms "
                     f"played={data.get('played_ms')}ms bytes={data.get('bytes')}"
                     + (f" followup open until {fu['until']}" if fu else ""))
@@ -341,6 +361,17 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 return self._reply(413, {"error": f"body > {MAX_BODY}"})
             body = self.rfile.read(n)
             device = _safe(q.get("device", ""), "bridge")
+            if u.path == "/v1/outreach":
+                from . import outreach
+                try:
+                    data = json.loads(body)
+                    rec = outreach.ask(str(data.get("text") or ""), str(data.get("urgency") or "normal"),
+                                       str(data.get("source") or "main"), _safe(str(data.get("device") or ""), "omi-phone"),
+                                       data.get("reply_to"), data.get("ref"))
+                except (ValueError, TypeError, AttributeError) as e:
+                    return self._reply(400, {"error": str(e)})
+                metrics.inc("omi_outreach_total", surface=str(rec.get("surface") or "pending"), urgency=rec["urgency"])
+                return self._reply(202, rec)
             if u.path == "/v1/ledger/telegram":
                 # Telegram message from Damon (OpenClaw message:received hook): dictation dedupe + continuation
                 try:
