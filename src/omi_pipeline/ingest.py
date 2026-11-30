@@ -371,10 +371,11 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 except ValueError:
                     return self._reply(400, {"error": "bad json"})
                 from . import haact
+                from . import turns as _turns  # do_POST imports turns locally further down
                 if not j.get("domain") or not j.get("service"):
                     return self._reply(400, {"error": "domain and service required"})
                 agent = j.get("agent")
-                ot = turns.open_turn(j.get("device"))
+                ot = _turns.open_turn(j.get("device"))
                 if agent not in ("voice", "main"):
                     agent = "voice" if ot else "main"
                 tid = j.get("turn_id") or (ot or {}).get("turn_id") if agent == "voice" else j.get("turn_id")

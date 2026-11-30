@@ -132,3 +132,20 @@ def test_played_records_window(env, tmp_path):
     assert st == 200
     ws = playback.overlapping(tmp_path, "pixel", 1800000000.0, 1800000001.0)
     assert ws and ws[0]["text"] == "Hello boss" and ws[0]["end"] == 1800000002.0
+
+
+def test_ha_endpoints(env, monkeypatch):
+    """/v1/ha/call over HTTP: gated call refused with APPROVAL NEEDED; normal call logged as bob_main."""
+    from omi_pipeline import haact
+    monkeypatch.setenv("OMI_HASS_URL", "http://ha"), monkeypatch.setenv("OMI_HASS_TOKEN", "t")
+    monkeypatch.setattr(haact, "_default_call", lambda d, s, data, tgt: {"context": {"id": "ctxH"}})
+    assert _req(f"{env}/v1/ha/call", "POST", {"domain": "lock", "service": "unlock"}, auth=False)[0] == 401
+    st, body, _ = _req(f"{env}/v1/ha/call", "POST", {"domain": "lock", "service": "unlock", "entity_id": "lock.front"})
+    r = json.loads(body)
+    assert st == 200 and r["gated"] and r["approval"].startswith("APPROVAL NEEDED")
+    st, body, _ = _req(f"{env}/v1/ha/call", "POST", {"domain": "light", "service": "turn_off",
+                                                     "entity_id": "light.office", "agent": "main"})
+    assert st == 200 and json.loads(body)["context_id"] == "ctxH"
+    st, body, _ = _req(f"{env}/v1/ha/actions?limit=5")
+    rows = json.loads(body)["actions"]
+    assert [x["source"] for x in rows] == ["bob_main", "bob_main"] and rows[0]["context_id"] == "ctxH"
