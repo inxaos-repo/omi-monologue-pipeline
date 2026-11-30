@@ -94,3 +94,89 @@ def test_check_dedupes(tmp_path, monkeypatch):
 def test_disabled_by_default(tmp_path, monkeypatch):
     monkeypatch.delenv("OMI_ANSWER_ENABLED", raising=False)
     assert responder.check(tmp_path) == []
+
+
+class _Resp:
+    def __init__(self, body=b'{"ok": true, "runId": "r1"}'):
+        self.body = body
+
+    def read(self):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _oc_env(monkeypatch):
+    monkeypatch.setenv("OMI_OPENCLAW_HOOK_URL", "http://gw:18789/")
+    monkeypatch.setenv("OMI_OPENCLAW_HOOK_TOKEN", "t")
+
+
+def test_openclaw_payload(monkeypatch):
+    _oc_env(monkeypatch)
+    seen = {}
+
+    def fake(req, timeout=None):
+        seen["url"], seen["body"], seen["auth"] = req.full_url, json.loads(req.data), req.headers["Authorization"]
+        return _Resp()
+    monkeypatch.setattr(responder.urllib.request, "urlopen", fake)
+    fb = Fake(0)
+    assert responder.OpenClawAnswer(fallback=fb).answer("what's on today", "ctx", "omi-phone") is None
+    b = seen["body"]
+    assert seen["url"] == "http://gw:18789/hooks/agent" and seen["auth"] == "Bearer t"
+    assert b["agentId"] == "voice" and b["sessionKey"] == "hook:voice:damon" and b["sessionMode"] == "persistent"
+    assert b["deliver"] is True and b["channel"] == "telegram" and b["to"] == "321403065"
+    assert "omi__speak" in b["message"] and "curl" in b["message"]  # "never curl"
+    assert "agent:main:telegram:direct:321403065" in b["message"] and "sessions_history" in b["message"]
+    assert "Never act" in b["message"] and fb.calls == 0
+
+
+@pytest.mark.parametrize("err", ["http", "url", "notok"])
+def test_openclaw_falls_back(monkeypatch, err):
+    import urllib.error
+    _oc_env(monkeypatch)
+
+    def fake(req, timeout=None):
+        if err == "http":
+            raise urllib.error.HTTPError(req.full_url, 400, "bad", {}, None)
+        if err == "url":
+            raise urllib.error.URLError("refused")
+        return _Resp(b'{"ok": false, "error": "nope"}')
+    monkeypatch.setattr(responder.urllib.request, "urlopen", fake)
+    fb = Fake(0, "Fallback answer.")
+    assert responder.OpenClawAnswer(fallback=fb).answer("q", "", "d") == "Fallback answer."
+    assert fb.calls == 1
+
+
+class Delegating:
+    def __init__(self, speak_after=None):
+        self.speak_after = speak_after
+
+    def answer(self, q, ctx, dev):
+        if self.speak_after is not None:
+            def later():
+                time.sleep(self.speak_after)
+                speak.enqueue(dev, "Agent answer.", source="api")
+            import threading
+            threading.Thread(target=later, daemon=True).start()
+        return None
+
+
+def test_delegated_digging_when_silent():
+    dev = "oc-silent"
+    _drain(dev)
+    rec = responder.handle(dev, {"question": "what's the weather", "chunk": "c", "detected_at": 1}, Delegating())
+    assert rec["kind"] == "delegated" and rec.get("ack")
+    assert [i["source"] for i in _drain(dev)] == ["voice-ack"]
+
+
+def test_delegated_no_digging_when_agent_spoke():
+    dev = "oc-fast"
+    _drain(dev)
+    rec = responder.handle(dev, {"question": "what's the weather", "chunk": "c", "detected_at": 2},
+                           Delegating(speak_after=0.05))
+    assert rec["kind"] == "delegated" and not rec.get("ack")
+    assert [i["text"] for i in _drain(dev)] == ["Agent answer."]
