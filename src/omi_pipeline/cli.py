@@ -164,6 +164,8 @@ def transcribe_chunk(audio: Path, args) -> dict:
     raw = _transcribe(audio, args)
     meta = chunk_meta(audio, duration(audio))
     meta.update(audio=str(audio), transcript=raw)
+    from . import lyrics
+    meta.update(lyrics.tag(raw, meta.get("start", 0), meta.get("end", meta.get("start", 0))))
     if args.keep_in_archive and audio.parent.resolve() != archive.resolve():
         dest = archive / audio.name
         if not dest.exists():
@@ -243,6 +245,8 @@ def watch(folder: Path, args) -> None:
         closer = SessionCloser(folder, archive, lambda sess, sid: publish_session(sess, sid, args),
                                pause=args.session_pause, retry=args.defer)
         handler = lambda f: transcribe_chunk(f, args)
+        from . import lyrics
+        lyrics.start_poller(archive)  # song-lyrics filter (lyrics.py); fail-open
         from . import memory as M
         if M.enabled():
             closer.memory = M.Outbox(archive)

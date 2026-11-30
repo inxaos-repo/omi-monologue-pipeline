@@ -10,6 +10,8 @@ GET /v1/transcripts/recent?minutes=15[&device=D][&since=EPOCH][&until=EPOCH]
    text, wake:{detected_at, chunk, question, context}|null}
 `wake` is the newest "Hey Bob" in the window: `question` is the text after the wake phrase up to the
 first pause (an empty chunk or a gap > OMI_WAKE_PAUSE_S, default 3s), `context` is the text before it.
+Chunks flagged as song lyrics (chunk "music", lyrics.py) stay in `chunks` but are left out of
+`text`, `context` and `question`.
 So a responder gets "recent context + question" in one call.
 """
 from __future__ import annotations
@@ -47,10 +49,11 @@ def load(archive: Path, since: float, until: float, device: str | None = None) -
         out.append({"name": f.name[: -len(".chunk.json")], "device": d.get("device", m["dev"]),
                     "start": d["start"], "end": d.get("end", d["start"]),
                     "speaker": d.get("speaker", "unlabeled"),
-                    "text": (d.get("transcript") or "").strip(), "transcribed_at": f.stat().st_mtime})
+                    "text": (d.get("transcript") or "").strip(), "transcribed_at": f.stat().st_mtime,
+                    "music": d.get("music")})
     out.sort(key=lambda c: c["start"])
     for c in out:
-        c["wake"] = has_wake(c["text"])
+        c["wake"] = not c["music"] and has_wake(c["text"])
     return out
 
 
@@ -62,13 +65,13 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     i = idx[-1]
     c = chunks[i]
     m = list(WAKE_RE.finditer(c["text"]))[-1]
-    before = [x["text"] for x in chunks[:i] if x["text"]] + [c["text"][: m.start()].strip()]
+    before = [x["text"] for x in chunks[:i] if x["text"] and not x.get("music")] + [c["text"][: m.start()].strip()]
     q = [c["text"][m.end():].strip()]
     prev_end = c["end"]
     for x in chunks[i + 1:]:
         # before any question words, tolerate the gap after "Hey Bob." (people wait for a reply)
         gap = pause if any(q) else max(pause, float(os.environ.get("OMI_WAKE_FIRST_GAP_S", "12")))
-        if not x["text"] or x["start"] - prev_end > gap:
+        if not x["text"] or x.get("music") or x["start"] - prev_end > gap:
             break
         q.append(x["text"])
         prev_end = x["end"]
@@ -89,5 +92,5 @@ def query(archive: Path, q: dict, now: float | None = None) -> dict:
     newest = max((c["end"] for c in chunks), default=None)
     return {"now": now, "window": {"start": since, "end": until},
             "lag_s": None if newest is None else round(now - newest, 1),
-            "chunks": chunks, "text": " ".join(c["text"] for c in chunks if c["text"]),
+            "chunks": chunks, "text": " ".join(c["text"] for c in chunks if c["text"] and not c.get("music")),
             "wake": find_wake(chunks)}

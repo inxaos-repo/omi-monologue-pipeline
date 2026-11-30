@@ -243,6 +243,9 @@ def apply(rec: dict, res: dict) -> dict:
         spk = lab["speaker"] if lab else "unlabeled"
         speakers.add(spk)
         content.append(f"[{ln['ts']}] ({spk}) {ln['text']}")
+    # keep lyrics.py '[music: ...]' notes (never sent to Sonnet), in time order
+    notes = [x for x in item["content"].splitlines() if "] [music: " in x]
+    content = sorted(content + notes, key=lambda x: x[1:17])
     item["content"] = "\n".join(content)
     tags = [t for t in item["tags"] if not t.startswith("speaker:")]
     stags = {tag_for(s) for s in speakers if s != "unlabeled"}
