@@ -77,3 +77,35 @@ def test_unfinished_helper():
     assert not R.unfinished("dwarf names.")
     assert not R.unfinished('what time is it?"')
     assert R.near_empty("") and R.near_empty(" uh ") and not R.near_empty("dwarf names")
+
+
+def _ack_run(cs, until=120, be_ready=True):
+    """Return (first ack tick, ready tick) using ack_due/ready over 1 s ticks."""
+    t, ack = cs[0]["start"], None
+    while t < T0 + until:
+        got = arrived(cs, t)
+        w = R.find_wake(got)
+        if be_ready and responder.ready(w, got, t):
+            return ack, t
+        if ack is None and responder.ack_due(w, got, t):
+            ack = t
+        t += 1
+    return ack, None
+
+
+def test_early_ack_fires_before_endpoint():
+    cs = [ch(0, "Hey Bob, what time is it?")]
+    ack, t = _ack_run(cs)
+    assert ack == T0 + 10 + LAG + 2  # first 1 s tick >= 1.5 s after transcription
+    assert t == T0 + 10 + LAG + 4 + 1  # endpoint unchanged
+
+
+def test_early_ack_ignores_playback_and_empty():
+    cs = [ch(0, "Hey Bob, can you tell me"), ch(1, "Sorry, digging.", bob_playback=True)]
+    w = R.find_wake(cs)
+    # playback chunk arrived recently; ack is timed from the user chunk, playback never the trigger
+    assert responder.ack_due(w, cs, cs[0]["transcribed_at"] + 2)
+    only_pb = [dict(ch(0, "Hey Bob, what's up?")), ch(1, "", bob_playback=True)]
+    w2 = R.find_wake(only_pb)
+    assert not responder.ack_due(w2, only_pb, only_pb[0]["transcribed_at"] + 1)
+    assert not responder.ack_due(None, [], T0)

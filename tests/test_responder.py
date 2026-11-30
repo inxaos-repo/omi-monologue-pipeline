@@ -180,3 +180,38 @@ def test_delegated_no_digging_when_agent_spoke():
                            Delegating(speak_after=0.05))
     assert rec["kind"] == "delegated" and not rec.get("ack")
     assert [i["text"] for i in _drain(dev)] == ["Agent answer."]
+
+
+def _chunk(arch, dev, now, text, ago_end, **kw):
+    name = time.strftime(f"omi-{dev}-%Y%m%d-%H%M%S", time.localtime(now - ago_end - 4))
+    (arch / f"{name}.chunk.json").write_text(json.dumps(
+        {"device": dev, "start": now - ago_end - 4, "end": now - ago_end, "transcript": text, **kw}))
+
+
+def test_early_ack_once_then_answer(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMI_ANSWER_ENABLED", "1")
+    arch = tmp_path / "archive"; arch.mkdir()
+    dev = "devE"; _drain(dev)
+    now = time.time()
+    _chunk(arch, dev, now, "Hey Bob, what time is it?", 0)
+    be = Fake(0.5)
+    assert responder.check(arch, now=now + 0.5, be=be) == [] and _drain(dev) == []
+    assert responder.check(arch, now=now + 2, be=be) == []
+    assert [i["source"] for i in _drain(dev)] == ["voice-ack"]
+    assert responder.check(arch, now=now + 3, be=be) == [] and _drain(dev) == []  # one ack per wake
+    assert len(responder.check(arch, now=now + 5, be=be)) == 1
+    time.sleep(0.8)
+    assert [i["source"] for i in _drain(dev)] == ["voice-answer"]  # no second digging line
+    assert responder.answers()[-1]["early_ack"]
+
+
+def test_no_early_ack_when_endpoint_already_done(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMI_ANSWER_ENABLED", "1")
+    arch = tmp_path / "archive"; arch.mkdir()
+    dev = "devF"; _drain(dev)
+    now = time.time()
+    _chunk(arch, dev, now, "Hey Bob, what's the weather?", 0)
+    assert len(responder.check(arch, now=now + 5, be=Fake(0))) == 1  # answered at first look
+    time.sleep(0.3)
+    assert [i["source"] for i in _drain(dev)] == ["voice-answer"]
+    assert responder.check(arch, now=now + 6, be=Fake(0)) == [] and _drain(dev) == []

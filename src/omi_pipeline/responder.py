@@ -7,6 +7,8 @@ Flow, per device, run after every transcribed chunk and by a 1 s ticker:
   1. voiceguard.classify. "action" -> confirmation request, spoken "needs a Telegram tap", stop.
   2. "read" -> backend.answer(question, context) in a thread. If nothing is back after
      OMI_ANSWER_ACK_S (1.5 s), queue a short in-character "digging" line first.
+   Early ack: while the endpoint window is still open, once the newest user chunk has been quiet for
+   OMI_WAKE_ACK_QUIET_S (1.5 s) after transcription, ONE digging line is queued right away (check/ack_due).
   3. speak.enqueue(device, spoken). Long answers are cut to 1-2 sentences plus "details in
      Telegram" (full text sent to Damon when OMI_TELEGRAM_BOT_TOKEN is set, always kept in
      <intake>/voice-answers.jsonl and GET /v1/voice/answers).
@@ -45,6 +47,7 @@ CONFIRM_LINES = [
 
 _lock = threading.Lock()
 _done: dict[str, float] = {}       # wake key -> handled at
+_acked: dict[str, float] = {}      # wake key -> early digging ack spoken at (one per wake)
 MAIN_SESSION = "agent:main:telegram:direct:321403065"
 _stats = {"answered": 0, "confirmations": 0, "errors": 0, "acks": 0, "last": None}
 
@@ -191,11 +194,14 @@ def handle(device: str, wake: dict, be=None) -> dict:
             box["err"] = f"{type(e).__name__}: {e}"[:200]
     th = threading.Thread(target=run, daemon=True)
     th.start()
+    if wake.get("early_ack"):
+        rec["ack"] = rec["early_ack"] = True  # digging line already spoken during endpointing
     th.join(_f("OMI_ANSWER_ACK_S", "1.5"))
-    if th.is_alive():
+    if th.is_alive() and not rec.get("ack"):
         _say(device, random.choice(DIGGING), "voice-ack")
         rec["ack"] = True
         _stats["acks"] += 1
+    if th.is_alive():
         th.join(_f("OMI_ANSWER_TIMEOUT_S", "25") + 5)
     rec["answer_latency_s"] = round(time.time() - t0, 2)
     if "err" in box or (th.is_alive()):
@@ -257,6 +263,20 @@ def ready(w: dict, chunks: list[dict], now: float) -> bool:
     return now - arrived > wait
 
 
+def ack_due(w: dict, chunks: list[dict], now: float) -> bool:
+    """Early 'digging' ack (decoupled from endpointing): the newest *user* chunk (not Bob playback, not
+    music, not near-empty) was transcribed >= OMI_WAKE_ACK_QUIET_S (1.5 s) ago, while the endpoint window
+    is still open. Bob's own playback is ignored here (never the user talking, never a trigger)."""
+    if not w or not w.get("question"):
+        return False
+    user = [c for c in chunks if c["end"] >= w["detected_at"] and not c.get("bob_playback") and not c.get("music")]
+    newest = max(user, key=lambda c: c["end"], default=None)
+    if newest is None or recent.near_empty(newest.get("text") or ""):
+        return False
+    arrived = max(newest.get("transcribed_at") or newest["end"], newest["end"])
+    return now - arrived >= _f("OMI_WAKE_ACK_QUIET_S", "1.5")
+
+
 def check(archive: Path, device: str | None = None, now: float | None = None, be=None) -> list[dict]:
     """Find completed, unanswered wake questions and answer each in a thread."""
     if not enabled():
@@ -269,15 +289,29 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
     for d in devs:
         cs = [c for c in chunks if c["device"] == d]  # find_wake skips bob-playback text itself
         w = recent.find_wake(cs)
-        if not ready(w, cs, now):
+        if not w:
             continue
         k = _key(d, w)
+        if not ready(w, cs, now):
+            if ack_due(w, cs, now):
+                with _lock:
+                    first = k not in _acked and k not in _done
+                    if first:
+                        _acked[k] = now
+                if first:
+                    _say(d, random.choice(DIGGING), "voice-ack")
+                    _stats["acks"] += 1
+            continue
+        if k in _acked:
+            w = {**w, "early_ack": True}
         with _lock:
             if k in _done:
                 continue
             _done[k] = now
             for old in [x for x, t in _done.items() if now - t > 3600]:
                 _done.pop(old, None)
+            for old in [x for x, t in _acked.items() if now - t > 3600]:
+                _acked.pop(old, None)
         threading.Thread(target=handle, args=(d, w, be), daemon=True, name=f"heybob-{d}").start()
         started.append({"device": d, **w})
     return started
