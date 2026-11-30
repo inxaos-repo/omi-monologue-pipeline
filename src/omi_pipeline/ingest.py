@@ -152,6 +152,12 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 if self.path.startswith("/v1/voice/answers"):
                     return self._reply(200, {"status": responder.status(), "answers": responder.answers()})
                 return self._reply(200, {"confirmations": voiceguard.confirmations()})
+            if urlparse(self.path).path == "/v1/voice/followup":
+                if not self._authed():
+                    return self._reply(401, {"error": "unauthorized"})
+                from . import followup
+                q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                return self._reply(200, followup.state(_safe(q.get("device", ""), "bridge")))
             if urlparse(self.path).path == "/v1/lyrics/matches":
                 if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
                     return self._reply(401, {"error": "unauthorized"})
@@ -244,14 +250,20 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 from . import playback
                 w = playback.record(intake, device, speak.get(str(data.get("id", ""))), data)
                 from . import turns
-                turns.on_played(str(data.get("id", "")), (w or {}).get("start"), (w or {}).get("end"))
+                fu = turns.on_played(str(data.get("id", "")), (w or {}).get("start"), (w or {}).get("end"))
                 log(f"speak played on {device}: id={data.get('id')} ttfa={data.get('ttfa_ms')}ms "
-                    f"played={data.get('played_ms')}ms bytes={data.get('bytes')}")
-                return self._reply(200, {"ok": True})
+                    f"played={data.get('played_ms')}ms bytes={data.get('bytes')}"
+                    + (f" followup open until {fu['until']}" if fu else ""))
+                return self._reply(200, {"ok": True, "followup": fu or {"open": False}})
             try:
                 if u.path == "/v1/speak/test":
                     item = speak.enqueue_test(device)
                 elif u.path == "/v1/speak":
+                    from . import ledger
+                    why = ledger.device_cancelled(device)
+                    if why:  # agent reply to a voice turn that turned out to be Telegram dictation
+                        ledger.log("cancel", "dictation-agent-speak", device=device, text=str(data.get("text", ""))[:200])
+                        return self._reply(200, {"ok": True, "dropped": "dictation"})
                     item = speak.enqueue(device, str(data.get("text", "")), data.get("voice"))
                 else:
                     return self._reply(404, {"error": "not found"})
@@ -291,6 +303,28 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 return self._reply(413, {"error": f"body > {MAX_BODY}"})
             body = self.rfile.read(n)
             device = _safe(q.get("device", ""), "bridge")
+            if u.path == "/v1/ledger/telegram":
+                # Telegram message from Damon (OpenClaw message:received hook): dictation dedupe + continuation
+                try:
+                    data = json.loads(body)
+                    text = str(data.get("text") or "")[:4000]
+                    ts = float(data.get("ts") or time.time())
+                    if ts > 1e12:
+                        ts /= 1000
+                except (ValueError, TypeError, AttributeError) as e:
+                    return self._reply(400, {"error": f"bad json: {e}"})
+                from . import ledger, recent
+                arch = Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive"))
+                try:
+                    cs = recent.load(arch, ts - float(os.environ.get("OMI_DICTATION_WINDOW_S", "60")) - 15, ts + 10)
+                except Exception:  # noqa: BLE001
+                    cs = []
+                out = ledger.telegram(text, ts, cs)
+                # same shared ledger event as every other input (continuation / memory dedupe)
+                ev = ledger.admit("telegram", "telegram", text, ts=ts)
+                out["event_id"], out["reason"] = ev.get("event_id"), ("dictation" if out["dictation"] else ev.get("reason"))
+                metrics.inc("omi_ledger_telegram_total", dictation=str(out["dictation"]).lower())
+                return self._reply(200, out)
             if u.path == "/v1/bridge-health":
                 if n > 4096:
                     return self._reply(413, {"error": "health body > 4096"})

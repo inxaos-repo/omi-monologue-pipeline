@@ -80,3 +80,12 @@ def test_rejects(server):
     assert post(f"{base}/v1/frames?codec=0", b"x")[0] == 415
     assert post(f"{base}/v1/frames", b"\xff\xff")[0] == 400
     assert post(f"{base}/v1/nope", b"x")[0] == 404
+
+
+def test_ledger_telegram_endpoint_and_followup_state(server):
+    tmp, base = server
+    st, out = post(base + "/v1/ledger/telegram", json.dumps({"text": "hello there friend of mine", "ts": 1}).encode())
+    assert st == 200 and out["dictation"] is False and "event_id" in out
+    assert post(base + "/v1/ledger/telegram", b"{nope")[0] == 400
+    req = urllib.request.Request(base + "/v1/voice/followup?device=phone", headers={"Authorization": "Bearer s3cret"})
+    assert json.loads(urllib.request.urlopen(req, timeout=5).read()) == {"open": False}

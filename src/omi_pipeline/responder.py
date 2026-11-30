@@ -36,8 +36,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import media, recent, speak, voiceguard
-from . import ledger, turns
+from . import followup, ledger, media, recent, speak, voiceguard
+from . import turns
 
 DIGGING = [
     "Hang on, digging.", "One sec, let me look.", "Give me a moment.", "Checking.",
@@ -233,14 +233,38 @@ def _say(device: str, text: str, source: str) -> None:
 
 
 # ---------------------------------------------------------------- core
+def _dictated(device: str, key: str | None, rec: dict, stage: str) -> bool:
+    """Retroactive cancel: a matching Telegram message (Gboard dictation) landed while this ran."""
+    why = key and ledger.cancelled(key)
+    if not why:
+        return False
+    rec.update(kind="dictation", reason=f"telegram-{why}-{stage}")
+    _stats["dictation"] = _stats.get("dictation", 0) + 1
+    ledger.log("cancel", f"dictation-{stage}", key=key, device=device, text=rec.get("question", "")[:200])
+    _log(rec)
+    turns.end(device, "dictation")
+    return True
+
+
 def handle(device: str, wake: dict, be=None) -> dict:
     t0 = time.time()
     q = wake["question"]
     rec = {"ts": t0, "device": device, "question": q, "chunk": wake.get("chunk"),
            "detected_at": wake.get("detected_at")}
-    turns.start(device, wake, t0)
+    tr = turns.start(device, wake, t0)
     if wake.get("ledger"):
         rec["ledger"] = wake["ledger"]
+    lk = wake.get("_lkey")
+    if lk:
+        ledger.bind(lk, (tr or {}).get("turn_id"))
+    if wake.get("followup"):
+        rec["followup"] = wake["followup"]
+        rec["parent_turn_id"] = wake["followup"].get("parent_turn_id")
+    hold = _f("OMI_DICTATION_HOLD_S", "0.5")  # let a racing Telegram copy of this speech land first
+    if lk and hold > 0:
+        time.sleep(hold)
+    if _dictated(device, lk, rec, "before-action"):
+        return rec
     if suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
         rec.update(kind="suppressed", reason="short-ack")
         _stats["suppressed"] = _stats.get("suppressed", 0) + 1
@@ -274,10 +298,14 @@ def handle(device: str, wake: dict, be=None) -> dict:
         return rec
     be = be or backend()
     box: dict = {}
+    ctx = wake.get("context", "")
+    if wake.get("followup"):
+        ctx = ("[Follow-up in an ongoing voice conversation (no wake word). Bob just said: "
+               f"\"{ctx[:600]}\"]")
 
     def run():
         try:
-            box["a"] = be.answer(q, wake.get("context", ""), device)
+            box["a"] = be.answer(q, ctx, device)
         except Exception as e:  # never raise into the watcher
             box["err"] = f"{type(e).__name__}: {e}"[:200]
         box["t"] = time.time()
@@ -300,6 +328,8 @@ def handle(device: str, wake: dict, be=None) -> dict:
         rec.update(kind="error", error=box.get("err", "timeout"))
         _stats["errors"] += 1
         _say(device, "Sorry, I couldn't get an answer just now.", "voice-answer")
+    elif _dictated(device, lk, rec, "before-speak"):
+        return rec
     elif box.get("a"):
         spoken, details = shape(box["a"])
         tg = bool(details) and voiceguard.telegram_send(f"🎙️ {q}\n\n{spoken}\n\n{details}")
@@ -396,10 +426,18 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
     started = []
     for d in devs:
         cs = [c for c in chunks if c["device"] == d]  # find_wake skips bob-playback text itself
+        ledger.tag(cs)
         w = recent.find_wake(cs)
+        if w and any(c.get("dictation") for c in cs if c["name"] == w["chunk"]):
+            w = None  # Omi overheard Gboard dictation already sent to Telegram: never a wake
+        fw = followup.find(d, cs, w) if followup.enabled() else None
+        if fw and fw.get("_handled"):
+            continue
+        if fw:
+            w = fw
         if not w:
             continue
-        k = _key(d, w)
+        k = w.get("_key") or _key(d, w)
         mc = media.classify(w["question"]) if media.enabled() else None
         quick = bool(mc) or short_ack(w["question"])  # never a digging line for these
         if mc and not w.get("question_complete") and ack_due(w, cs, now):
@@ -422,12 +460,26 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             if k in _done:
                 continue
             _done[k] = now
-            ev = ledger.admit("omi-wake", d, str(w.get("question") or ""), key=k, ts=now)
+            ev = ledger.admit("omi-wake-followup" if w.get("followup") else "omi-wake", d, str(w.get("question") or ""), key=k, ts=now)
             if not ev["act"]:
                 _stats["dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed"] = \
                     _stats.get("dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed", 0) + 1
                 continue
             w = {**w, "ledger": {"event_id": ev["event_id"], "reason": ev["reason"]}}
+            wch = [c["name"] for c in cs if c["end"] >= w["detected_at"] - 1
+                   and c["start"] <= w.get("question_end", w["detected_at"]) + 0.5]
+            # dictation gate: Omi overheard Gboard dictation sent (or about to be sent) to Telegram
+            ok, why = ledger.voice_gate(k, d, w["question"], w["detected_at"], wch,
+                                        kind="followup" if w.get("followup") else "wake",
+                                        event_id=ev["event_id"])
+            if not ok:
+                _stats["ledger_" + why] = _stats.get("ledger_" + why, 0) + 1
+                if w.get("followup"):
+                    followup.close(d, "ledger-" + why)
+                continue
+            w = {**w, "_lkey": k}
+            if w.get("followup"):
+                followup.accepted(d, w["followup"])
             for old in [x for x, t in _done.items() if now - t > 3600]:
                 _done.pop(old, None)
             for old in [x for x, t in _acked.items() if now - t > 3600]:

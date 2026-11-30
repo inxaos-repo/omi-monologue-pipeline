@@ -206,3 +206,152 @@ def reset() -> None:  # tests
     with _lock:
         _recent.clear()
         _shadowed.clear()
+    _reset_dictation()
+
+
+# --- Dictation layer: Gboard dictation into Telegram that the Omi pendant overheard -----------------
+# A Telegram message matching Omi speech from the previous OMI_DICTATION_WINDOW_S (60 s) is dictation:
+# those Omi chunks are tagged dictation=telegram and never act (no wake, no follow-up, no fast path).
+# Either order works: Telegram first -> voice_gate() drops the wake; Omi first -> the running turn is
+# cancelled retroactively (cancelled()/device_cancelled() before it acts or speaks).
+
+_dlock = threading.Lock()
+_tg: list[dict] = []        # recent Telegram texts {text, ts}
+_vturns: dict = {}          # voice turn key -> {device, text, ts, turn_id, chunks, cancelled}
+_dictated: dict = {}        # chunk name -> {telegram_ts, score, text}
+_SPOKEN_PUNCT = re.compile(r"\b(period|full stop|comma|question mark|exclamation (?:mark|point)|new line|colon)\b")
+
+
+def words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9']+", _SPOKEN_PUNCT.sub(" ", (text or "").lower()))
+
+
+def similarity(a: str, b: str) -> float:
+    """Share of `a`'s words found in order inside `b` (b may be a whole window of Omi speech)."""
+    wa, wb = words(a), words(b)
+    if not wa or not wb:
+        return 0.0
+    m = difflib.SequenceMatcher(None, wa, wb, autojunk=False)
+    return sum(bl.size for bl in m.get_matching_blocks()) / len(wa)
+
+
+def _min_score(n_words: int) -> float:
+    # short messages ("Sure.") need an exact hit; long dictations survive Whisper/Gboard drift
+    return 1.0 if n_words <= 3 else _f("OMI_DICTATION_MIN_SCORE", "0.6")
+
+
+def log(decision: str, reason: str, **kw) -> dict:
+    """Decision record (follow-up window + dictation) in the same ledger telemetry file."""
+    ev = {"event_id": uuid.uuid4().hex[:12], "ts": round(time.time(), 3), "source": kw.pop("source", "voice"),
+          "decision": decision, "act": decision in ("act", "open"), "reason": reason, **kw}
+    _write(ev)
+    return ev
+
+
+def telegram(text: str, ts: float | None = None, chunks: list[dict] | None = None) -> dict:
+    """Match a Telegram message against recent Omi speech. Tags matching chunks and cancels voice turns
+    built from them. Returns {dictation, score, chunks, cancelled}."""
+    ts = ts or time.time()
+    win = _f("OMI_DICTATION_WINDOW_S", "60")
+    cs = [c for c in (chunks or []) if c.get("text") and not c.get("bob_playback") and not c.get("music")
+          and c["end"] >= ts - win and c["start"] <= ts + 5]
+    n = len(words(text))
+    out = {"dictation": False, "score": 0.0, "chunks": [], "cancelled": []}
+    if n and cs:
+        out["score"] = round(similarity(text, " ".join(c["text"] for c in cs)), 2)
+        if out["score"] >= _min_score(n):
+            tw = set(words(text))
+            out["dictation"] = True
+            out["chunks"] = [c["name"] for c in cs
+                             if (cw := set(words(c["text"]))) and len(cw & tw) / len(cw) >= 0.5]
+    now = time.time()
+    with _dlock:
+        _tg.append({"text": text, "ts": ts})
+        del _tg[:-50]
+        keep = max(600.0, win * 4)
+        for k in [k for k, v in _vturns.items() if now - v["ts"] > keep]:
+            _vturns.pop(k, None)
+        for k in [k for k, v in _dictated.items() if now - v["telegram_ts"] > keep]:
+            _dictated.pop(k, None)
+        for name in out["chunks"]:
+            _dictated[name] = {"telegram_ts": ts, "score": out["score"], "text": text[:200]}
+        for k, t in _vturns.items():
+            if t.get("cancelled"):
+                continue
+            if (out["dictation"] and set(t["chunks"]) & set(out["chunks"])) or \
+               (n > 3 and t["ts"] >= ts - win and similarity(t["text"], text) >= _min_score(len(words(t["text"])))):
+                t["cancelled"] = "dictation"
+                out["cancelled"].append(t.get("turn_id") or k)
+                out["dictation"] = True
+    if out["dictation"]:
+        log("drop", "telegram-dictation", source="telegram", text=text[:200], score=out["score"],
+            chunks=out["chunks"], cancelled_turns=out["cancelled"], telegram_ts=ts)
+        with _lock:
+            _shadowed.update(out["chunks"])   # memory dedupe: these segments are the Telegram message
+    return out
+
+
+def tag(chunks: list[dict]) -> list[dict]:
+    with _dlock:
+        for c in chunks:
+            if c.get("name") in _dictated:
+                c["dictation"] = "telegram"
+    return chunks
+
+
+def recent_telegram_match(text: str, now: float | None = None) -> dict | None:
+    now = now or time.time()
+    n = len(words(text))
+    if not n:
+        return None
+    with _dlock:
+        tg = [e for e in _tg if now - e["ts"] <= _f("OMI_DICTATION_WINDOW_S", "60") + 30]
+    for e in reversed(tg):
+        s = max(similarity(text, e["text"]), similarity(e["text"], text))
+        if s >= _min_score(min(n, len(words(e["text"])))):
+            return {"text": e["text"][:200], "telegram_ts": e["ts"], "score": round(s, 2)}
+    return None
+
+
+def voice_gate(key: str, device: str, text: str, ts: float, chunks: list[str], kind: str = "wake",
+               turn_id: str | None = None, **kw) -> tuple[bool, str]:
+    """Dictation gate before a voice turn acts. Returns (act, reason); drops are logged."""
+    with _dlock:
+        tagged = [n for n in chunks if n in _dictated]
+    if tagged:
+        log("drop", "dictation-tagged", key=key, device=device, kind=kind, text=text[:200], chunks=tagged, **kw)
+        return False, "dictation"
+    m = recent_telegram_match(text)
+    if m:
+        log("drop", "dictation-telegram-first", key=key, device=device, kind=kind, text=text[:200], match=m, **kw)
+        return False, "dictation"
+    with _dlock:
+        _vturns[key] = {"device": device, "text": text, "ts": ts, "turn_id": turn_id, "chunks": list(chunks)}
+    return True, kind
+
+
+def bind(key: str, turn_id: str | None) -> None:
+    with _dlock:
+        if key in _vturns:
+            _vturns[key]["turn_id"] = turn_id
+
+
+def cancelled(key: str | None) -> str | None:
+    with _dlock:
+        t = _vturns.get(key or "")
+        return t.get("cancelled") if t else None
+
+
+def device_cancelled(device: str, within: float | None = None) -> str | None:
+    """Latest voice turn on this device was cancelled as dictation (the agent may still omi__speak)."""
+    within = _f("OMI_LEDGER_CONT_S", "120") if within is None else within
+    now = time.time()
+    with _dlock:
+        last = max((t for t in _vturns.values() if t["device"] == device and now - t["ts"] <= within),
+                   key=lambda t: t["ts"], default=None)
+        return last.get("cancelled") if last else None
+
+
+def _reset_dictation() -> None:
+    with _dlock:
+        _tg.clear(); _vturns.clear(); _dictated.clear()
