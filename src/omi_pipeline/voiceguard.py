@@ -50,6 +50,38 @@ _ACTION_RE = re.compile(rf"^\W*{_POLITE}(?:{_VERBS})\b|\b(?:can|could|would|will
 _READ_RE = re.compile(r"^\W*(?:what|whats|what's|when|where|who|whom|whose|which|why|how|is|are|"
                       r"was|were|do|does|did|have|has|had|should|tell me|remind me what|any)\b", re.I)
 
+# The only actions voice may never start by itself (Damon 2026-11-30): messaging/emailing other
+# people, spending money, deleting/overwriting data, and unlock / garage-gate open / alarm disarm.
+# Everything else is done by the action-capable "voice" gateway agent (or handed off to main Bob).
+_GATED_VERBS = (
+    r"send|text|email|e-mail|message|call|reply|respond|post|tweet|forward|invite|publish|dm|"
+    r"buy|order|purchase|pay|spend|transfer|subscribe|renew|donate|tip|"
+    r"delete|remove|erase|wipe|purge|trash|drop|overwrite|"
+    r"unlock|disarm|open (?:the )?(?:garage|gate|front door|door)"
+)
+_GATED_RE = re.compile(rf"^\W*{_POLITE}(?:{_GATED_VERBS})\b|\b(?:can|could|would|will) you (?:please )?"
+                       rf"(?:{_GATED_VERBS})\b|\b(?:let'?s|go ahead and|please) (?:{_GATED_VERBS})\b", re.I)
+
+
+def gated(question: str) -> bool:
+    """True only for the hard-gated categories (see _GATED_VERBS); needs classify() == "action"."""
+    if classify(question) != "action":
+        return False
+    q = " ".join((question or "").lower().split())
+    return bool(_GATED_RE.search(q))
+
+
+ACTION_SYSTEM = (
+    "You are Bob, Damon's assistant, answering something Damon said out loud through his Omi "
+    "pendant ('Hey Bob ...'). Your answer is spoken in his earbuds. Voice CAN act: do what he asks "
+    "with your own tools, or hand it off to main Bob as your AGENTS.md says, and say a short "
+    "'On it' or the result. Only these stay gated (Telegram OK first): messaging or emailing other "
+    "people, spending money, deleting or overwriting data, unlock / garage-gate open / alarm disarm. "
+    "The question has already been joined across transcript chunks and is complete: never say it was cut off or ask him to finish it; if the speech-to-text is garbled, act on the most likely reading. Be concise and conversational: no "
+    "markdown, no lists, no URLs. Put a 1-2 sentence spoken answer first. If more detail is "
+    "genuinely useful, add a line containing only ---DETAILS--- followed by the detail."
+)
+
 READ_ONLY_SYSTEM = (
     "You are Bob, Damon's assistant, answering a question Damon asked out loud through his Omi "
     "pendant ('Hey Bob ...'). Your answer is spoken in his earbuds. VOICE IS READ-ONLY: a voice "

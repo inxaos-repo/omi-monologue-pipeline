@@ -131,7 +131,7 @@ def test_openclaw_payload(monkeypatch):
     assert b["deliver"] is True and b["channel"] == "telegram" and b["to"] == "321403065"
     assert "omi__speak" in b["message"] and "curl" in b["message"]  # "never curl"
     assert "agent:main:telegram:direct:321403065" in b["message"] and "sessions_history" in b["message"]
-    assert "Never act" in b["message"] and fb.calls == 0
+    assert "Voice CAN act" in b["message"] and "READ-ONLY" not in b["message"] and fb.calls == 0
 
 
 @pytest.mark.parametrize("err", ["http", "url", "notok"])
@@ -319,3 +319,15 @@ def test_media_once_across_pods(tmp_path, monkeypatch):
 def test_claim(tmp_path, monkeypatch):
     monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path))
     assert responder.claim("a") and not responder.claim("a") and responder.claim("b")
+
+
+@pytest.mark.parametrize("q,g", [
+    ("delete the reminder", True), ("buy more coffee", True), ("send Sarah a message", True),
+    ("can you email the landlord", True), ("could you order a pizza", True), ("unlock the front door", True),
+    ("add milk to the shopping list", False), ("remind me to call mom", False),
+    ("let's go ahead and set up the OpenClaw Home Assistant plugin", False),
+    ("go ahead and merge the PR", False), ("please turn off the lights", False),
+    ("what's the weather tomorrow", False),
+])
+def test_gated(q, g):
+    assert voiceguard.gated(q) is g

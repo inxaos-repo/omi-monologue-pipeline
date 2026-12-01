@@ -99,7 +99,7 @@ class OpenClawAnswer:
         self.fallback = fallback or AnthropicAnswer()
 
     def prompt(self, question: str, context: str, device: str) -> str:
-        return (f"[VOICE REQUEST, READ-ONLY] {voiceguard.READ_ONLY_SYSTEM}\n\n"
+        return (f"[VOICE REQUEST] {voiceguard.ACTION_SYSTEM}\n\n"
                 f"Damon asked this out loud via his Omi pendant (device {device}).\n"
                 f"Recent things he said before the question (noisy speech-to-text):\n"
                 f"{context[-3000:] or '(nothing)'}\n\n"
@@ -113,9 +113,11 @@ class OpenClawAnswer:
                    f"2. Speak the answer by calling the omi__speak tool once with text = 1-2 short plain "
                    f"sentences (no markdown) and device = \"{device}\". Use the tool, never curl or HTTP.\n") +
                 f"3. Your normal reply is sent to Damon in Telegram: put the full answer there.\n"
-                f"4. Never act (no changes, messages, purchases, merges, restarts). If he asked for an "
-                f"action, propose it in your reply so he can confirm it in Telegram.\n"
-                f"5. One exception to 4: if the text above has a [Home control: ...] note, do that one Home "
+                f"4. If he asked for something, do it: use your own tools, or hand it off to main Bob with "
+                f"sessions_send (sessionKey {MAIN_SESSION}) including his words, then say 'On it'. Never "
+                f"answer 'main Bob can do that from Telegram'. Only messaging/emailing other people, spending, "
+                f"deleting/overwriting data and unlock/garage/alarm need his OK: end with 'APPROVAL NEEDED: <action>'.\n"
+                f"5. Home control: if the text above has a [Home control: ...] note, do that one Home "
                 f"Assistant action with omi__ha_call as the note says (it is logged and gated), then speak a "
                 f"one-line confirmation. If it returns APPROVAL NEEDED, say so and end your reply with that line.")
 
@@ -327,7 +329,11 @@ def handle(device: str, wake: dict, be=None) -> dict:
                    f"omi__ha_call tool, agent=\"voice\", turn_id=\"{tid}\", device=\"{device}\". Use omi__ha_search "
                    f"to find the entity. Unlock, garage open, alarm disarm and deletes return APPROVAL NEEDED: say "
                    f"that and stop.]")
-    if not hc and voiceguard.classify(q) == "action":
+    be = be or backend()
+    # The action-capable gateway agent handles ordinary actions itself; only the hard-gated ones
+    # (other people, money, deletes, unlock/garage/alarm) and toolless backends get a confirmation.
+    if not hc and (voiceguard.gated(q) if isinstance(be, OpenClawAnswer)
+                   else voiceguard.classify(q) == "action"):
         turns.mark(device, "dispatch")
         c = voiceguard.request_confirmation(q, device, wake)
         turns.mark(device, "action_done")
