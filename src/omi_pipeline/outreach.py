@@ -219,7 +219,7 @@ def _try_speak(rec: dict, now: float) -> bool:
         return False
     with _lock:
         rec.update(status="spoken", surface="voice", spoken_at=round(time.time(), 3), speak_id=item.get("id"),
-                   duck=rec["urgency"] == "urgent")
+                   duck=rec["urgency"] == "urgent" or _f("OMI_OUTREACH_DUCK", "1") > 0)
         rec.pop("waiting_on", None)
         _by_item[str(item.get("id"))] = rec["id"]
         _sent.append(time.time())
@@ -229,7 +229,7 @@ def _try_speak(rec: dict, now: float) -> bool:
 
 
 def speak_meta(item_id: str) -> dict:
-    """Extra fields for /v1/speak/next: haptic buzz before speech, duck media when urgent."""
+    """Extra fields for /v1/speak/next: haptic buzz before speech, duck media (urgent, or always when OMI_OUTREACH_DUCK=1, the default)."""
     with _lock:
         oid = _by_item.get(str(item_id))
         rec = _recs.get(oid) if oid else None

@@ -32,6 +32,7 @@ def test_normal_mode_speaks_and_answer_returns_to_asker(monkeypatch, tmp_path, _
     r = outreach.ask("Your Vault token expires tomorrow. Renew it now?", source="automation:vault", device="phone")
     assert r["status"] == "spoken" and r["surface"] == "voice"
     assert outreach.speak_meta(r["speak_id"])["buzz"] == "outreach"
+    assert outreach.speak_meta(r["speak_id"])["duck"] is True  # normal outreach ducks too (OMI_OUTREACH_DUCK=1)
     pe = time.time() - 3
     fu = outreach.on_played(r["speak_id"], pe)
     assert fu and followup.state("phone")["open"]
