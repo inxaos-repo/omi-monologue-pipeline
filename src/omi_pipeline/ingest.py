@@ -190,7 +190,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 from . import followup
                 q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
                 return self._reply(200, followup.state(_safe(q.get("device", ""), "bridge")))
-            if urlparse(self.path).path in ("/v1/ha/actions", "/v1/ha/search", "/v1/ha/status"):
+            if urlparse(self.path).path in ("/v1/ha/actions", "/v1/ha/search", "/v1/ha/status", "/v1/ha/resolve"):
                 if not self._authed():
                     return self._reply(401, {"error": "unauthorized"})
                 from . import haact, halisten
@@ -203,6 +203,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                         return self._reply(200, {"actions": rows, "lines": [haact.summary_line(r) for r in rows]})
                     if pth == "/v1/ha/search":
                         return self._reply(200, {"entities": haact.search(q.get("q", ""), q.get("domain"))})
+                    if pth == "/v1/ha/resolve":  # dry run: what a voice command would do; calls no service
+                        return self._reply(200, haact.dry_run(q.get("q", "")))
                     return self._reply(200, {"listener": halisten.status(), "log": str(haact.log_path())})
                 except Exception as e:
                     return self._reply(502, {"error": f"{type(e).__name__}: {e}"[:200]})

@@ -274,18 +274,105 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         return {"ok": False, "error": err}
 
 
-def search(q: str, domain: str | None = None, limit: int = 15) -> list[dict]:
-    words = [w for w in re.findall(r"[a-z0-9]+", (q or "").lower()) if w not in STOP]
+_meta_cache: dict = {"t": 0.0, "meta": {}}
+
+
+def _fetch_meta() -> dict:
+    """Entity registry aliases + area name per entity (entity area, else its device's area)."""
+    t = float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+    with hawire.HAWS(timeout=t) as ws:
+        ents = ws.command({"type": "config/entity_registry/list"}, timeout=t) or []
+        devs = {d["id"]: d for d in (ws.command({"type": "config/device_registry/list"}, timeout=t) or [])}
+        areas = {a["area_id"]: a.get("name") or a["area_id"]
+                 for a in (ws.command({"type": "config/area_registry/list"}, timeout=t) or [])}
+        ids = [e["entity_id"] for e in ents if e.get("entity_id", "").split(".")[0] in META_DOMAINS]
+        full: dict = {}
+        for i in range(0, len(ids), 300):
+            full.update(ws.command({"type": "config/entity_registry/get_entries", "entity_ids": ids[i:i + 300]},
+                                   timeout=t) or {})
+    out = {}
+    for e in ents:
+        eid = e.get("entity_id", "")
+        f = full.get(eid) or {}
+        area_id = e.get("area_id") or (devs.get(e.get("device_id") or "") or {}).get("area_id")
+        al = [a for a in (f.get("aliases") or []) if isinstance(a, str) and a.strip()]
+        out[eid] = {"aliases": al, "area": areas.get(area_id) if area_id else None, "name": e.get("name")}
+    return out
+
+
+META_DOMAINS = ("light", "switch", "media_player", "climate", "scene", "cover", "fan", "remote")
+
+
+def meta(max_age: float = 600.0) -> dict:
+    """{entity_id: {aliases, area, name}}; cached; {} when HA's registry isn't reachable (never raises)."""
+    if time.time() - _meta_cache["t"] < max_age and _meta_cache["meta"]:
+        return _meta_cache["meta"]
+    if not configured():
+        return {}
+    try:
+        m = _fetch_meta()
+    except Exception:
+        _meta_cache["t"] = time.time() - max_age + 60  # retry in a minute
+        return _meta_cache["meta"]
+    _meta_cache.update(t=time.time(), meta=m)
+    return m
+
+
+def annotate(st: list[dict], m: dict | None = None) -> list[dict]:
+    """States + `_aliases`/`_area` from the registry (entries that already carry them are kept)."""
+    m = meta() if m is None else m
+    if not m:
+        return st
     out = []
-    for s in states():
+    for s in st:
+        x = m.get(s.get("entity_id", ""))
+        if x and "_aliases" not in s:
+            names = list(x.get("aliases") or []) + ([x["name"]] if x.get("name") else [])
+            s = {**s, "_aliases": names, "_area": x.get("area")}
+        out.append(s)
+    return out
+
+
+def _norm(s) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", str(s or "").lower().replace("'", "")))
+
+
+def _names(s: dict) -> list[str]:
+    """Normalised friendly name + registry aliases/name for one state."""
+    return [n for n in [_norm((s.get("attributes") or {}).get("friendly_name"))] + [_norm(a) for a in s.get("_aliases") or []] if n]
+
+
+def search(q: str, domain: str | None = None, limit: int = 15) -> list[dict]:
+    """Alias/area-aware entity search. Best first: exact alias/name match, then available entities;
+    unavailable ones sort last (and are labelled) so the agent never picks a dead duplicate."""
+    words = [w for w in re.findall(r"[a-z0-9]+", (q or "").lower()) if w not in STOP or w == "room"]
+    phrase = _norm(q)
+    out = []
+    for s in annotate(states()):
         eid = s.get("entity_id", "")
         if domain and not eid.startswith(domain + "."):
             continue
         name = (s.get("attributes") or {}).get("friendly_name", "")
-        hay = f"{eid} {name}".lower().replace("_", " ")
-        if all(w in hay for w in words):
-            out.append({"entity_id": eid, "name": name, "state": s.get("state")})
-    return out[:limit]
+        names = _names(s)
+        hay = " ".join([eid.replace("_", " ").lower(), name.lower(), " ".join(names), _norm(s.get("_area"))])
+        if not all(w in hay for w in words):
+            continue
+        score = 0
+        if phrase and phrase in names:
+            score += 100
+        elif phrase and any(phrase in n for n in names):
+            score += 30
+        st = s.get("state")
+        if st in ("unavailable", "unknown") or st is None:
+            score -= 200
+        r = {"entity_id": eid, "name": name, "state": st}
+        if s.get("_aliases"):
+            r["aliases"] = s["_aliases"]
+        if s.get("_area"):
+            r["area"] = s["_area"]
+        out.append((score, len(out), r))
+    out.sort(key=lambda x: (-x[0], x[1]))
+    return [r for _, _, r in out[:limit]]
 
 
 ON_STATES = {"on", "open", "playing", "heat", "cool", "heat_cool", "auto"}
@@ -356,6 +443,9 @@ def classify(text: str) -> dict | None:
     if m:
         a, b = m.groups()
         on, tgt = (a, b) if a in ("on", "off") else (b, a)
+        parts = [p.strip() for p in re.split(r"\s+and\s+(?:the\s+)?|\s*,\s*", tgt) if p.strip()]
+        if len(parts) > 1:
+            return {"action": f"turn_{on}", "target": tgt, "targets": parts}
         return {"action": f"turn_{on}", "target": tgt}
     m = re.match(r"^(?:set|dim|brighten|put) (?:the )?(.+?) (?:to|at) (\w+) ?(?:%|percent)?$", t)
     if m and re.search(r"\b(light|lights|lamp|lamps)\b", m.group(1)) and _num(m.group(2)) is not None:
@@ -378,7 +468,7 @@ def classify(text: str) -> dict | None:
 
 def _domains_for(cmd: dict) -> tuple[str, ...]:
     return {"brightness": ("light",), "temperature": ("climate",), "scene": ("scene",),
-            "cover_position": ("cover",)}.get(cmd["action"], ("light", "switch"))
+            "cover_position": ("cover",)}.get(cmd["action"], ("light", "switch", "media_player"))
 
 
 def resolve(cmd: dict, st: list[dict]) -> tuple[list[str] | None, str | None]:
@@ -397,6 +487,12 @@ def resolve(cmd: dict, st: list[dict]) -> tuple[list[str] | None, str | None]:
     phrase = " ".join(w for w in re.findall(r"[a-z0-9]+", raw.lower().replace("'", "")) if w not in ("the", "my", "a"))
     variants = {phrase, re.sub(r"s$", "", phrase), phrase + "s"}
 
+    # 0) an HA entity alias / registry name equal to the phrase wins outright ("media room receiver" ->
+    #    the Yamaha, never an offline Onkyo copy). Only available entities are candidates.
+    al = [s for s in cands if any(_norm(a) in variants for a in s.get("_aliases") or [])]
+    if len(al) == 1:
+        return [al[0]["entity_id"]], None
+
     def nm(s):
         return " ".join(re.findall(r"[a-z0-9]+", str((s.get("attributes") or {}).get("friendly_name", "")).lower().replace("'", "")))
     for dom in doms:
@@ -408,7 +504,8 @@ def resolve(cmd: dict, st: list[dict]) -> tuple[list[str] | None, str | None]:
 
     def hay(s):
         n = str((s.get("attributes") or {}).get("friendly_name", "")).lower()
-        return re.sub(r"[^a-z0-9 ]", " ", f"{s['entity_id'].split('.', 1)[1].replace('_', ' ')} {n}")
+        extra = " ".join(_names(s)[1:] + [_norm(s.get("_area"))])
+        return re.sub(r"[^a-z0-9 ]", " ", f"{s['entity_id'].split('.', 1)[1].replace('_', ' ')} {n} {extra}")
     ws = [w.rstrip("s") for w in words]
     hits = [s for s in cands if all(re.search(rf"\b{re.escape(w)}", hay(s)) for w in ws)]
     if not hits:
@@ -457,6 +554,10 @@ def fast(cmd: dict, *, device: str | None, turn_id: str | None, transcript: str 
         st = st if st is not None else states()
     except Exception as e:
         return {"handled": False, "fallback_reason": f"states: {type(e).__name__}"}
+    st = annotate(st)
+    if cmd.get("targets"):
+        return _fast_multi(cmd, device=device, turn_id=turn_id, transcript=transcript, caller=caller, st=st,
+                           source_event=source_event)
     ents, why = resolve(cmd, st)
     if not ents:
         return {"handled": False, "fallback_reason": why}
@@ -479,12 +580,92 @@ def fast(cmd: dict, *, device: str | None, turn_id: str | None, transcript: str 
             "data": data, "context_id": r.get("context_id")}
 
 
+def _areas(st: list[dict]) -> list[str]:
+    return sorted({_norm(s.get("_area")) for s in st if s.get("_area")} | {"media room", "loft"}, key=len, reverse=True)
+
+
+def split_targets(cmd: dict, st: list[dict]) -> list[str]:
+    """'the media room tv and the receiver' -> ['media room tv', 'media room receiver']: a later part
+    without a room inherits the room named by an earlier part."""
+    areas, cur, out = _areas(st), None, []
+    for p in cmd.get("targets") or [cmd.get("target") or ""]:
+        n = _norm(re.sub(r"^(the|my)\s+", "", p.strip()))
+        a = next((x for x in areas if re.search(rf"\b{re.escape(x)}\b", n)), None)
+        if a:
+            cur = a
+        elif cur:
+            n = f"{cur} {n}"
+        out.append(n)
+    return out
+
+
+def resolve_all(cmd: dict, st: list[dict]) -> tuple[list[tuple[str, list[str]]] | None, str | None]:
+    res = []
+    for t in split_targets(cmd, st):
+        ents, why = resolve({**cmd, "target": t, "targets": None}, st)
+        if not ents:
+            return None, why
+        res.append((t, ents))
+    return res, None
+
+
+def _fast_multi(cmd: dict, *, device, turn_id, transcript, caller, st, source_event) -> dict:
+    res, why = resolve_all(cmd, st)
+    if not res:
+        return {"handled": False, "fallback_reason": why}
+    ents = [e for _, es in res for e in es]
+    for e in ents:
+        if gate(e.split(".")[0], cmd["action"], [e], st):
+            return {"handled": False, "fallback_reason": "gated"}
+    svc = cmd["action"]
+    todo = [e for e in ents if not state_holds(svc, [e], st)]
+    word = svc.split("_")[1]
+    names = " and ".join(_name(es[0], st) if len(es) == 1 else t for t, es in res)
+    if not todo:
+        return {"handled": True, "ok": True, "already": f"already {word}", "spoken": f"{names} already {word}.",
+                "service": f"homeassistant.{svc}", "entities": ents}
+    by_dom: dict = {}
+    for e in todo:
+        by_dom.setdefault(e.split(".")[0], []).append(e)
+    ok, ctx = True, None
+    for dom, es in by_dom.items():
+        r = call(dom, svc, {}, entities=es, path="fast", device=device, turn_id=turn_id, transcript=transcript,
+                 caller=caller)
+        ok = ok and bool(r.get("ok"))
+        ctx = ctx or r.get("context_id")
+    if not ok:
+        return {"handled": True, "ok": False, "spoken": "Couldn't reach Home Assistant.",
+                "service": f"homeassistant.{svc}", "entities": ents}
+    return {"handled": True, "ok": True, "spoken": f"{names} {word}.", "service": f"homeassistant.{svc}",
+            "entities": ents, "context_id": ctx}
+
+
+def dry_run(text: str, st: list[dict] | None = None) -> dict:
+    """Resolve-only: what a voice command would do, without calling HA services."""
+    from . import musicmove
+    mm = musicmove.classify(text)
+    if mm:
+        return {"kind": "music_move", "cmd": mm, "plan": musicmove.plan(mm, dry=True)}
+    cmd = classify(text)
+    if not cmd:
+        return {"kind": None}
+    st = annotate(st if st is not None else states())
+    if cmd.get("targets"):
+        res, why = resolve_all(cmd, st)
+        return {"kind": "ha", "cmd": cmd, "resolved": [{"target": t, "entities": e} for t, e in res or []],
+                "fallback_reason": why}
+    ents, why = resolve(cmd, st)
+    return {"kind": "ha", "cmd": cmd, "entities": ents, "fallback_reason": why,
+            "plan": list(plan(cmd, ents, st)) if ents else None}
+
+
 def reset() -> None:  # tests
     with _lock:
         _bob_ctx.clear()
         _logged.clear()
         _retain_q.clear()
     _states_cache.update(t=0.0, states=[])
+    _meta_cache.update(t=0.0, meta={})
 
 
 def enabled() -> bool:
