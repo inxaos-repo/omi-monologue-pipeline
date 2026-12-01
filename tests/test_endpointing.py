@@ -4,6 +4,16 @@ from omi_pipeline import recent as R, responder
 T0 = 1_800_000_000.0
 LAG = 3.0  # transcription lag after a chunk ends
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _legacy_10s_chunk_timers(monkeypatch):
+    # these cases model the old 10 s phone chunks; the 2 s-chunk defaults (max 10 s, unfinished 6 s)
+    # are covered in test_fast_endpoint.py
+    monkeypatch.setenv("OMI_WAKE_UNFINISHED_S", "14")
+    monkeypatch.setenv("OMI_WAKE_MAX_S", "30")
+
 
 def ch(i, text, lag=LAG, **kw):
     s = T0 + 10 * i

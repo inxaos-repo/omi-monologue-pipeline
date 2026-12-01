@@ -12,6 +12,8 @@ Endpoints (all POST bodies raw, `Authorization: Bearer $OMI_INGEST_TOKEN` if set
   GET/POST /v1/mode, POST /v1/mode/command, POST /v1/surface  (mode.py / surfaces.py)
   POST /v1/bridge-health?device=D       body = JSON health line (rssi, ram_q, spool, posts_ok, wake_*, ...)
   POST /v1/bridge-log?device=D          body = UTF-8 app log lines, appended to <intake>/../bridge-logs/D.log
+  POST /v1/bridge-log?device=D&kind=trace  body = JSON lines, one per-turn phone trace -> telemetry
+        phone-YYYY-MM-DD.jsonl, joined into GET /v1/voice/turns as "phone" (turn_id or wake time)
   POST /v1/segments?device=D&start=EPOCH&ext=ogg
         body = complete audio file (ogg/opus/wav/m4a/mp3/flac/webm)
   POST /v1/frames?device=D&start=EPOCH[&format=lp16|omi-sd][&codec=21]
@@ -465,6 +467,16 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             if u.path == "/v1/bridge-log":
                 if n > LOG_MAX_POST:
                     return self._reply(413, {"error": f"log body > {LOG_MAX_POST}"})
+                if q.get("kind") == "trace":  # per-turn phone trace JSON lines (wake/VAD/chunk/upload/play)
+                    n_ok = 0
+                    for line in body.decode("utf-8", "replace").splitlines():
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(rec, dict):
+                            turns.phone_trace(device, rec); n_ok += 1
+                    return self._reply(200, {"device": device, "traces": n_ok})
                 f = append_bridge_log(intake, device, body)
                 return self._reply(200, {"device": device, "file": f.name, "bytes": n})
             try:

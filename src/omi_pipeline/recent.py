@@ -103,6 +103,7 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     return {"detected_at": round(c["start"] + frac * (c["end"] - c["start"]), 2), "chunk": c["name"],
             "question": question, "question_complete": ended and bool(question),
             "question_end": prev_end, "unfinished": unfinished(question),
+            "parts": [t for t in q if t],  # per-chunk pieces, for the fast-intent prefix endpoint
             "context": " ".join(t for t in before if t).strip()}
 
 

@@ -42,8 +42,8 @@ PHONE = ("wake_phone", "speech_end_est", "chunk_sent")  # phone clock: shown, no
 SIDE = ("ack_queued",)  # parallel branch: not a delta anchor
 BUCKETS = (0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 7.5, 10, 15, 20, 30, 60)
 ACK_SOURCES = ("voice-ack", "voice-confirm")
-TIMER_ENV = (("OMI_WAKE_QUIET_S", "4"), ("OMI_WAKE_ACK_QUIET_S", "1.5"), ("OMI_WAKE_UNFINISHED_S", "14"),
-             ("OMI_WAKE_MAX_S", "30"), ("OMI_WATCH_SETTLE_S", "1"), ("OMI_WATCH_RESCAN_S", "0.25"),
+TIMER_ENV = (("OMI_WAKE_QUIET_S", "4"), ("OMI_WAKE_ACK_QUIET_S", "1.5"), ("OMI_WAKE_UNFINISHED_S", "6"),
+             ("OMI_WAKE_MAX_S", "10"), ("OMI_WATCH_SETTLE_S", "1"), ("OMI_WATCH_RESCAN_S", "0.25"),
              ("OMI_ANSWER_ACK_S", "1.5"))
 PATHS = {"media": "fast-media", "ha": "fast-ha", "ha_done": "fast-ha", "confirmation": "confirmation", "suppressed": "suppressed",
          "answer": "agent", "delegated": "agent", "error": "agent"}
@@ -128,6 +128,8 @@ def start(device: str, wake: dict, t0: float) -> dict:
             tr["_t"]["wake_phone"] = min(wakes)
         if wake.get("ledger"):
             tr["ledger"] = wake["ledger"]
+        if wake.get("endpoint_reason"):
+            tr["endpoint_reason"] = wake["endpoint_reason"]  # fast_intent / silence / max
         fu = wake.get("followup")
         if fu:
             tr["parent_turn_id"] = fu.get("parent_turn_id")
@@ -258,9 +260,9 @@ def prune(now: float | None = None) -> list[str]:
     out = []
     if keep <= 0 or not _dir().is_dir():
         return out
-    for f in _dir().glob("turns-*.jsonl"):
+    for f in list(_dir().glob("turns-*.jsonl")) + list(_trace_dir().glob("phone-*.jsonl")):
         try:
-            day = datetime.strptime(f.stem[6:], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+            day = datetime.strptime(f.stem.split("-", 1)[1], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
         except ValueError:
             continue
         if now - (day + 86400) > keep:
@@ -292,6 +294,9 @@ def _finish_locked(tr: dict, reason: str) -> dict:
         if s not in SIDE:
             prev = s
     tr["d_ms"] = d
+    tr["where_ms"] = where(tr["t"])
+    for k, v in tr["where_ms"].items():
+        _observe("omi_voice_where_seconds", k, max(v, 0) / 1000)
     anchor = tr["t"].get("chunk_recv") or tr["t"].get("endpoint")
     tr["from_recv_ms"] = {}
     for s in ("endpoint", "dispatch", "action_done", "ack_queued", "speak_queued", "tts_first_byte",
@@ -310,13 +315,81 @@ def _finish_locked(tr: dict, reason: str) -> dict:
     return tr
 
 
+# "where did the time go": wake -> reply, by phase. Phone-clock stamps (wake_phone, chunk_sent) vs
+# server stamps can skew by the phone clock offset; phone_capture is phone-only so it is exact.
+WHERE = (("phone_capture", "wake_phone", "chunk_sent"),   # phone waited for VAD gap / chunk to close
+         ("upload", "chunk_sent", "chunk_recv"),          # network + spool (cross-clock)
+         ("asr_queue", "chunk_recv", "asr_start"),
+         ("asr", "asr_start", "asr_end"),
+         ("endpoint_wait", "asr_end", "endpoint"),        # server waiting for silence / max cap
+         ("dispatch", "endpoint", "dispatch"),
+         ("agent", "dispatch", "agent_return"),
+         ("action", "dispatch", "action_done"),
+         ("tts", "speak_queued", "tts_first_byte"),
+         ("to_playback", "tts_first_byte", "playback_start"),
+         ("playback", "playback_start", "playback_end"),
+         ("total", "wake_phone", "playback_start"))
+
+
+def where(t: dict) -> dict:
+    return {k: t[b] - t[a] for k, a, b in WHERE if isinstance(t.get(a), (int, float)) and isinstance(t.get(b), (int, float))}
+
+
+def _trace_dir() -> Path:
+    return _dir() / "diag"  # /data/telemetry/diag
+
+
+def phone_trace(device: str, rec: dict) -> dict:
+    """Store one phone-side per-turn trace (from POST /v1/bridge-log?kind=trace) next to the turn
+    telemetry, as phone-YYYY-MM-DD.jsonl (pruned with the turns files). Joined to server turns by
+    turn_id, else by the phone wake time (wake_phone within 3 s) in recent()."""
+    rec = {**rec, "device": device, "received": int(time.time() * 1000)}
+    day = datetime.fromtimestamp((rec.get("wake_ms") or rec["received"]) / 1000, timezone.utc)
+    try:
+        _trace_dir().mkdir(parents=True, exist_ok=True)
+        with (_trace_dir() / f"phone-{day:%Y-%m-%d}.jsonl").open("a") as f:
+            f.write(json.dumps(rec, default=str) + "\n")
+    except OSError:
+        pass
+    return rec
+
+
+def _traces(days: list[str]) -> list[dict]:
+    out = []
+    for d in days:
+        f = _trace_dir() / f"phone-{d}.jsonl"
+        if f.is_file():
+            for x in f.read_text().splitlines():
+                try:
+                    out.append(json.loads(x))
+                except ValueError:
+                    pass
+    return out
+
+
+def join_traces(rows: list[dict]) -> list[dict]:
+    days = sorted({p.name[6:16] for p in _trace_dir().glob("phone-*.jsonl")}) if _trace_dir().is_dir() else []
+    tr = _traces(days[-3:])
+    if not tr:
+        return rows
+    for r in rows:
+        wp = (r.get("t") or {}).get("wake_phone")
+        for x in tr:
+            if (x.get("turn_id") and x["turn_id"] == r.get("turn_id")) or (
+                    wp and x.get("wake_ms") and x.get("device") == r.get("device") and abs(x["wake_ms"] - wp) <= 3000):
+                r["phone"] = x
+                break
+    return rows
+
+
 def render() -> list[str]:
     out: list[str] = []
     with _lock:
         hist = {k: list(v) for k, v in _hist.items()}
     for metric, help_, lab in (
             ("omi_voice_stage_seconds", "Voice turn: seconds from the previous stage to this stage", "stage"),
-            ("omi_voice_turn_seconds", "Voice turn: seconds from the command's last speech chunk arriving", "until")):
+            ("omi_voice_turn_seconds", "Voice turn: seconds from the command's last speech chunk arriving", "until"),
+            ("omi_voice_where_seconds", "Voice turn: seconds spent per phase, wake to reply", "phase")):
         out += [f"# HELP {metric} {help_}", f"# TYPE {metric} histogram"]
         for (m, label), h in sorted(hist.items()):
             if m != metric:
@@ -336,7 +409,7 @@ def recent(limit: int = 50) -> list[dict]:
         rows = [json.loads(x) for x in f.read_text().splitlines() if x.strip()] + rows
         if len(rows) >= limit:
             break
-    return rows[-limit:]
+    return join_traces(rows[-limit:])
 
 
 def reset() -> None:  # tests
