@@ -113,6 +113,12 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
     from . import outreach
     outreach.configure(Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive")))
     class H(BaseHTTPRequestHandler):
+        def handle(self):
+            try:
+                super().handle()
+            except (BrokenPipeError, ConnectionResetError) as e:
+                print(f"[omi-ingest] client {self.client_address[0]} disconnected ({type(e).__name__})", flush=True)
+
         server_version = "omi-ingest/1"
 
         def log_message(self, fmt, *a):  # quieter default logging
@@ -309,7 +315,6 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 metrics.inc("omi_speak_played_total", device=device)
                 from . import playback
                 w = playback.record(intake, device, speak.get(str(data.get("id", ""))), data)
-                from . import turns
                 fu = turns.on_played(str(data.get("id", "")), (w or {}).get("start"), (w or {}).get("end"))
                 if not fu:
                     from . import outreach
@@ -395,7 +400,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 except ValueError:
                     return self._reply(400, {"error": "bad json"})
                 from . import haact
-                from . import turns as _turns  # do_POST imports turns locally further down
+                _turns = turns  # module imported once in make_handler (never re-import locally: makes 'turns' a local -> UnboundLocalError)
                 if not j.get("domain") or not j.get("service"):
                     return self._reply(400, {"error": "domain and service required"})
                 agent = j.get("agent")
@@ -514,7 +519,6 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             except ValueError as e:
                 return self._reply(400, {"error": str(e)})
             metrics.inc("omi_segments_stored_total", device=device)
-            from . import turns
 
             def _ms(k):
                 try:

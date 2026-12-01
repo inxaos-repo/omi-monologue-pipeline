@@ -190,6 +190,7 @@ def _chunk(arch, dev, now, text, ago_end, **kw):
 
 def test_early_ack_once_then_answer(tmp_path, monkeypatch):
     monkeypatch.setenv("OMI_ANSWER_ENABLED", "1")
+    monkeypatch.setenv("OMI_WAKE_QUIET_S", "4")  # timings below model the old 4 s quiet window
     arch = tmp_path / "archive"; arch.mkdir()
     dev = "devE"; _drain(dev)
     now = time.time()
@@ -240,6 +241,7 @@ class FakeMedia:
 
 def test_media_no_ack_and_fast(tmp_path, monkeypatch):
     monkeypatch.setenv("OMI_ANSWER_ENABLED", "1")
+    monkeypatch.setenv("OMI_WAKE_QUIET_S", "4")  # timings below model the old 4 s quiet window
     fm = FakeMedia(); monkeypatch.setattr(responder.media, "execute", fm)
     arch = tmp_path / "archive"; arch.mkdir()
     dev = "devM"; _drain(dev)
