@@ -36,7 +36,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import followup, haact, ledger, media, mode, recent, speak, voiceguard
+from . import followup, haact, ledger, media, mode, recent, speak, voiceguard, musicmove
 from . import turns
 
 DIGGING = [
@@ -286,6 +286,20 @@ def handle(device: str, wake: dict, be=None) -> dict:
         _stats["suppressed"] = _stats.get("suppressed", 0) + 1
         _log(rec)
         return rec
+    mm = musicmove.classify(q) if musicmove.enabled() and haact.enabled() else None
+    if mm:  # 'play in the media room' / 'move the music to the loft': Spotify source switch, no LLM
+        turns.mark(device, "dispatch")
+        r = musicmove.execute(mm, device=device, turn_id=tid, transcript=q)
+        turns.mark(device, "action_done")
+        _say(device, r["spoken"], "voice-music-move")
+        tg = voiceguard.telegram_send(f"🎵 {q} -> {r.get('source') or mm['source']}: "
+                                      f"{'ok' if r['ok'] else r.get('error')}")
+        rec.update(kind="music_move", music_cmd=mm, ok=r["ok"], error=r.get("error"), spoken=r["spoken"],
+                   telegram=tg, answer_latency_s=round(time.time() - t0, 2))
+        _stats["music_move"] = _stats.get("music_move", 0) + 1
+        _log(rec)
+        _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
+        return rec
     mc = wake.get("media_cmd") or (media.classify(q) if media.enabled() else None)
     if mc:  # voice media transport control: act on HA directly, no LLM round-trip
         turns.mark(device, "dispatch")
@@ -495,6 +509,9 @@ def fast_intent(w: dict) -> dict | None:
             mp = None
         if mp and mp.get("action") == "set":
             return {"question": q, "kind": "mode", "cmd": mp}
+        mm = musicmove.classify(q) if musicmove.enabled() else None
+        if mm:
+            return {"question": q, "kind": "music_move", "cmd": mm}
         mc = media.classify(q) if media.enabled() else None
         if mc:
             return {"question": q, "kind": "media", "cmd": mc}
