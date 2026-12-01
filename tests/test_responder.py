@@ -246,8 +246,8 @@ def test_media_no_ack_and_fast(tmp_path, monkeypatch):
     now = time.time()
     _chunk(arch, dev, now, "Hey Bob, skip?", 0)
     be = Fake(0)
-    assert responder.check(arch, now=now + 0.5, be=be) == [] and _drain(dev) == []
-    assert len(responder.check(arch, now=now + 2, be=be)) == 1  # at the 1.5 s gap, before the 4 s endpoint
+    # complete fast-path command: endpoints on first look (fast_intent), no 1.5 s / 4 s wait
+    assert len(responder.check(arch, now=now + 0.5, be=be)) == 1
     time.sleep(0.3)
     assert [i["source"] for i in _drain(dev)] == ["voice-media"]  # no digging line
     assert be.calls == 0 and len(fm.calls) == 1

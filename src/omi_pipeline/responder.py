@@ -421,32 +421,81 @@ def _key(device: str, w: dict) -> str:
     return f"{device}:{w.get('chunk')}:{w.get('detected_at')}"
 
 
-def ready(w: dict, chunks: list[dict], now: float) -> bool:
-    """Endpointing (issue #49 endpointing fix). Chunks are ~10 s and transcribed after they end, so a question
+def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
+    """Endpointing (issue #49 endpointing fix). Chunks are transcribed after they end, so a question
     is done only when:
-      (a) a following chunk came back (near-)empty, music, or after a real gap (find_wake), or
+      (a) a following chunk came back (near-)empty, music, or after a real gap (find_wake) -> "silence"
       (b) nothing new for OMI_WAKE_QUIET_S (4 s) after the newest chunk was *transcribed*
           (its end + transcription lag); if the text looks unfinished ('...' or no . ? !) the
-          wait is a full chunk longer (OMI_WAKE_UNFINISHED_S, 14 s) for the next piece, or
-      (c) the question has run OMI_WAKE_MAX_S (30 s) of speech, or that long past detection
-          plus the transcription lag (safety net)."""
+          wait is longer (OMI_WAKE_UNFINISHED_S, 6 s) for the next piece -> "silence", or
+      (c) the question has run OMI_WAKE_MAX_S (10 s) of speech, or that long past detection
+          plus the transcription lag (safety net; music defeats silence detection) -> "max".
+    Fast-path commands (media / HA / mode) end earlier via fast_intent()."""
     if not w or not w.get("question"):
-        return False
+        return None
     if w.get("question_complete"):
-        return True
-    cap = _f("OMI_WAKE_MAX_S", "30")
+        return w.get("endpoint_reason") or "silence"
+    cap = _f("OMI_WAKE_MAX_S", "10")
     if w.get("question_end", 0) - w["detected_at"] >= cap:
-        return True
+        return "max"
     recent_cs = [c for c in chunks if c["end"] >= w["detected_at"]]  # playback counts as "still streaming"
     newest = max(recent_cs, key=lambda c: c["end"], default=None)
     if newest is None:
-        return False
+        return None
     arrived = max(newest.get("transcribed_at") or newest["end"], newest["end"])
     lag = max(0.0, arrived - newest["end"])
     if now - w["detected_at"] >= cap + lag + _f("OMI_WAKE_QUIET_S", "4"):
+        return "max"
+    wait = _f("OMI_WAKE_UNFINISHED_S", "6") if w.get("unfinished") else _f("OMI_WAKE_QUIET_S", "4")
+    return "silence" if now - arrived > wait else None
+
+
+def ready(w: dict, chunks: list[dict], now: float) -> bool:
+    return endpoint_reason(w, chunks, now) is not None
+
+
+# a command can't end on these: "turn off the", "set brightness to", "volume" (number expected next)
+_DANGLING = {"the", "a", "an", "to", "at", "in", "on", "of", "for", "by", "with", "into", "from", "my",
+             "and", "or", "but", "set", "turn", "switch", "volume", "brightness", "temperature", "percent",
+             "up", "down"}
+_DANGLING_OK = re.compile(r"\b(?:turn|switch|flip|put|volume|it|music|track|song|this|that|lights?)\s+(?:up|down|on)$")
+
+
+def dangling(text: str) -> bool:
+    words = re.sub(r"[^\w\s%]", " ", (text or "").lower()).split()
+    if not words:
         return True
-    wait = _f("OMI_WAKE_UNFINISHED_S", "14") if w.get("unfinished") else _f("OMI_WAKE_QUIET_S", "4")
-    return now - arrived > wait
+    if words[-1] in ("up", "down", "on") and _DANGLING_OK.search(" ".join(words)):
+        return False  # "turn it up", "turn the lights on"
+    return words[-1] in _DANGLING
+
+
+def fast_intent(w: dict) -> dict | None:
+    """Incremental fast-path endpoint: as soon as the question so far (the wake chunk's tail, then each
+    following chunk added in order) parses as a complete media / HA / mode command, end the turn without
+    waiting for silence (music playing keeps silence from ever arriving). Guards: the parser must succeed
+    and the text must not end on a dangling word ("turn off the", "set the volume to"). Returns
+    {"question", "kind", "cmd"} or None; agent-path questions keep silence endpointing."""
+    if not w or w.get("followup") or os.environ.get("OMI_FAST_ENDPOINT", "1") in ("0", "false", "no"):
+        return None
+    parts = w.get("parts") or ([w["question"]] if w.get("question") else [])
+    for i in range(1, len(parts) + 1):
+        q = " ".join(parts[:i]).strip()
+        if not q or dangling(q):
+            continue
+        try:
+            mp = mode.parse(q)
+        except Exception:
+            mp = None
+        if mp and mp.get("action") == "set":
+            return {"question": q, "kind": "mode", "cmd": mp}
+        mc = media.classify(q) if media.enabled() else None
+        if mc:
+            return {"question": q, "kind": "media", "cmd": mc}
+        hc = haact.classify(q) if haact.enabled() else None
+        if hc:
+            return {"question": q, "kind": "ha", "cmd": hc}
+    return None
 
 
 def ack_due(w: dict, chunks: list[dict], now: float) -> bool:
@@ -500,6 +549,14 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                                w["followup"].get("score")):
                 _stats["outreach_answers"] = _stats.get("outreach_answers", 0) + 1
             continue
+        fi = fast_intent(w)
+        if fi:  # complete fast-path command: endpoint now, drop trailing lyrics/noise chunks
+            w = {**w, "question": fi["question"], "question_complete": True, "unfinished": False,
+                 "endpoint_reason": "fast_intent"}
+            if fi["kind"] == "media":
+                w["media_cmd"] = fi["cmd"]
+        else:
+            w = {**w, "endpoint_reason": endpoint_reason(w, cs, now)}
         mc = media.classify(w["question"]) if media.enabled() else None
         quick = bool(mc) or short_ack(w["question"])  # never a digging line for these
         if mc and not w.get("question_complete") and ack_due(w, cs, now):
