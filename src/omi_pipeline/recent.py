@@ -99,8 +99,15 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
         prev_end = x["end"]
     question = " ".join(t for t in q if t).strip()
     # detection time: interpolate the phrase position inside the chunk
+    # issue: phone wake chunks carry up to ~10 s of pre-roll, so a bare "Hey, Bob." (frac 0) put
+    # detected_at at the chunk START, ~9 s before Bob was said; the 10 s wake_max cap then fired at
+    # once ("max") and truncated questions. Speech is at most ~OMI_WAKE_CPS chars/s, so the wake
+    # phrase can't start earlier than end - (remaining chars / cps).
     frac = m.start() / max(1, len(c["text"]))
-    return {"detected_at": round(c["start"] + frac * (c["end"] - c["start"]), 2), "chunk": c["name"],
+    cps = float(os.environ.get("OMI_WAKE_CPS", "12"))
+    det = max(c["start"] + frac * (c["end"] - c["start"]), c["end"] - (len(c["text"]) - m.start()) / cps)
+    det = min(det, c["end"])
+    return {"detected_at": round(det, 2), "chunk": c["name"],
             "question": question, "question_complete": ended and bool(question),
             "question_end": prev_end, "unfinished": unfinished(question),
             "parts": [t for t in q if t],  # per-chunk pieces, for the fast-intent prefix endpoint

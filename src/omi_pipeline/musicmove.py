@@ -15,23 +15,25 @@ LOFT_VOL = 0.7125
 
 # spoken target -> (Spotify source, post-play volume (entity, level) | None, spoken name)
 TARGETS = [
-    (r"(?:the )?media ?room", "Media Room", None, "the media room"),
+    (r"(?:the )?media ?room(?: speakers)?", "Media Room", None, "the media room"),
     (r"(?:the )?loft|(?:the )?onkyo|upstairs", "Onkyo TX-NR686 ED2853", (LOFT_RX, LOFT_VOL), "the loft"),
     (r"(?:the )?downstairs", "The Downstairs | Music Assistant", None, "downstairs"),
-    (r"(?:the )?whole house|everywhere|all (?:the )?(?:rooms|speakers)", "Whole House | Music Assistant", None,
+    (r"(?:the )?whole house(?: speakers)?|everywhere|all (?:the )?(?:rooms|speakers)", "Whole House | Music Assistant", None,
      "the whole house"),
     (r"(?:the )?bedroom(?: speakers)?", "Bedroom Speakers | Music Assistant", None, "the bedroom"),
-    (r"(?:the )?house and (?:the )?patio|(?:the )?patio", "House and Patio | Music Assistant", None,
+    (r"(?:the )?(?:house and (?:the )?patio|patio)(?: speakers)?", "House and Patio | Music Assistant", None,
      "the house and patio"),
 ]
 
 _VERB = r"(?:move|switch|send|put|take|shift|transfer)"
-_MUSIC = r"(?:the )?(?:music|spotify|song|songs|audio|it|this|playback)"
+# 'my music', 'the song', 'this spotify', 'it', 'this'. Truncated targets ('the down') never prefix-match:
+# an ASR-truncated room is ambiguous, so it falls through to the agent rather than acting on a guess.
+_MUSIC = r"(?:(?:my|the|this|our) )?(?:music|spotify|song|songs|audio|playback|tunes)|it|this"
 _PATTERNS = [
-    rf"^{_VERB} {_MUSIC} (?:to|into|in|on|over to) (?P<t>.+)$",
-    rf"^play {_MUSIC} (?:in|on|to|through) (?P<t>.+)$",
+    rf"^{_VERB} (?:{_MUSIC}) (?:over )?(?:to|into|in|on|onto) (?P<t>.+)$",
+    rf"^play (?:{_MUSIC}) (?:in|on|to|through) (?P<t>.+)$",
     rf"^play (?:in|on|through) (?P<t>.+)$",
-    rf"^(?:start|resume) {_MUSIC} (?:in|on) (?P<t>.+)$",
+    rf"^(?:start|resume) (?:{_MUSIC}) (?:in|on) (?P<t>.+)$",
 ]
 
 
@@ -49,6 +51,19 @@ def target(name: str) -> dict | None:
         if re.fullmatch(pat, n):
             return {"source": src, "volume": vol, "name": spoken}
     return None
+
+
+_LOOSE = re.compile(r"\b(?:move|put|send|switch|take|play|shift|transfer)\b.*\b(?:music|spotify|song|songs|tunes|it|this)\b"
+                    r".*\b(?:to|on|in|into|onto|through)\b", re.I)
+
+
+def looks_like_move(text: str) -> bool:
+    """Loose check for the agent path: a music-move request the fast path couldn't parse."""
+    return bool(_LOOSE.search(text or "")) and bool(re.search(r"\b(?:music|spotify|song|songs|tunes)\b|\bit\b|\bthis\b", text or "", re.I))
+
+
+def target_names() -> list[str]:
+    return [t[3] for t in TARGETS]
 
 
 def classify(text: str) -> dict | None:
