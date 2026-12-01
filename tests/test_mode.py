@@ -56,6 +56,16 @@ NOW = datetime(2026, 11, 30, 15, 0)
     ("/mode loud", ("error", None)),
     ("is the loft quiet right now", None),
     ("what's the weather", None),
+    ("Haunt mode Silence.", ("set", "silent")),  # real Whisper transcripts 2026-11-30
+    ("Excellent mode.", ("set", "silent")),
+    ("Bob, silence", ("set", "silent")),
+    ("shush", ("set", "silent")),
+    ("Bob silent mod", ("set", "silent")),
+    ("formal mode", ("set", "normal")),
+    ("Bob, normal mode please", ("set", "normal")),
+    ("is it quiet in the loft", None),
+    ("excellent, thanks for that", None),
+    ("turn on the lights", None),
     ("tell me about the quiet mode feature in my car and how it works with the radio", None),
 ])
 def test_parse(text, exp):

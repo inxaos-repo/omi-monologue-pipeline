@@ -102,6 +102,8 @@ def transcribe(path: Path, url: str | None, model: str) -> str:
     fields = [("model", model), ("response_format", "verbose_json"), ("language", "en")]
     if H.vad_enabled():
         fields.append(("vad_filter", "true"))
+    if os.environ.get("OMI_WHISPER_PROMPT"):  # opt-in vocabulary bias, e.g. "Bob, silent mode, normal mode"
+        fields.append(("prompt", os.environ["OMI_WHISPER_PROMPT"]))
     for k, v in fields:
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'

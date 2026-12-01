@@ -217,7 +217,50 @@ def parse(text: str, now: datetime | None = None) -> dict | None:
         return {"action": "set", "mode": "silent", "until": until}
     if re.fullmatch(_NORMAL, core):
         return {"action": "set", "mode": "normal", "until": None}
+    fz = _fuzzy(core)
+    if fz:
+        return {"action": "set", "mode": fz, "until": until if fz == "silent" else None}
     return None
+
+
+# Whisper mangles the short spoken command ("Haunt mode Silence.", "Excellent mode."). Bias toward
+# acting: a wrong switch is cheap (confirmed in Telegram), a missed one is the bug.
+_SILENT_WORDS = {"silent", "silence", "silently", "quiet", "quite", "mute", "shush", "hush", "shh", "sh",
+                 "excellent", "haunt", "silan", "silant", "salient", "silence's", "client", "siren",
+                 "silens", "cylon", "island", "violent", "silo", "sighlent", "psilent", "slient", "quiet's"}
+_NORMAL_WORDS = {"normal", "normally", "formal", "nominal", "voice", "talk", "talking", "loud", "speak",
+                 "norman", "normo", "abnormal"}
+_MODE_WORDS = {"mode", "modes", "mod", "mold", "moad", "mo", "moe", "load", "road", "code", "node"}
+
+
+def _close(w: str, target: str) -> bool:
+    if abs(len(w) - len(target)) > 2 or len(w) < 4:
+        return False
+    a, b = w, target
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1] <= (1 if len(target) <= 5 else 2)
+
+
+def _fuzzy(core: str) -> str | None:
+    words = [w.strip("'") for w in core.split()]
+    if not words or len(words) > 6:
+        return None
+    has_mode = any(w in _MODE_WORDS for w in words)
+    sil = any(w in _SILENT_WORDS or _close(w, "silent") or _close(w, "silence") for w in words) \
+        or "text only" in core
+    nor = any(w in _NORMAL_WORDS or _close(w, "normal") for w in words) or "back to normal" in core
+    if sil == nor:
+        return None
+    # bare "silence"/"shush" (<= 2 words) counts; otherwise it must mention a mode
+    bare = {"silence", "shush", "hush", "shh", "quiet", "mute"}
+    if not has_mode and not (len(words) <= 2 and any(w in bare for w in words)):
+        return None
+    return "silent" if sil else "normal"
 
 
 def handle_command(text: str, source: str, device: str | None = None) -> dict | None:
