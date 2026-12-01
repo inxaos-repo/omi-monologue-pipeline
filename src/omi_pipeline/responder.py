@@ -445,9 +445,9 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
     """Endpointing (issue #49 endpointing fix). Chunks are transcribed after they end, so a question
     is done only when:
       (a) a following chunk came back (near-)empty, music, or after a real gap (find_wake) -> "silence"
-      (b) nothing new for OMI_WAKE_QUIET_S (4 s) after the newest chunk was *transcribed*
+      (b) nothing new for OMI_WAKE_QUIET_S (2 s) after the newest chunk was *transcribed*
           (its end + transcription lag); if the text looks unfinished ('...' or no . ? !) the
-          wait is longer (OMI_WAKE_UNFINISHED_S, 6 s) for the next piece -> "silence", or
+          wait is longer (OMI_WAKE_UNFINISHED_S, 4 s) for the next piece -> "silence", or
       (c) the question has run OMI_WAKE_MAX_S (10 s) of speech, or that long past detection
           plus the transcription lag (safety net; music defeats silence detection) -> "max".
     Fast-path commands (media / HA / mode) end earlier via fast_intent()."""
@@ -464,9 +464,9 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
         return None
     arrived = max(newest.get("transcribed_at") or newest["end"], newest["end"])
     lag = max(0.0, arrived - newest["end"])
-    if now - w["detected_at"] >= cap + lag + _f("OMI_WAKE_QUIET_S", "4"):
+    if now - w["detected_at"] >= cap + lag + _f("OMI_WAKE_QUIET_S", "2"):
         return "max"
-    wait = _f("OMI_WAKE_UNFINISHED_S", "6") if w.get("unfinished") else _f("OMI_WAKE_QUIET_S", "4")
+    wait = _f("OMI_WAKE_UNFINISHED_S", "4") if w.get("unfinished") else _f("OMI_WAKE_QUIET_S", "2")
     return "silence" if now - arrived > wait else None
 
 

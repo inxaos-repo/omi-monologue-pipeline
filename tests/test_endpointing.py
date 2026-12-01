@@ -9,10 +9,11 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _legacy_10s_chunk_timers(monkeypatch):
-    # these cases model the old 10 s phone chunks; the 2 s-chunk defaults (max 10 s, unfinished 6 s)
+    # these cases model the old 10 s phone chunks; the 2 s-chunk defaults (max 10 s, quiet 2 s, unfinished 4 s)
     # are covered in test_fast_endpoint.py
     monkeypatch.setenv("OMI_WAKE_UNFINISHED_S", "14")
     monkeypatch.setenv("OMI_WAKE_MAX_S", "30")
+    monkeypatch.setenv("OMI_WAKE_QUIET_S", "4")
 
 
 def ch(i, text, lag=LAG, **kw):

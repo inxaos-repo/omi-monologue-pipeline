@@ -89,3 +89,26 @@ def test_ledger_telegram_endpoint_and_followup_state(server):
     assert post(base + "/v1/ledger/telegram", b"{nope")[0] == 400
     req = urllib.request.Request(base + "/v1/voice/followup?device=phone", headers={"Authorization": "Bearer s3cret"})
     assert json.loads(urllib.request.urlopen(req, timeout=5).read()) == {"open": False}
+
+
+def test_bridge_log_trace_no_unbound_turns(server):
+    # regression: local `from . import turns` in do_POST made `turns` local -> UnboundLocalError on kind=trace
+    _, url = server
+    body = b'{"turn_id":"t1","wake_phone":1}\n{"turn_id":"t1","chunk_sent":2}\nnot json\n'
+    code, j = post(f"{url}/v1/bridge-log?device=omi-phone&kind=trace", body)
+    assert code == 200 and j["traces"] == 2
+
+
+def test_broken_pipe_is_quiet(capsys):
+    import pathlib, tempfile
+    cls = ingest.make_handler(pathlib.Path(tempfile.mkdtemp()), None)
+    h = cls.__new__(cls)
+    h.client_address = ("1.2.3.4", 1)
+    import http.server
+    orig = http.server.BaseHTTPRequestHandler.handle
+    http.server.BaseHTTPRequestHandler.handle = lambda self: (_ for _ in ()).throw(BrokenPipeError())
+    try:
+        h.handle()
+    finally:
+        http.server.BaseHTTPRequestHandler.handle = orig
+    assert "disconnected (BrokenPipeError)" in capsys.readouterr().out
