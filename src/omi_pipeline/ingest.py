@@ -392,6 +392,24 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 except (ValueError, TypeError) as e:
                     return self._reply(400, {"error": str(e)})
                 return self._reply(200, ev)
+            if u.path == "/v1/ha/music_move":  # agent tool: move Spotify to a named room/group (musicmove)
+                if n > 4096:
+                    return self._reply(413, {"error": "too large"})
+                try:
+                    j = json.loads(self.rfile.read(n) or b"{}")
+                except ValueError:
+                    return self._reply(400, {"error": "bad json"})
+                from . import musicmove
+                cmd = musicmove.target(musicmove._clean(str(j.get("target") or "")))
+                if not cmd:
+                    return self._reply(400, {"error": "unknown target", "targets": musicmove.target_names()})
+                if j.get("dry"):
+                    return self._reply(200, {"dry": True, "cmd": cmd, "plan": musicmove.plan(cmd, dry=True)})
+                ot = turns.open_turn(j.get("device"))
+                r = musicmove.execute(cmd, device=j.get("device") or (ot or {}).get("device"),
+                                      turn_id=j.get("turn_id") or (ot or {}).get("turn_id"),
+                                      transcript=j.get("transcript") or (ot or {}).get("transcript"))
+                return self._reply(200, {**r, "cmd": cmd})
             if u.path == "/v1/ha/call":
                 if n > 16384:
                     return self._reply(413, {"error": "too large"})

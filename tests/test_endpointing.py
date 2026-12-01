@@ -78,7 +78,8 @@ def test_three_chunk_question_and_playback_excluded():
 def test_hard_cap():
     cs = [ch(0, "Hey Bob, so")] + [ch(i, f"and then part {i}") for i in range(1, 8)]
     t, q = answer_at(cs)
-    assert t is not None and t <= T0 + 30 + LAG + 4 + 1
+    # detection is anchored near where "Hey Bob" was actually said (chunk end - text/cps, not chunk start)
+    assert t is not None and t <= T0 + 10 + 30 + LAG + 4 + 1
     assert "part 1" in q
 
 

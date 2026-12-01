@@ -343,6 +343,11 @@ def handle(device: str, wake: dict, be=None) -> dict:
                    f"omi__ha_call tool, agent=\"voice\", turn_id=\"{tid}\", device=\"{device}\". Use omi__ha_search "
                    f"to find the entity. Unlock, garage open, alarm disarm and deletes return APPROVAL NEEDED: say "
                    f"that and stop.]")
+    if not hc and musicmove.looks_like_move(q):  # 09:48: agent only ha_search'd and never moved the music
+        ha_hint = (ha_hint or "") + (
+            f"\n[Music move: this asks to move Spotify playback to a room. Call the omi__music_move tool with "
+            f"target=<room> (one of: {', '.join(musicmove.target_names())}), turn_id=\"{tid}\", "
+            f"device=\"{device}\". Do not search entities first; if the room is unclear, ask which room.]")
     be = be or backend()
     # The action-capable gateway agent handles ordinary actions itself; only the hard-gated ones
     # (other people, money, deletes, unlock/garage/alarm) and toolless backends get a confirmation.
