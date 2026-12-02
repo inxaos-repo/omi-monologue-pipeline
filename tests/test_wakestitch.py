@@ -1,0 +1,95 @@
+"""Wake-turn stitching regression: live 2026-12-01 16:20 PST phone chunks (tests/fixtures/wake_stitch).
+Per-chunk STT gave 'Hey, Bob.' + 'my Spotify' (the 'pause' fell on the chunk boundary) -> agent path.
+Ix whisper on the decoded+joined audio of the first two chunks: 'Hey, Bob, pause my Spotify.'"""
+import json
+import shutil
+import wave
+from pathlib import Path
+
+import pytest
+
+from omi_pipeline import recent as R, responder, wakestitch as W
+
+FIX = Path(__file__).parent / "fixtures" / "wake_stitch"
+STEMS = [f"omi-omi-phone-20261201-1620{s}" for s in ("29", "30", "32", "34", "36", "38")]
+STITCHED = "Hey, Bob, pause my Spotify."
+needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
+
+
+def _metas():
+    return {s: json.loads((FIX / f"{s}.chunk.json").read_text()) for s in STEMS}
+
+
+def replay(tmp_path, monkeypatch, upto=len(STEMS)):
+    """Feed the chunks one by one like transcribe_chunk does; whisper stubbed (per-chunk = live text,
+    stitched wav = what Ix whisper returned for the joined audio)."""
+    calls = []
+
+    def stt(p: Path) -> str:
+        with wave.open(str(p)) as w:
+            calls.append(w.getnframes() / w.getframerate())
+        return STITCHED
+
+    metas = _metas()
+    arch = tmp_path / "archive"
+    arch.mkdir()
+    for s in STEMS[:upto]:
+        shutil.copy(FIX / f"{s}.ogg", arch / f"{s}.ogg")
+        meta = {k: v for k, v in metas[s].items() if k != "audio"}
+        ws = W.stitch(arch, arch / f"{s}.ogg", meta, stt)
+        if ws:
+            meta["wake_stitch"] = ws
+        (arch / f"{s}.chunk.json").write_text(json.dumps(meta))
+    return arch, calls
+
+
+@needs_ffmpeg
+def test_1620_pause_my_spotify_fast_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMI_MEDIA_CONTROL", "1")
+    arch, calls = replay(tmp_path, monkeypatch, upto=2)
+    assert len(calls) == 1 and 1.5 < calls[0] < 4.0  # wake chunk (pre-roll trimmed) + 2.06 s chunk
+    m = _metas()
+    cs = R.load(arch, m[STEMS[0]]["start"] - 10, m[STEMS[-1]]["end"] + 10, "omi-phone")
+    w = R.find_wake(cs)
+    assert w["stitched"] and w["question"] == "pause my Spotify."
+    fi = responder.fast_intent(w)
+    assert fi and fi["kind"] == "media" and fi["cmd"]["cmd"] == "pause"
+
+
+@needs_ffmpeg
+def test_1620_full_turn_endpoint_uses_stitched(tmp_path, monkeypatch):
+    arch, calls = replay(tmp_path, monkeypatch)
+    m = _metas()
+    cs = R.load(arch, m[STEMS[0]]["start"] - 10, m[STEMS[-1]]["end"] + 10, "omi-phone")
+    w = R.find_wake(cs)
+    assert w["question"] == "pause my Spotify." and w["question_complete"]
+    # stitching stops at wake_max (+slack): the 10 s chunk 162038 is past the cap
+    assert len(calls) == 4
+    assert all(c < 14.5 for c in calls)
+
+
+@needs_ffmpeg
+def test_decode_pcm_not_naive_concat():
+    a = W.decode(FIX / f"{STEMS[0]}.ogg")
+    b = W.decode(FIX / f"{STEMS[1]}.ogg")
+    assert abs(len(a) / 32000 - 1.38) < 0.15 and abs(len(b) / 32000 - 2.06) < 0.15
+
+
+def test_no_stitch_without_wake_or_disabled(tmp_path, monkeypatch):
+    arch = tmp_path / "a"
+    arch.mkdir()
+    m = _metas()[STEMS[1]]
+    assert W.stitch(arch, arch / f"{STEMS[1]}.ogg", m, lambda p: "x") is None  # no wake chunk before
+    monkeypatch.setenv("OMI_WAKE_STITCH", "0")
+    assert W.stitch(arch, arch / f"{STEMS[1]}.ogg", m, lambda p: "x") is None
+
+
+def test_find_wake_ignores_foreign_stitch():
+    T = 1_800_000_000.0
+    cs = [{"name": "w", "start": T, "end": T + 1, "text": "Hey Bob,", "music": None},
+          {"name": "x", "start": T + 1, "end": T + 3, "text": "my Spotify", "music": None,
+           "wake_stitch": {"from": "other", "text": "Hey Bob, play jazz."}}]
+    for c in cs:
+        c["wake"] = R.has_wake(c["text"])
+    w = R.find_wake(cs)
+    assert w["question"] == "my Spotify" and not w["stitched"]

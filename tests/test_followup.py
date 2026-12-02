@@ -74,7 +74,7 @@ def test_talking_to_someone_else_dropped(tmp_path):
     opened(pe)
     r = followup.find("phone", [ch("b", pe + 6.5, "Honey, did the dog get fed already this morning")], None)
     assert r and "_handled" in r
-    log = (tmp_path / f"ledger-{time.strftime('%Y-%m-%d')}.jsonl").read_text()
+    log = (tmp_path / f"ledger-{time.strftime('%Y-%m-%d', time.gmtime())}.jsonl").read_text()
     assert "followup-below-threshold" in log and '"turn_id": "t1"' in log
 
 

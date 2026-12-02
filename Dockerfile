@@ -7,6 +7,8 @@ COPY src ./src
 RUN uv sync --frozen --no-dev --extra watch
 
 FROM python:3.12-slim-bookworm
+# ffmpeg: decode ogg/opus wake chunks to PCM for wake-turn stitching (wakestitch.py)
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 RUN useradd -u 10001 -m omi && mkdir -p /data/intake /data/archive && chown -R omi /data
 COPY --from=build /app /app
 ENV PATH=/app/.venv/bin:$PATH \
