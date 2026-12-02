@@ -185,6 +185,10 @@ def transcribe_chunk(audio: Path, args) -> dict:
     meta.update(lyrics.tag(raw, meta.get("start", 0), meta.get("end", meta.get("start", 0))))
     from . import playback  # ad-lib check + bob-playback self-echo tag
     playback.check(meta, audio.parent)
+    from . import wakestitch  # after a wake: re-transcribe wake chunk..this chunk as one piece
+    ws = wakestitch.stitch(archive, audio, meta, lambda p: _transcribe_inner(p, args))
+    if ws:
+        meta["wake_stitch"] = ws
     if args.keep_in_archive and audio.parent.resolve() != archive.resolve():
         dest = archive / audio.name
         if not dest.exists():

@@ -51,7 +51,7 @@ def load(archive: Path, since: float, until: float, device: str | None = None) -
                     "speaker": d.get("speaker", "unlabeled"),
                     "bob_playback": bool(d.get("bob_playback")),
                     "text": (d.get("transcript") or "").strip(), "transcribed_at": f.stat().st_mtime,
-                    "music": d.get("music")})
+                    "music": d.get("music"), "wake_stitch": d.get("wake_stitch")})
     out.sort(key=lambda c: c["start"])
     for c in out:
         c["wake"] = not c["music"] and not c.get("bob_playback") and has_wake(c["text"])
@@ -79,6 +79,14 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     m = list(WAKE_RE.finditer(c["text"]))[-1]
     before = [x["text"] for x in chunks[:i] if x["text"] and not x.get("music") and not x.get("bob_playback")] + [c["text"][: m.start()].strip()]
     q = [c["text"][m.end():].strip()]
+    st = None  # newest stitched (wake chunk..x as one piece) question, wakestitch.py
+
+    def stq(x: dict) -> str | None:
+        ws = x.get("wake_stitch") or {}
+        if ws.get("from") != c["name"]:
+            return None
+        ms = list(WAKE_RE.finditer(ws.get("text") or ""))
+        return ws["text"][ms[-1].end():].strip() if ms else None
     prev_end = c["end"]
     ended = False  # issue #49 endpointing fix: an explicit end-of-question signal was seen
     for x in chunks[i + 1:]:
@@ -90,14 +98,20 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
         if x.get("music") or x["start"] - prev_end > gap:
             ended = True
             break
+        sq = stq(x)
+        if sq is not None:
+            st = sq
         if near_empty(x["text"]):
-            if any(q):
+            if any(q) or st:
                 ended = True
                 break
             continue  # bare "Hey Bob." then a quiet chunk: still waiting for the question
         q.append(x["text"])
         prev_end = x["end"]
     question = " ".join(t for t in q if t).strip()
+    stitched = bool(st) and len(st) >= len(question) * 0.5
+    if stitched:  # boundary words survive only in the stitched transcript
+        question, q = st, [st]
     # detection time: interpolate the phrase position inside the chunk
     # issue: phone wake chunks carry up to ~10 s of pre-roll, so a bare "Hey, Bob." (frac 0) put
     # detected_at at the chunk START, ~9 s before Bob was said; the 10 s wake_max cap then fired at
@@ -110,7 +124,7 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     return {"detected_at": round(det, 2), "chunk": c["name"],
             "question": question, "question_complete": ended and bool(question),
             "question_end": prev_end, "unfinished": unfinished(question),
-            "parts": [t for t in q if t],  # per-chunk pieces, for the fast-intent prefix endpoint
+            "parts": [t for t in q if t], "stitched": stitched,  # per-chunk pieces, for the fast-intent prefix endpoint
             "context": " ".join(t for t in before if t).strip()}
 
 
