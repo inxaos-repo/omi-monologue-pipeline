@@ -471,6 +471,44 @@ def _domains_for(cmd: dict) -> tuple[str, ...]:
             "cover_position": ("cover",)}.get(cmd["action"], ("light", "switch", "media_player"))
 
 
+def _fz_names(s: dict) -> list[str]:
+    a = s.get("attributes") or {}
+    out = [s["entity_id"].split(".", 1)[1].replace("_", " "), str(a.get("friendly_name", ""))]
+    out += [str(x) for x in s.get("_aliases") or []]
+    return [n for n in {" ".join(re.findall(r"[a-z0-9]+", n.lower().replace("'", ""))) for n in out} if n]
+
+
+def fuzzy_resolve(phrase: str, cands: list[dict], cmd: dict) -> tuple[list[str] | None, str | None]:
+    """Mis-heard names ('duck hot' -> 'duck hut'): difflib similarity of the spoken phrase against every
+    candidate's names (with and without the domain word). Strong + clear winner (>= OMI_HA_FUZZY_STRONG,
+    0.8, and >= 0.08 ahead of the next entity) acts; a weaker best guess (>= 0.6) falls back to the agent
+    with a 'confirm' reason so Bob asks first. Never fuzzy-picks garage/gate/lock entities."""
+    import difflib
+    if os.environ.get("OMI_HA_FUZZY", "1") in ("0", "false", "no") or not phrase or len(phrase) < 4:
+        return None, None
+    strong = float(os.environ.get("OMI_HA_FUZZY_STRONG", "0.8"))
+    dw = re.compile(r"\b(lights?|lamps?|switch(?:es)?|fan|thermostat|scene|blinds?|shades?)\b")
+    p2 = re.sub(r"\s+", " ", dw.sub(" ", phrase)).strip() or phrase
+    scored = []
+    for s in cands:
+        if GARAGE.search(s["entity_id"]) or s["entity_id"].startswith(("lock.", "alarm_control_panel.")):
+            continue
+        best = 0.0
+        for n in _fz_names(s):
+            n2 = re.sub(r"\s+", " ", dw.sub(" ", n)).strip() or n
+            best = max(best, difflib.SequenceMatcher(None, phrase, n).ratio(),
+                       difflib.SequenceMatcher(None, p2, n2).ratio())
+        scored.append((best, s["entity_id"]))
+    scored.sort(reverse=True)
+    if not scored or scored[0][0] < 0.6:
+        return None, None
+    top, eid = scored[0]
+    nxt = scored[1][0] if len(scored) > 1 else 0.0
+    if top >= strong and top - nxt >= 0.08:
+        return [eid], None
+    return None, f"weak match '{phrase}' ~ {eid} ({top:.2f}); confirm with Damon before acting"
+
+
 def resolve(cmd: dict, st: list[dict]) -> tuple[list[str] | None, str | None]:
     """-> (entities, None) or (None, fallback_reason). Exact unambiguous name match only."""
     doms = _domains_for(cmd)
@@ -509,7 +547,10 @@ def resolve(cmd: dict, st: list[dict]) -> tuple[list[str] | None, str | None]:
     ws = [w.rstrip("s") for w in words]
     hits = [s for s in cands if all(re.search(rf"\b{re.escape(w)}", hay(s)) for w in ws)]
     if not hits:
-        return None, f"no entity for '{raw}'"
+        fz, why = fuzzy_resolve(phrase, cands, cmd)
+        if fz:
+            return fz, None
+        return None, why or f"no entity for '{raw}'"
     # an area/group phrase ("kitchen lights") may legitimately hit several lights: allow up to 6 lights
     if len(hits) == 1:
         return [hits[0]["entity_id"]], None

@@ -178,15 +178,51 @@ def transcribe_chunk(audio: Path, args) -> dict:
     from .sessions import chunk_meta
     archive = Path(args.archive_dir).expanduser()
     archive.mkdir(parents=True, exist_ok=True)
-    raw = _transcribe(audio, args)
+    import time as _t
+    received_at = _t.time()
     meta = chunk_meta(audio, duration(audio))
-    meta.update(audio=str(audio), transcript=raw)
+    pending = archive / f"{audio.stem}.pending"  # endpoint: this device is still streaming
+    try:
+        pending.write_text(json.dumps({"device": meta.get("device"), "received_at": received_at}))
+    except OSError:
+        pass
+    from . import wakestitch  # after a wake: re-transcribe wake chunk..this chunk as one piece
+    # The stitch ASR does not need this chunk's own text, so run it in parallel with the chunk ASR
+    # (was serial: chunk ASR + stitch ASR). Its result is dropped below if this chunk turns out to
+    # hold the wake phrase itself or music (what plan() would have checked with the transcript).
+    ex = fut = None
+    if os.environ.get("OMI_WAKE_STITCH_PARALLEL", "1") not in ("0", "false", "no"):
+        from concurrent.futures import ThreadPoolExecutor
+        ex = ThreadPoolExecutor(1)
+        fut = ex.submit(wakestitch.stitch, archive, audio, {**meta, "transcript": ""},
+                        lambda p: _transcribe_inner(p, args))
+    try:
+        raw = _transcribe(audio, args)
+    finally:
+        try:
+            pending.unlink()
+        except OSError:
+            pass
+    meta.update(audio=str(audio), transcript=raw, received_at=round(received_at, 3))
+    eou_f = audio.with_name(audio.name + ".eou")
+    if eou_f.exists():
+        meta["eou"] = True
+        try:
+            eou_f.unlink()
+        except OSError:
+            pass
     from . import lyrics
     meta.update(lyrics.tag(raw, meta.get("start", 0), meta.get("end", meta.get("start", 0))))
     from . import playback  # ad-lib check + bob-playback self-echo tag
     playback.check(meta, audio.parent)
-    from . import wakestitch  # after a wake: re-transcribe wake chunk..this chunk as one piece
-    ws = wakestitch.stitch(archive, audio, meta, lambda p: _transcribe_inner(p, args))
+    from . import recent
+    if fut is not None:
+        ws = fut.result()
+        ex.shutdown(wait=False)
+        if ws and (meta.get("music") or recent.has_wake(raw)):
+            ws = None
+    else:
+        ws = wakestitch.stitch(archive, audio, meta, lambda p: _transcribe_inner(p, args))
     if ws:
         meta["wake_stitch"] = ws
     if args.keep_in_archive and audio.parent.resolve() != archive.resolve():

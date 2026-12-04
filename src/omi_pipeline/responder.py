@@ -37,6 +37,7 @@ import urllib.request
 from pathlib import Path
 
 from . import followup, haact, ledger, media, mode, recent, speak, voiceguard, musicmove
+from . import status as qstatus
 from . import turns
 
 DIGGING = [
@@ -317,7 +318,29 @@ def handle(device: str, wake: dict, be=None) -> dict:
         _log(rec)
         _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
         return rec
+    sc = qstatus.classify(q) if qstatus.enabled() and haact.enabled() else None
+    if sc:  # read-only quick status ("what's playing", "is the media room tv on"): no LLM round-trip
+        spoken = qstatus.answer(sc)
+        if spoken:
+            _say(device, spoken, "voice-status")
+            rec.update(kind="status", status_cmd=sc, spoken=spoken, answer_latency_s=round(time.time() - t0, 2))
+            _stats["status"] = _stats.get("status", 0) + 1
+            turns.annotate(device, rec)
+            _log(rec)
+            _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
+            return rec
     hc = haact.classify(q) if haact.enabled() else None
+    if (not hc and wake.get("endpoint_reason") in ("silence", "max", "eou") and fragment(q)
+            and os.environ.get("OMI_DROP_FRAGMENTS", "1") not in ("0", "false", "no")):
+        # truncated half-sentence ("turn off the", "can you") that never finished: a whole agent turn
+        # on it is slow and useless; ask once to repeat instead
+        _say(device, "Sorry, I missed the end of that.", "voice-fragment")
+        rec.update(kind="fragment", spoken="Sorry, I missed the end of that.",
+                   answer_latency_s=round(time.time() - t0, 2))
+        _stats["fragment"] = _stats.get("fragment", 0) + 1
+        turns.annotate(device, rec)
+        _log(rec)
+        return rec
     ha_hint = ""
     if hc:  # direct home control (lights/switch/climate/scene/cover): act on HA, no LLM round-trip
         turns.mark(device, "dispatch")
@@ -467,10 +490,18 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
     newest = max(recent_cs, key=lambda c: c["end"], default=None)
     if newest is None:
         return None
+    if newest.get("eou") and not w.get("unfinished"):
+        return "eou"  # phone VAD saw the speech end (omi-phone-bridge end_of_utterance)
     arrived = max(newest.get("transcribed_at") or newest["end"], newest["end"])
     lag = max(0.0, arrived - newest["end"])
     if now - w["detected_at"] >= cap + lag + _f("OMI_WAKE_QUIET_S", "2"):
         return "max"
+    if w.get("_pending"):
+        return None  # a newer chunk is mid-transcription: not quiet yet
+    if newest.get("received_at") and os.environ.get("OMI_QUIET_FROM_ARRIVAL", "1") not in ("0", "false", "no"):
+        # quiet timer from when the newest audio *arrived*, not when its ASR finished: the ASR time
+        # no longer adds to the wait (a later chunk still in ASR is covered by _pending above)
+        arrived = max(float(newest["received_at"]), newest["end"])
     wait = _f("OMI_WAKE_UNFINISHED_S", "4") if w.get("unfinished") else _f("OMI_WAKE_QUIET_S", "2")
     return "silence" if now - arrived > wait else None
 
@@ -484,6 +515,16 @@ _DANGLING = {"the", "a", "an", "to", "at", "in", "on", "of", "for", "by", "with"
              "and", "or", "but", "set", "turn", "switch", "volume", "brightness", "temperature", "percent",
              "up", "down"}
 _DANGLING_OK = re.compile(r"\b(?:turn|switch|flip|put|volume|it|music|track|song|this|that|lights?)\s+(?:up|down|on)$")
+
+
+def fragment(q: str) -> bool:
+    """A short question that stops mid-phrase ("turn off the", "can you", "what's the") -> True."""
+    n = re.sub(r"[^a-z' ]", " ", (q or "").lower()).split()
+    if not n or len(n) > 6:
+        return False
+    if (q or "").rstrip().endswith(("?", "!")):
+        return False
+    return dangling(q) or n[-1] in ("can", "could", "would", "what's", "whats", "is", "are", "please")
 
 
 def dangling(text: str) -> bool:
@@ -577,6 +618,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                                w["followup"].get("score")):
                 _stats["outreach_answers"] = _stats.get("outreach_answers", 0) + 1
             continue
+        w = {**w, "_pending": recent.pending(archive, d, now)}
         fi = fast_intent(w)
         if fi:  # complete fast-path command: endpoint now, drop trailing lyrics/noise chunks
             w = {**w, "question": fi["question"], "question_complete": True, "unfinished": False,

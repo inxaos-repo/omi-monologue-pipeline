@@ -213,6 +213,18 @@ def parse(text: str, now: datetime | None = None) -> dict | None:
         if core in MODES:
             return {"action": "set", "mode": core, "until": until}
         return {"action": "error", "error": f"unknown mode {core!r}; use /mode {'|'.join(MODES)}"}
+    m = re.fullmatch(r"(?:turn|switch|flip|put) (on|off) (?:the )?(silent|quiet|text[- ]only|voice|normal)(?: mode)?"
+                     r"|(?:turn|switch) (?:the )?(silent|quiet|voice|normal)(?: mode)? (on|off)"
+                     r"|(disable|exit|leave|stop|end|cancel|enable|enter|start) (?:the )?(silent|quiet|text[- ]only)(?: mode)?", core)
+    if m:  # "turn off silent mode" must mean normal (it used to fuzzy-match to silent)
+        g = [x for x in m.groups() if x]
+        onoff = next(x for x in g if x in ("on", "off", "disable", "exit", "leave", "stop", "end", "cancel",
+                                           "enable", "enter", "start"))
+        on = onoff in ("on", "enable", "enter", "start")
+        silent_word = any(x in ("silent", "quiet", "text only", "text-only") for x in g)
+        if on == silent_word:
+            return {"action": "set", "mode": "silent", "until": until}
+        return {"action": "set", "mode": "normal", "until": None}
     if re.fullmatch(_SILENT, core):
         return {"action": "set", "mode": "silent", "until": until}
     if re.fullmatch(_NORMAL, core):

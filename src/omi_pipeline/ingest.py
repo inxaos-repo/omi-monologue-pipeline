@@ -72,7 +72,12 @@ def _safe(s: str, default: str) -> str:
     return s or default
 
 
-def store(intake: Path, data: bytes, ext: str, device: str, start: float) -> Path:
+def _eou(q: dict) -> bool:
+    v = str(q.get("eou") or q.get("end_of_utterance") or "").lower()
+    return v in ("1", "true", "yes")
+
+
+def store(intake: Path, data: bytes, ext: str, device: str, start: float, eou: bool = False) -> Path:
     intake.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.fromtimestamp(start).strftime("%Y%m%d-%H%M%S")
     with _lock:
@@ -83,6 +88,8 @@ def store(intake: Path, data: bytes, ext: str, device: str, start: float) -> Pat
         part = final.with_name(final.name + ".part")
         part.write_bytes(data)
     os.utime(part, (start, start))
+    if eou:  # phone VAD: speech ended in this chunk (end_of_utterance); read by cli.transcribe_chunk
+        final.with_name(final.name + ".eou").write_text("1")
     part.rename(final)
     return final
 
@@ -515,7 +522,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     ext = _safe(q.get("ext", "ogg"), "ogg").lower()
                     if ext not in SEGMENT_EXT:
                         return self._reply(415, {"error": f"ext {ext} not allowed"})
-                    f = store(intake, body, ext, device, start)
+                    f = store(intake, body, ext, device, start, _eou(q))
                     frames = None
                 elif u.path == "/v1/frames":
                     codec = int(q.get("codec", O.CODEC_OPUS_FS320))
@@ -530,7 +537,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                         return self._reply(400, {"error": f"unknown format {fmt}"})
                     if not fl:
                         return self._reply(400, {"error": "no frames"})
-                    f = store(intake, O.ogg_opus(fl), "ogg", device, start)
+                    f = store(intake, O.ogg_opus(fl), "ogg", device, start, _eou(q))
                     frames = len(fl)
                 else:
                     return self._reply(404, {"error": "not found"})
@@ -559,6 +566,9 @@ def make_server(intake: Path, host: str = "0.0.0.0", port: int = 8080, token: st
 
 def serve_background(intake: Path, host: str, port: int, token: str | None, whisper_url: str | None = None):
     srv = make_server(intake, host, port, token, whisper_url)
+    if os.environ.get("OMI_TTS_PREWARM", "1") not in ("0", "false", "no"):
+        from . import speak  # render "Paused." / "Done." ... into the TTS cache once, off the hot path
+        threading.Thread(target=speak.prewarm, name="tts-prewarm", daemon=True).start()
     t = threading.Thread(target=srv.serve_forever, name="ingest", daemon=True)
     t.start()
     log(f"listening on {host}:{srv.server_address[1]} -> {intake} (auth {'on' if token else 'OFF'})")
