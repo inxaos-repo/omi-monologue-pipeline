@@ -19,6 +19,7 @@ jobs:
       - name: Build + verify signature/version
         env:
           WORK: /tmp/fw
+          CMAKE_PREFIX_PATH: /opt/toolchains
           OUT: ${{ github.workspace }}/out
         run: |
           git config --global --add safe.directory '*'
