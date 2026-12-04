@@ -18,3 +18,8 @@ def _isolated_telemetry(tmp_path, monkeypatch):
     yield
     ledger.reset()
     turns.reset()
+
+import os as _os
+_os.environ.setdefault("OMI_TTS_CACHE", "0")
+_os.environ.setdefault("OMI_TTS_PREWARM", "0")
+_os.environ.setdefault("OMI_WHISPER_VOCAB_AUTO", "0")

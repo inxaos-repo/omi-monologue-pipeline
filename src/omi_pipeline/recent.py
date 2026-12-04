@@ -51,7 +51,8 @@ def load(archive: Path, since: float, until: float, device: str | None = None) -
                     "speaker": d.get("speaker", "unlabeled"),
                     "bob_playback": bool(d.get("bob_playback")),
                     "text": (d.get("transcript") or "").strip(), "transcribed_at": f.stat().st_mtime,
-                    "music": d.get("music"), "wake_stitch": d.get("wake_stitch")})
+                    "music": d.get("music"), "wake_stitch": d.get("wake_stitch"),
+                    "received_at": d.get("received_at"), "eou": bool(d.get("eou"))})
     out.sort(key=lambda c: c["start"])
     for c in out:
         c["wake"] = not c["music"] and not c.get("bob_playback") and has_wake(c["text"])
@@ -139,3 +140,21 @@ def query(archive: Path, q: dict, now: float | None = None) -> dict:
             "lag_s": None if newest is None else round(now - newest, 1),
             "chunks": chunks, "text": " ".join(c["text"] for c in chunks if c["text"] and not c.get("music")),
             "wake": find_wake(chunks)}
+
+
+def pending(archive: Path, device: str, now: float | None = None) -> bool:
+    """True while a chunk from `device` has arrived but is still being transcribed (cli writes a
+    <stem>.pending marker for the duration of the ASR); stale markers (> 30 s) are ignored."""
+    import json as _j
+    now = now or time.time()
+    try:
+        for f in Path(archive).glob("*.pending"):
+            try:
+                d = _j.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            if d.get("device") == device and now - float(d.get("received_at") or 0) < 30:
+                return True
+    except OSError:
+        pass
+    return False

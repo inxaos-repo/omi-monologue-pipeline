@@ -29,6 +29,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections import deque
+from pathlib import Path
 
 SAMPLE_RATE = 24000
 TEST_LINES = [
@@ -181,8 +182,107 @@ def sampling() -> dict:
     return out
 
 
+COMMON_REPLIES = ("Paused.", "Playing.", "Skipped.", "Done.", "Okay.", "On it.", "Got it.",
+                  "Turned off.", "Turned on.", "Sorry, I missed the end of that.", "Resumed.")
+
+
+def _cache_dir() -> Path | None:
+    d = os.environ.get("OMI_TTS_CACHE_DIR", "/tmp/omi-tts-cache")
+    if not d or os.environ.get("OMI_TTS_CACHE", "1") in ("0", "false", "no"):
+        return None
+    p = Path(d)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _cache_key(item: dict) -> str:
+    import hashlib
+    k = json.dumps([os.environ.get("OMI_TTS_MODEL", ""), item.get("voice"), item["text"].strip(), sampling()],
+                   sort_keys=True, default=str)
+    return hashlib.sha256(k.encode()).hexdigest()[:32]
+
+
+def _cacheable(text: str) -> bool:
+    return len((text or "").strip()) <= int(os.environ.get("OMI_TTS_CACHE_MAX_CHARS", "40"))
+
+
+class _CachedPcm:
+    def __init__(self, data: bytes):
+        import io
+        self._b = io.BytesIO(data)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+    def read(self, n: int = 8192) -> bytes:
+        return self._b.read(n)
+
+    def close(self):
+        pass
+
+
+class _TeePcm:
+    """Pass PCM through and store it in the cache once the stream completes cleanly."""
+
+    def __init__(self, inner, path: Path):
+        self._i, self._p, self._buf, self._ok = inner, path, bytearray(), False
+
+    def __enter__(self):
+        self._i.__enter__()
+        return self
+
+    def __exit__(self, *a):
+        self._i.__exit__(*a)
+        if self._ok and self._buf and a[0] is None:
+            tmp = self._p.with_suffix(".part")
+            try:
+                tmp.write_bytes(bytes(self._buf))
+                tmp.rename(self._p)
+            except OSError:
+                pass
+
+    def read(self, n: int = 8192) -> bytes:
+        b = self._i.read(n)
+        if b:
+            self._buf += b
+        else:
+            self._ok = True
+        return b
+
+
 def open_tts(item: dict, timeout: float = 30):
-    """Open a streaming PCM response from Higgs (OpenAI /v1/audio/speech, vLLM-Omni)."""
+    """Open a streaming PCM response from Higgs (OpenAI /v1/audio/speech, vLLM-Omni). Short replies
+    ("Paused.", "Done.") come from an on-disk PCM cache (OMI_TTS_CACHE_DIR) when already rendered."""
+    cd = _cache_dir() if _cacheable(item.get("text", "")) else None
+    if cd is not None:
+        f = cd / (_cache_key(item) + ".pcm")
+        if f.exists() and f.stat().st_size > 0:
+            from . import turns
+            turns.on_tts(str(item.get("id", "")))
+            return _CachedPcm(f.read_bytes())
+        return _TeePcm(_open_tts_live(item, timeout), f)
+    return _open_tts_live(item, timeout)
+
+
+def prewarm(voice: str | None = None) -> int:
+    """Render COMMON_REPLIES into the cache (no playback). Returns how many were rendered."""
+    n = 0
+    for t in COMMON_REPLIES:
+        it = {"text": t, "voice": voice or os.environ.get("OMI_TTS_VOICE", "bob"), "id": ""}
+        try:
+            with open_tts(it) as r:
+                while r.read(65536):
+                    pass
+            n += 1
+        except Exception:
+            pass
+    return n
+
+
+def _open_tts_live(item: dict, timeout: float = 30):
     body = json.dumps({"model": os.environ.get("OMI_TTS_MODEL", "bosonai/higgs-tts-3-4b"),
                        "input": item["text"], "voice": item["voice"],
                        "response_format": "pcm", "stream": True, **sampling()}).encode()

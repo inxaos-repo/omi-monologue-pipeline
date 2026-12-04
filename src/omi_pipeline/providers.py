@@ -93,6 +93,37 @@ def get_llm(name: str, model: str | None = None):
     return PROVIDERS[name](model)
 
 
+_VOCAB: dict = {"t": 0.0, "v": ""}
+
+
+def whisper_prompt() -> str:
+    """OMI_WHISPER_PROMPT plus (OMI_WHISPER_VOCAB_AUTO=1, default) Home Assistant area and light/switch/
+    media_player names, refreshed every 10 min, capped at ~400 chars (whisper keeps ~224 prompt tokens)."""
+    base = os.environ.get("OMI_WHISPER_PROMPT", "").strip()
+    if os.environ.get("OMI_WHISPER_VOCAB_AUTO", "1") in ("0", "false", "no"):
+        return base
+    import time
+    if time.time() - _VOCAB["t"] > 600:
+        _VOCAB["t"] = time.time()
+        try:
+            from . import haact
+            st = haact.states() if haact.enabled() else []
+            names = []
+            for x in st:
+                if x.get("entity_id", "").split(".")[0] in ("light", "switch", "media_player", "scene"):
+                    n = str((x.get("attributes") or {}).get("friendly_name") or "").strip()
+                    if n and len(n) <= 30 and n not in names:
+                        names.append(n)
+                a = str(x.get("_area") or "").strip()
+                if a and a not in names:
+                    names.insert(0, a)
+            _VOCAB["v"] = ", ".join(names)[:400].rsplit(",", 1)[0] if names else ""
+        except Exception:
+            pass
+    v = _VOCAB["v"]
+    return (f"{base} {('Hey Bob. ' if 'Bob' not in base else '')}{v}." if v else base).strip()
+
+
 def transcribe(path: Path, url: str | None, model: str) -> str:
     if not url:
         raise RuntimeError("OMI_WHISPER_URL / --whisper-url is not set (no built-in default)")
@@ -102,8 +133,9 @@ def transcribe(path: Path, url: str | None, model: str) -> str:
     fields = [("model", model), ("response_format", "verbose_json"), ("language", "en")]
     if H.vad_enabled():
         fields.append(("vad_filter", "true"))
-    if os.environ.get("OMI_WHISPER_PROMPT"):  # opt-in vocabulary bias, e.g. "Bob, silent mode, normal mode"
-        fields.append(("prompt", os.environ["OMI_WHISPER_PROMPT"]))
+    prompt = whisper_prompt()
+    if prompt:  # vocabulary bias: "Bob, silent mode" + HA room/device names (OMI_WHISPER_VOCAB_AUTO)
+        fields.append(("prompt", prompt))
     for k, v in fields:
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
@@ -111,8 +143,12 @@ def transcribe(path: Path, url: str | None, model: str) -> str:
     parts.append(f"--{boundary}--\r\n".encode())
     d = _post(url, b"".join(parts), {"content-type": f"multipart/form-data; boundary={boundary}"}, 1800)
     if isinstance(d.get("segments"), list):
-        return H.filter_segments(d["segments"])
-    return d.get("text", "").strip()
+        out = H.filter_segments(d["segments"])
+    else:
+        out = d.get("text", "").strip()
+    if prompt and len(out) > 8 and out.strip(" .").lower() in prompt.lower():
+        return ""  # whisper echoing the vocabulary prompt on a silent chunk
+    return out
 
 
 def transcribe_local(path: Path, model: str) -> str:
