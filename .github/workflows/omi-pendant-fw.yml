@@ -1,0 +1,32 @@
+name: omi-pendant-fw
+
+on:
+  pull_request:
+    paths: ['firmware/omi-pendant/**', '.github/workflows/omi-pendant-fw.yml']
+  push:
+    branches: [main]
+    paths: ['firmware/omi-pendant/**', '.github/workflows/omi-pendant-fw.yml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: inxaos-k8s
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/zephyrproject-rtos/ci:v0.27.4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build + verify signature/version
+        env:
+          WORK: /tmp/fw
+          OUT: ${{ github.workspace }}/out
+        run: |
+          git config --global --add safe.directory '*'
+          firmware/omi-pendant/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omi-fw-3.0.25-inxaos
+          path: |
+            out/Omi_CV1_OTA_*.zip
+            out/SHA256SUMS
+            out/PATCHES.txt

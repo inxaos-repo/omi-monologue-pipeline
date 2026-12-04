@@ -1,0 +1,26 @@
+From dfe1ec06736c0a872380bc6abfa75887f03ba14c Mon Sep 17 00:00:00 2001
+From: Bob <bob@inxaos.com>
+Date: Fri, 4 Dec 2026 06:08:45 -0800
+Subject: [PATCH 6/6] inxaos: firmware revision 3.0.25-inxaos (MCUboot header
+ stays 0.0.0+0)
+
+---
+ omi/firmware/omi/omi.conf | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/omi/firmware/omi/omi.conf b/omi/firmware/omi/omi.conf
+index 8319320848..c6846fd1c3 100644
+--- a/omi/firmware/omi/omi.conf
++++ b/omi/firmware/omi/omi.conf
+@@ -115,7 +115,7 @@ CONFIG_BT_DIS_MODEL="Omi CV 1"
+ CONFIG_BT_DIS_MANUF="Based Hardware"
+ CONFIG_BT_DIS_FW_REV=y
+ CONFIG_BT_DIS_HW_REV=y
+-CONFIG_BT_DIS_FW_REV_STR="3.0.24"
++CONFIG_BT_DIS_FW_REV_STR="3.0.25-inxaos"
+ CONFIG_BT_DIS_HW_REV_STR="5.0"
+ # Per-unit serial (0x2A25) = FICR device ID, set at boot by unit_id.c through
+ # the DIS settings handler. The static string is only a fallback.
+-- 
+2.47.3
+

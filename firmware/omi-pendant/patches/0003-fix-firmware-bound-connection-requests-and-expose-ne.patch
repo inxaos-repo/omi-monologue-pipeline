@@ -1,0 +1,983 @@
+From aa7f3e7743b1980c53688bd16d554b554f431b4f Mon Sep 17 00:00:00 2001
+From: David Zhang <david.d.zhang@gmail.com>
+Date: Tue, 17 Nov 2026 03:41:08 +0700
+Subject: [PATCH 3/6] fix(firmware): bound connection requests and expose
+ negotiated link diagnostics
+
+(cherry picked from commit 08173606bc80e32f4ef30d71b33f25098569c4bb)
+---
+ ...allback-replenishes-link-retry-budget.json |  16 +++
+ .../ios/ble/FirmwareDiagnosticsParser.kt      |  10 +-
+ .../ios/ble/FirmwareDiagnosticsParserTest.kt  |  44 +++++++
+ ...61117-firmware-connection-diagnostics.json |   1 +
+ app/ios/Runner/Ble/OmiBleEnergyPolicy.swift   |   9 ++
+ app/ios/test/omi_ble_energy_policy_test.rb    |  26 ++++
+ omi/firmware/docs/gatt-map.md                 |  35 +++++-
+ omi/firmware/docs/safe-mode.md                |   2 +-
+ omi/firmware/omi/src/diagnostics.c            |   5 +
+ omi/firmware/omi/src/diagnostics.h            |   7 +-
+ omi/firmware/omi/src/diagnostics_packet.c     |  11 ++
+ omi/firmware/omi/src/lib/core/transport.c     |  61 ++++++---
+ .../omi/tests/diagnostics_packet_test.c       |  16 ++-
+ omi/firmware/omi/tests/host/README.md         |   7 ++
+ .../omi/tests/host/conn_params_regression.c   |  67 ++++++++++
+ .../diagnostics-stubs/zephyr/sys/atomic.h     |   7 ++
+ .../tests/host/diagnostics_boundary_test.c    |  25 +++-
+ .../tests/host/diagnostics_cache_regression.c |  54 ++++++--
+ .../omi/tests/run_host_regressions.py         | 117 +++++++++++++++---
+ omi/firmware/tests/Makefile                   |   1 +
+ .../tools/cv1/ble_central/Logic.swift         |  16 ++-
+ omi/firmware/tools/cv1/ble_central/README.md  |   6 +-
+ .../tools/cv1/ble_central/Tests.swift         |   8 +-
+ 23 files changed, 495 insertions(+), 56 deletions(-)
+ create mode 100644 .github/failure-classes/FC-callback-replenishes-link-retry-budget.json
+ create mode 100644 app/android/app/src/test/kotlin/com/friend/ios/ble/FirmwareDiagnosticsParserTest.kt
+ create mode 100644 app/changelog/unreleased/20261117-firmware-connection-diagnostics.json
+ create mode 100644 omi/firmware/omi/tests/host/conn_params_regression.c
+
+diff --git a/.github/failure-classes/FC-callback-replenishes-link-retry-budget.json b/.github/failure-classes/FC-callback-replenishes-link-retry-budget.json
+new file mode 100644
+index 0000000000..487198cd86
+--- /dev/null
++++ b/.github/failure-classes/FC-callback-replenishes-link-retry-budget.json
+@@ -0,0 +1,16 @@
++{
++  "schema_version": 1,
++  "id": "FC-callback-replenishes-link-retry-budget",
++  "family": "work-bounded-resumable",
++  "violated_contract": "A retry limit must bound the complete connection lifetime, including callback-triggered re-entry. A local three-attempt loop in update_conn_params did not bound calls from each high-interval parameter update, so a central that kept granting a high interval could cause requests indefinitely and sleep in the Bluetooth RX callback.",
++  "canonical_prevention": "Charge every explicit API call, including immediate failures and callback-driven requests, to one per-connection budget. Reset only at connection lifecycle boundaries, never on a favorable intermediate result. Keep callback retries nonblocking and test repeated central refusal, API failures, and same-slot reconnects against the production callback and request bodies.",
++  "canonical_prevention_artifact": [
++    "omi/firmware/omi/tests/host/conn_params_regression.c",
++    "omi/firmware/omi/tests/run_host_regressions.py"
++  ],
++  "evidence_prs": [],
++  "scope_hints": [
++    "omi/firmware/omi/src/lib/core/transport.c"
++  ],
++  "status": "open"
++}
+diff --git a/app/android/app/src/main/kotlin/com/friend/ios/ble/FirmwareDiagnosticsParser.kt b/app/android/app/src/main/kotlin/com/friend/ios/ble/FirmwareDiagnosticsParser.kt
+index 00f2af6560..e76f006f49 100644
+--- a/app/android/app/src/main/kotlin/com/friend/ios/ble/FirmwareDiagnosticsParser.kt
++++ b/app/android/app/src/main/kotlin/com/friend/ios/ble/FirmwareDiagnosticsParser.kt
+@@ -3,7 +3,7 @@ package com.friend.ios.ble
+ import org.json.JSONArray
+ import org.json.JSONObject
+ 
+-/** The append-only 25-byte Omi Diagnostics characteristic (contract v1). */
++/** Append-only Omi Diagnostics v1: 25-byte base, optional battery and connection tails. */
+ internal object FirmwareDiagnosticsParser {
+     private val flags = listOf(
+         "RESET_PIN", "RESET_SOFTWARE", "RESET_BROWNOUT", "RESET_POR",
+@@ -43,6 +43,14 @@ internal object FirmwareDiagnosticsParser {
+                     u16(27).takeUnless { it == 0xffff }?.let { put("charge_pin_edges", it) }
+                     when (u8(29)) { 0 -> put("soc_frozen", false); 1 -> put("soc_frozen", true) }
+                 }
++                if (data.size >= 38) {
++                    for ((key, offset) in listOf("conn_interval" to 30, "conn_latency" to 32, "conn_timeout" to 34)) {
++                        u16(offset).takeUnless { it == 0xffff }?.let { put(key, it) }
++                    }
++                    for ((key, offset) in listOf("tx_phy" to 36, "rx_phy" to 37)) {
++                        u8(offset).takeUnless { it == 0xff }?.let { put(key, it) }
++                    }
++                }
+             }
+     }
+ }
+diff --git a/app/android/app/src/test/kotlin/com/friend/ios/ble/FirmwareDiagnosticsParserTest.kt b/app/android/app/src/test/kotlin/com/friend/ios/ble/FirmwareDiagnosticsParserTest.kt
+new file mode 100644
+index 0000000000..58d2ce0bd6
+--- /dev/null
++++ b/app/android/app/src/test/kotlin/com/friend/ios/ble/FirmwareDiagnosticsParserTest.kt
+@@ -0,0 +1,44 @@
++package com.friend.ios.ble
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class FirmwareDiagnosticsParserTest {
++    @Test fun `firmware connection tail preserves old fields and ignores incomplete or unknown values`() {
++        val base = ByteArray(25).also { it[0] = 1 }
++        val keys = listOf("conn_interval", "conn_latency", "conn_timeout", "tx_phy", "rx_phy")
++        for (length in 25..37) {
++            val partial = FirmwareDiagnosticsParser.parse(base.copyOf(length), 1)!!
++            for (key in keys) assertFalse(partial.has(key))
++        }
++        val tail = base + byteArrayOf(-1, -1, -1, -1, -1, 0x34, 0x12, 0x78, 0x56, 0x58, 2, 2, 4)
++        val parsed = FirmwareDiagnosticsParser.parse(tail, 1)!!
++        for ((key, expected) in keys.zip(listOf(0x1234, 0x5678, 600, 2, 4))) assertEquals(expected, parsed.getInt(key))
++        for (key in listOf("last_off_charger_mv", "charge_pin_edges", "soc_frozen")) assertFalse(parsed.has(key))
++        val old = FirmwareDiagnosticsParser.parse(base, 1)!!
++        for (key in old.keys()) assertEquals(old.get(key).toString(), parsed.get(key).toString())
++        assertEquals(parsed.toString(), FirmwareDiagnosticsParser.parse(tail + byteArrayOf(99), 1)!!.toString())
++        for (offset in 30..37) tail[offset] = -1
++        for (key in keys) assertFalse(FirmwareDiagnosticsParser.parse(tail, 1)!!.has(key))
++        for (offset in 30..37) tail[offset] = 0
++        tail[36] = 1; tail[37] = 1
++        val zero = FirmwareDiagnosticsParser.parse(tail, 1)!!
++        assertEquals(0, zero.getInt("conn_latency"))
++        assertEquals(1, zero.getInt("tx_phy"))
++    }
++
++    @Test fun `base and battery extension remain compatible`() {
++        assertNull(FirmwareDiagnosticsParser.parse(ByteArray(24), 1))
++        assertNull(FirmwareDiagnosticsParser.parse(ByteArray(25), 1))
++        val base = ByteArray(25).also { it[0] = 1; it[5] = 42 }
++        val old = FirmwareDiagnosticsParser.parse(base, 1)!!
++        assertEquals(42L, old.getLong("uptime_s"))
++        assertFalse(old.has("conn_interval"))
++        val battery = base + byteArrayOf(0x34, 0x12, 0x78, 0x56, 1)
++        val decoded = FirmwareDiagnosticsParser.parse(battery, 1)!!
++        assertEquals(0x1234, decoded.getInt("last_off_charger_mv"))
++        assertEquals(0x5678, decoded.getInt("charge_pin_edges"))
++        assertTrue(decoded.getBoolean("soc_frozen"))
++        assertFalse(decoded.has("conn_timeout"))
++    }
++}
+diff --git a/app/changelog/unreleased/20261117-firmware-connection-diagnostics.json b/app/changelog/unreleased/20261117-firmware-connection-diagnostics.json
+new file mode 100644
+index 0000000000..d19ac9ebd6
+--- /dev/null
++++ b/app/changelog/unreleased/20261117-firmware-connection-diagnostics.json
+@@ -0,0 +1 @@
++{"kind": "none"}
+diff --git a/app/ios/Runner/Ble/OmiBleEnergyPolicy.swift b/app/ios/Runner/Ble/OmiBleEnergyPolicy.swift
+index e5744351f1..e2e5f690e2 100644
+--- a/app/ios/Runner/Ble/OmiBleEnergyPolicy.swift
++++ b/app/ios/Runner/Ble/OmiBleEnergyPolicy.swift
+@@ -78,6 +78,15 @@ enum OmiBleFirmwareDiagnostics {
+             }
+             if data[29] == 0 || data[29] == 1 { result["soc_frozen"] = NSNumber(value: data[29] == 1) }
+         }
++        if data.count >= 38 {
++            for (key, offset) in [("conn_interval", 30), ("conn_latency", 32), ("conn_timeout", 34)] {
++                let value = Int(data[offset]) | (Int(data[offset + 1]) << 8)
++                if value != 0xffff { result[key] = NSNumber(value: value) }
++            }
++            for (key, offset) in [("tx_phy", 36), ("rx_phy", 37)] {
++                if data[offset] != 0xff { result[key] = NSNumber(value: data[offset]) }
++            }
++        }
+         return result
+     }
+ }
+diff --git a/app/ios/test/omi_ble_energy_policy_test.rb b/app/ios/test/omi_ble_energy_policy_test.rb
+index 57a54bb864..5867d1054f 100644
+--- a/app/ios/test/omi_ble_energy_policy_test.rb
++++ b/app/ios/test/omi_ble_energy_policy_test.rb
+@@ -340,6 +340,32 @@ class OmiBleEnergyPolicyTest < Minitest::Test
+                     precondition(partial["last_off_charger_mv"] == nil)
+                 }
+                 precondition((try? PropertyListSerialization.data(fromPropertyList: [parsed], format: .binary, options: 0)) != nil)
++                let connectionKeys = ["conn_interval", "conn_latency", "conn_timeout", "tx_phy", "rx_phy"]
++                for length in [25, 30, 31, 32, 33, 34, 35, 36, 37] {
++                    var incomplete = diagnostic
++                    incomplete.append(Data(repeating: 0xff, count: length - 25))
++                    let p = OmiBleFirmwareDiagnostics.parse(incomplete, timestampMs: 1)!
++                    for key in connectionKeys { precondition(p[key] == nil) }
++                }
++                var connection = diagnostic
++                connection.append(contentsOf: [255, 255, 255, 255, 255, 0x34, 0x12, 0x78, 0x56, 0x58, 2, 2, 4])
++                let conn = OmiBleFirmwareDiagnostics.parse(connection, timestampMs: 123)!
++                for (key, value) in zip(connectionKeys, [0x1234, 0x5678, 600, 2, 4]) {
++                    precondition(conn[key] as? NSNumber == NSNumber(value: value))
++                }
++                for (key, value) in parsed { precondition((value as AnyObject).isEqual(conn[key])) }
++                for key in ["last_off_charger_mv", "charge_pin_edges", "soc_frozen"] { precondition(conn[key] == nil) }
++                precondition((try? PropertyListSerialization.data(fromPropertyList: [conn], format: .binary, options: 0)) != nil)
++                connection.append(contentsOf: [99, 98])
++                precondition(NSDictionary(dictionary: conn).isEqual(to: OmiBleFirmwareDiagnostics.parse(connection, timestampMs: 123)!))
++                for offset in 30...37 { connection[offset] = 0xff }
++                let noConnection = OmiBleFirmwareDiagnostics.parse(connection, timestampMs: 123)!
++                for key in connectionKeys { precondition(noConnection[key] == nil) }
++                // Zero latency and 1M PHY are real values, not unavailable.
++                for offset in 30...37 { connection[offset] = 0 }
++                connection[36] = 1; connection[37] = 1
++                let zero = OmiBleFirmwareDiagnostics.parse(connection, timestampMs: 123)!
++                precondition(zero["conn_latency"] as? NSNumber == 0 && zero["tx_phy"] as? NSNumber == 1)
+                 var unknown = Data(repeating: 0xff, count: 25)
+                 unknown[0] = 1
+                 let unknownParsed = OmiBleFirmwareDiagnostics.parse(unknown, timestampMs: 456)!
+diff --git a/omi/firmware/docs/gatt-map.md b/omi/firmware/docs/gatt-map.md
+index 87f45427d3..bb1166231e 100644
+--- a/omi/firmware/docs/gatt-map.md
++++ b/omi/firmware/docs/gatt-map.md
+@@ -48,7 +48,10 @@ existing audio-service UUID, which alone does not establish capture availability
+ 
+ ## Device telemetry (`19B10041`)
+ 
+-Exactly 25 bytes, version 1, little endian. Normal offset reads are supported.
++Append-only version 1, little endian: 25-byte base, optional battery tail through
++byte 29, and connection tail through byte 37 (38 bytes total). Readers accept the
++base and ignore trailing fields they do not understand. Normal offset reads use a
++per-connection snapshot, refreshed at offset zero; split reads stay coherent.
+ 
+ | Offset | Size | Meaning |
+ | --- | --- | --- |
+@@ -61,8 +64,38 @@ Exactly 25 bytes, version 1, little endian. Normal offset reads are supported.
+ | 13 | 4 | Microphone overrun count |
+ | 17 | 4 | BLE TX drop count |
+ | 21 | 4 | Storage error count |
++| 25 | 2 | Optional last-off-charger mV; `0xffff` unavailable |
++| 27 | 2 | Optional charge-pin edges; `0xffff` unavailable |
++| 29 | 1 | Optional frozen SOC boolean; `0xff` unavailable |
++| 30 | 2 | Negotiated connection interval, 1.25 ms units; `0xffff` unavailable |
++| 32 | 2 | Negotiated peripheral latency, connection events; `0xffff` unavailable |
++| 34 | 2 | Negotiated supervision timeout, 10 ms units; `0xffff` unavailable |
++| 36 | 1 | TX PHY: 1 = 1M, 2 = 2M, 4 = Coded; `0xff` unavailable |
++| 37 | 1 | RX PHY, same encoding as TX |
+ 
+ Reset cause defaults to `0xffffffff` if unavailable. Counters start at zero.
++The current firmware leaves bytes 25–29 unavailable, preserving their existing
++app meanings. Connection fields come from `bt_conn_get_info` for the reading
++connection, including its initial PHY before any PHY-update callback. They are
++unavailable if the link cannot be queried or is no longer connected. Apps export
++these raw units as `conn_interval`, `conn_latency`, `conn_timeout`, `tx_phy`, and
++`rx_phy`, omitting unavailable values and incomplete connection tails.
++
++The explicit preferred request remains interval 6–12 (7.5–15 ms), latency 0,
++with timeout 600 (6 s). It satisfies the timeout inequality:
++15 ms × (0 + 1) × 3 = 45 ms < 6000 ms and timeout ≤ 6 s
++([Apple QA1931](https://developer.apple.com/library/archive/qa/qa1931/)).
++This does not claim compliance with Apple's separate interval recommendations;
++the existing interval range is unchanged for audio/backlog throughput. Explicit
++requests are limited to three API calls per connection, counting the initial
++request and failures; good intervals do not replenish the budget. Callbacks never
++sleep while re-requesting. A reconnect starts a fresh budget. Zephyr's automatic
++GAP parameter procedure is separate from this explicit budget.
++
++This change rides the **next firmware release**; it does not change the firmware
++version or release an image. Actual granted parameters and weak-signal outcomes
++still require device verification after that release. A 6 s timeout can delay
++detection of a truly lost link relative to 4 s.
+ 
+ ## Recovery state (`19B10042`)
+ 
+diff --git a/omi/firmware/docs/safe-mode.md b/omi/firmware/docs/safe-mode.md
+index ee2c34764a..586894f656 100644
+--- a/omi/firmware/docs/safe-mode.md
++++ b/omi/firmware/docs/safe-mode.md
+@@ -405,7 +405,7 @@ factory hex is only for an independently authorized baseline restore; follow
+ 
+ ## Differences from the scoping snapshot
+ 
+-The backlog already owns a 25-byte telemetry packet at `19B10041`. The combined
++The backlog already owns a append-only (25-byte base) telemetry packet at `19B10041`. The combined
+ candidate keeps that UUID/layout and exposes main's 16-byte recovery
+ prefix plus the 80-byte boot record at `19B10042`, in the same service. Normal diagnostics follows storage;
+ SAFE registers the extended recovery state, including boot/storage telemetry. See [gatt-map.md](gatt-map.md)
+diff --git a/omi/firmware/omi/src/diagnostics.c b/omi/firmware/omi/src/diagnostics.c
+index aeac4a07d0..769a3ac182 100644
+--- a/omi/firmware/omi/src/diagnostics.c
++++ b/omi/firmware/omi/src/diagnostics.c
+@@ -49,4 +49,9 @@ void omi_diagnostics_snapshot(struct omi_diagnostics_snapshot *snapshot)
+     snapshot->mic_overrun_count = (uint32_t) atomic_get(&mic_overrun_count);
+     snapshot->ble_tx_drop_count = (uint32_t) atomic_get(&ble_tx_drop_count);
+     snapshot->storage_error_count = (uint32_t) atomic_get(&storage_error_count);
++    snapshot->conn_interval = UINT16_MAX;
++    snapshot->conn_latency = UINT16_MAX;
++    snapshot->conn_timeout = UINT16_MAX;
++    snapshot->tx_phy = UINT8_MAX;
++    snapshot->rx_phy = UINT8_MAX;
+ }
+diff --git a/omi/firmware/omi/src/diagnostics.h b/omi/firmware/omi/src/diagnostics.h
+index 02b81015ca..2132bdc96e 100644
+--- a/omi/firmware/omi/src/diagnostics.h
++++ b/omi/firmware/omi/src/diagnostics.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdint.h>
+ 
+-#define OMI_DIAGNOSTICS_SIZE 25U
++#define OMI_DIAGNOSTICS_SIZE 38U
+ 
+ struct omi_diagnostics_snapshot {
+     uint32_t reset_cause;
+@@ -13,6 +13,11 @@ struct omi_diagnostics_snapshot {
+     uint32_t mic_overrun_count;
+     uint32_t ble_tx_drop_count;
+     uint32_t storage_error_count;
++    uint16_t conn_interval; /* 1.25 ms units; UINT16_MAX when unavailable */
++    uint16_t conn_latency;
++    uint16_t conn_timeout; /* 10 ms units */
++    uint8_t tx_phy;        /* Zephyr BT_GAP_LE_PHY_*: 1=1M, 2=2M, 4=Coded; UINT8_MAX unknown */
++    uint8_t rx_phy;
+ };
+ 
+ /* Pure wire encoder: no Zephyr types or host byte-order assumptions. */
+diff --git a/omi/firmware/omi/src/diagnostics_packet.c b/omi/firmware/omi/src/diagnostics_packet.c
+index f45ce01b56..90f884ca56 100644
+--- a/omi/firmware/omi/src/diagnostics_packet.c
++++ b/omi/firmware/omi/src/diagnostics_packet.c
+@@ -23,6 +23,17 @@ void omi_diagnostics_pack(uint8_t out[OMI_DIAGNOSTICS_SIZE], const struct omi_di
+     put_u32(out + 13, snapshot->mic_overrun_count);
+     put_u32(out + 17, snapshot->ble_tx_drop_count);
+     put_u32(out + 21, snapshot->storage_error_count);
++    /* Preserve the battery extension already understood by released parsers.
++     * This producer does not collect those optional values. */
++    memset(out + 25, 0xff, 5);
++    out[30] = (uint8_t) snapshot->conn_interval;
++    out[31] = (uint8_t) (snapshot->conn_interval >> 8);
++    out[32] = (uint8_t) snapshot->conn_latency;
++    out[33] = (uint8_t) (snapshot->conn_latency >> 8);
++    out[34] = (uint8_t) snapshot->conn_timeout;
++    out[35] = (uint8_t) (snapshot->conn_timeout >> 8);
++    out[36] = snapshot->tx_phy;
++    out[37] = snapshot->rx_phy;
+ }
+ 
+ /* Appended recovery record and settings use the same explicit byte layout. */
+diff --git a/omi/firmware/omi/src/lib/core/transport.c b/omi/firmware/omi/src/lib/core/transport.c
+index 40db739f0e..91727ee419 100644
+--- a/omi/firmware/omi/src/lib/core/transport.c
++++ b/omi/firmware/omi/src/lib/core/transport.c
+@@ -152,6 +152,8 @@ static void update_phy(struct bt_conn *conn);
+ static void update_data_length(struct bt_conn *conn);
+ static void update_mtu(struct bt_conn *conn);
+ static void update_conn_params(struct bt_conn *conn);
++/* Explicit requests, including API failures, share a lifetime budget. */
++static atomic_t conn_param_requests[CONFIG_BT_MAX_CONN];
+ static void schedule_mtu_recheck(void);
+ static void mtu_recheck_work_handler(struct k_work *work);
+ static void adv_name_update_work_handler(struct k_work *work);
+@@ -537,6 +539,19 @@ static ssize_t diagnostics_read_handler(struct bt_conn *conn,
+     if (offset == 0 || !diagnostics_read_cache[index].valid) {
+         struct omi_diagnostics_snapshot snapshot;
+         omi_diagnostics_snapshot(&snapshot);
++        /* Query this link, rather than retaining callback state across reconnects.
++         * bt_conn_get_info reads host state; it does not issue an HCI request. */
++        struct bt_conn_info info = {0};
++        if (bt_conn_get_info(conn, &info) == 0 && info.type == BT_CONN_TYPE_LE &&
++            info.state == BT_CONN_STATE_CONNECTED) {
++            snapshot.conn_interval = info.le.interval;
++            snapshot.conn_latency = info.le.latency;
++            snapshot.conn_timeout = info.le.timeout;
++            if (info.le.phy != NULL) {
++                snapshot.tx_phy = info.le.phy->tx_phy;
++                snapshot.rx_phy = info.le.phy->rx_phy;
++            }
++        }
+         omi_diagnostics_pack(diagnostics_read_cache[index].value, &snapshot);
+         diagnostics_read_cache[index].valid = true;
+     }
+@@ -1062,6 +1077,7 @@ void broadcast_battery_level(struct k_work *work_item)
+ static void _transport_connected(struct bt_conn *conn, uint8_t err)
+ {
+     diagnostics_reset_read_cache(conn);
++    atomic_set(&conn_param_requests[bt_conn_index(conn)], 0);
+ 
+     struct bt_conn_info info = {0};
+ #ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
+@@ -1148,6 +1164,7 @@ K_SEM_DEFINE(audio_tx_sem,
+ static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
+ {
+     diagnostics_reset_read_cache(conn);
++    atomic_set(&conn_param_requests[bt_conn_index(conn)], 0);
+ 
+     k_work_cancel_delayable(&mtu_recheck_work);
+     mtu_recheck_attempts = 0;
+@@ -1269,33 +1286,41 @@ static struct bt_conn_cb _callback_references = {
+ #define PHY_UPDATE_RETRY_DELAY_MS 150
+ #define MTU_UPDATE_RETRY_COUNT 3
+ #define MTU_UPDATE_RETRY_DELAY_MS 120
+-#define CONN_PARAM_RETRY_COUNT 3
+-#define CONN_PARAM_RETRY_DELAY_MS 300
++/* At most the initial request plus two callback-driven re-requests per link.
++ * Never sleep in the Bluetooth RX callback, including on immediate API failure. */
++#define CONN_PARAM_MAX_REQUESTS 3
+ 
+ static void update_conn_params(struct bt_conn *conn)
+ {
+-    int err = 0;
++    uint8_t index = bt_conn_index(conn);
++    if (index >= ARRAY_SIZE(conn_param_requests)) {
++        return;
++    }
++    atomic_val_t attempts = atomic_get(&conn_param_requests[index]);
++    for (;;) {
++        if (attempts >= CONN_PARAM_MAX_REQUESTS) {
++            LOG_WRN("Connection parameter request budget exhausted; accepting central params.");
++            return;
++        }
++        if (atomic_cas(&conn_param_requests[index], attempts, attempts + 1)) {
++            break;
++        }
++        attempts = atomic_get(&conn_param_requests[index]);
++    }
++
+     const struct bt_le_conn_param preferred_param = {
+         .interval_min = 6,
+         .interval_max = 12,
+         .latency = 0,
+-        .timeout = 400,
++        /* 15 ms * (0 + 1) * 3 = 45 ms < 6000 ms (Apple timeout constraint).
++         * Keep the throughput-sensitive interval range unchanged. */
++        .timeout = 600,
+     };
+-
+-    LOG_INF("Requesting conn params update (7.5-15ms, latency 0)...");
+-    for (int attempt = 1; attempt <= CONN_PARAM_RETRY_COUNT; attempt++) {
+-        err = bt_conn_le_param_update(conn, &preferred_param);
+-        if (!err) {
+-            return;
+-        }
+-
+-        if (attempt < CONN_PARAM_RETRY_COUNT) {
+-            LOG_WRN("bt_conn_le_param_update() failed (err %d), retry %d/%d", err, attempt, CONN_PARAM_RETRY_COUNT);
+-            k_sleep(K_MSEC(CONN_PARAM_RETRY_DELAY_MS));
+-        }
++    LOG_INF("Requesting conn params update (7.5-15ms, latency 0, timeout 6s)...");
++    int err = bt_conn_le_param_update(conn, &preferred_param);
++    if (err) {
++        LOG_WRN("bt_conn_le_param_update() failed (err %d); request consumed budget", err);
+     }
+-
+-    LOG_WRN("bt_conn_le_param_update() still failed after retries (last err %d)", err);
+ }
+ 
+ static void update_phy(struct bt_conn *conn)
+diff --git a/omi/firmware/omi/tests/diagnostics_packet_test.c b/omi/firmware/omi/tests/diagnostics_packet_test.c
+index d3ee492749..77f3a23382 100644
+--- a/omi/firmware/omi/tests/diagnostics_packet_test.c
++++ b/omi/firmware/omi/tests/diagnostics_packet_test.c
+@@ -13,10 +13,16 @@ int main(void)
+         .mic_overrun_count = 0x10203040,
+         .ble_tx_drop_count = 0x50607080,
+         .storage_error_count = 0xA0B0C0D0,
++        .conn_interval = 0x1234,
++        .conn_latency = 0x5678,
++        .conn_timeout = 600,
++        .tx_phy = 2,
++        .rx_phy = 4,
+     };
+     const uint8_t expected[OMI_DIAGNOSTICS_SIZE] = {
+         1,    0x78, 0x56, 0x34, 0x12, 0xEF, 0xCD, 0xAB, 0x90, 0x57, 0x13, 1,    0,
+-        0x40, 0x30, 0x20, 0x10, 0x80, 0x70, 0x60, 0x50, 0xD0, 0xC0, 0xB0, 0xA0,
++        0x40, 0x30, 0x20, 0x10, 0x80, 0x70, 0x60, 0x50, 0xD0, 0xC0, 0xB0, 0xA0, 0xff,
++        0xff, 0xff, 0xff, 0xff, 0x34, 0x12, 0x78, 0x56, 0x58, 2,    2,    4,
+     };
+     uint8_t actual[OMI_DIAGNOSTICS_SIZE];
+     omi_diagnostics_pack(actual, &snapshot);
+@@ -26,10 +32,18 @@ int main(void)
+         .reset_cause = UINT32_MAX,
+         .battery_mv = UINT16_MAX,
+         .charging = UINT8_MAX,
++        .conn_interval = UINT16_MAX,
++        .conn_latency = UINT16_MAX,
++        .conn_timeout = UINT16_MAX,
++        .tx_phy = UINT8_MAX,
++        .rx_phy = UINT8_MAX,
+     };
+     omi_diagnostics_pack(actual, &unavailable);
+     assert(actual[0] == 1 && actual[12] == 0);
+     assert(actual[1] == 0xFF && actual[4] == 0xFF);
+     assert(actual[9] == 0xFF && actual[10] == 0xFF && actual[11] == 0xFF);
++    for (unsigned i = 25; i < OMI_DIAGNOSTICS_SIZE; i++) {
++        assert(actual[i] == 0xff);
++    }
+     return 0;
+ }
+diff --git a/omi/firmware/omi/tests/host/README.md b/omi/firmware/omi/tests/host/README.md
+index 382575d79f..bb870b9768 100644
+--- a/omi/firmware/omi/tests/host/README.md
++++ b/omi/firmware/omi/tests/host/README.md
+@@ -76,3 +76,10 @@ explicit host substitutes. These tests do not prove Zephyr scheduling, the real
+ ATT implementation, RF reception, audio quality, NAND integrity, OTA/recovery or
+ release eligibility. An embedded build and separate bounded hardware/OTA evidence
+ are still required for the corresponding claims.
++
++The same runner compiles the production connection-parameter request and update
++callback with host API shims. It checks the 600-unit timeout, unchanged interval
++range, three-call per-link cap (including API failures), good-interval budget
++retention, lifecycle resets, and independent slots. No sleep shim is provided.
++The diagnostics cache tests also pin negotiated parameters/PHY through split
++reads, refresh on offset zero, and omit connection info on API failure.
+diff --git a/omi/firmware/omi/tests/host/conn_params_regression.c b/omi/firmware/omi/tests/host/conn_params_regression.c
+new file mode 100644
+index 0000000000..236c7e7049
+--- /dev/null
++++ b/omi/firmware/omi/tests/host/conn_params_regression.c
+@@ -0,0 +1,67 @@
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <zephyr/sys/atomic.h>
++
++#define CONFIG_BT_MAX_CONN 2
++#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
++#define LOG_INF(...) ignore_log(__VA_ARGS__)
++#define LOG_WRN(...) ignore_log(__VA_ARGS__)
++static void ignore_log(const char *format, ...)
++{
++    (void) format;
++}
++
++struct bt_conn {
++    uint8_t index;
++};
++struct bt_le_conn_param {
++    uint16_t interval_min, interval_max, latency, timeout;
++};
++static unsigned calls;
++static int api_error;
++static uint8_t bt_conn_index(struct bt_conn *conn)
++{
++    return conn->index;
++}
++static int bt_conn_le_param_update(struct bt_conn *conn, const struct bt_le_conn_param *p)
++{
++    (void) conn;
++    assert(p->interval_min == 6 && p->interval_max == 12 && p->latency == 0 && p->timeout == 600);
++    /* Convert both sides to microseconds; mixed Bluetooth units must not be compared directly. */
++    assert(p->interval_max * 1250U * (p->latency + 1U) * 3U < p->timeout * 10000U);
++    calls++;
++    return api_error;
++}
++/* Real production request, update callback and lifecycle reset statements. No k_sleep shim:
++ * a blocking callback retry fails compilation. */
++#include "conn_params_block.inc"
++int main(void)
++{
++    struct bt_conn a = {0}, b = {1}, invalid = {2};
++    connected_reset(&a);
++    update_conn_params(&a); /* Initial request counts toward the same budget. */
++    _le_param_updated(&a, 24, 0, 600);
++    assert(calls == 1);
++    for (unsigned i = 0; i < 1000; i++)
++        _le_param_updated(&a, 25, 0, 400);
++    assert(calls == 3);
++    _le_param_updated(&a, 6, 0, 600);
++    _le_param_updated(&a, 48, 0, 400);
++    assert(calls == 3); /* A transient good interval never refills the budget. */
++    update_conn_params(&b);
++    assert(calls == 4); /* Independent connections do not share a budget. */
++    disconnected_reset(&a);
++    assert(atomic_get(&conn_param_requests[0]) == 0);
++    connected_reset(&a); /* Same-index reconnect gets a fresh, finite budget. */
++    api_error = -16;
++    for (unsigned i = 0; i < 1000; i++)
++        _le_param_updated(&a, 48, 0, 600);
++    assert(calls == 7); /* Immediate failures consume attempts too. */
++    update_conn_params(&invalid);
++    assert(calls == 7);
++    puts("PASS timeout, unchanged intervals, refusal cap, API failures, reconnect reset, independent links, "
++         "nonblocking callback");
++    return 0;
++}
+diff --git a/omi/firmware/omi/tests/host/diagnostics-stubs/zephyr/sys/atomic.h b/omi/firmware/omi/tests/host/diagnostics-stubs/zephyr/sys/atomic.h
+index a16f7fb3ac..2d3bf53990 100644
+--- a/omi/firmware/omi/tests/host/diagnostics-stubs/zephyr/sys/atomic.h
++++ b/omi/firmware/omi/tests/host/diagnostics-stubs/zephyr/sys/atomic.h
+@@ -1,5 +1,7 @@
+ #include <stdatomic.h>
++#include <stdbool.h>
+ #include <stdint.h>
++typedef uint32_t atomic_val_t;
+ typedef _Atomic(uint32_t) atomic_t;
+ #define ATOMIC_INIT(v) (v)
+ static inline void atomic_set(atomic_t *a, uint32_t v)
+@@ -14,3 +16,8 @@ static inline void atomic_inc(atomic_t *a)
+ {
+     atomic_fetch_add(a, 1U);
+ }
++
++static inline bool atomic_cas(atomic_t *a, atomic_val_t old, atomic_val_t value)
++{
++    return atomic_compare_exchange_strong(a, &old, value);
++}
+diff --git a/omi/firmware/omi/tests/host/diagnostics_boundary_test.c b/omi/firmware/omi/tests/host/diagnostics_boundary_test.c
+index d4e727074e..0e9e561d94 100644
+--- a/omi/firmware/omi/tests/host/diagnostics_boundary_test.c
++++ b/omi/firmware/omi/tests/host/diagnostics_boundary_test.c
+@@ -14,6 +14,8 @@ int main(void)
+     omi_diagnostics_snapshot(&s);
+     assert(s.reset_cause == UINT32_MAX && s.battery_mv == UINT16_MAX && s.charging == UINT8_MAX);
+     assert(s.uptime_s == 0 && s.mic_overrun_count == 0 && s.ble_tx_drop_count == 0 && s.storage_error_count == 0);
++    assert(s.conn_interval == UINT16_MAX && s.conn_latency == UINT16_MAX && s.conn_timeout == UINT16_MAX);
++    assert(s.tx_phy == UINT8_MAX && s.rx_phy == UINT8_MAX);
+     test_uptime = 1999;
+     omi_diagnostics_set_reset_cause(0x80000000U);
+     omi_diagnostics_set_battery_mv(4200);
+@@ -26,20 +28,35 @@ int main(void)
+     omi_diagnostics_snapshot(&s);
+     assert(s.uptime_s == 1 && s.reset_cause == 0x80000000U && s.battery_mv == 4200 && s.charging == 1);
+     assert(s.mic_overrun_count == 1 && s.ble_tx_drop_count == 2 && s.storage_error_count == 255);
+-    uint8_t buf[27];
++    uint8_t buf[OMI_DIAGNOSTICS_SIZE + 2];
+     memset(buf, 0xA5, sizeof(buf));
+     omi_diagnostics_pack(buf + 1, &s);
+-    assert(buf[0] == 0xA5 && buf[26] == 0xA5 && rd(buf + 22) == 255);
++    assert(buf[0] == 0xA5 && buf[OMI_DIAGNOSTICS_SIZE + 1] == 0xA5 && rd(buf + 22) == 255);
+     uint32_t x = 1;
+     for (unsigned i = 0; i < 100000; i++) {
+         x = x * 1664525U + 1013904223U;
+-        s = (struct omi_diagnostics_snapshot){x, ~x, (uint16_t) x, (uint8_t) x, x ^ 0x55555555U, x ^ 0xaaaaaaaaU, x};
++        s = (struct omi_diagnostics_snapshot){.reset_cause = x,
++                                              .uptime_s = ~x,
++                                              .battery_mv = (uint16_t) x,
++                                              .charging = (uint8_t) x,
++                                              .mic_overrun_count = x ^ 0x55555555U,
++                                              .ble_tx_drop_count = x ^ 0xaaaaaaaaU,
++                                              .storage_error_count = x,
++                                              .conn_interval = (uint16_t) x,
++                                              .conn_latency = (uint16_t) ~x,
++                                              .conn_timeout = (uint16_t) (x >> 16),
++                                              .tx_phy = (uint8_t) x,
++                                              .rx_phy = (uint8_t) ~x};
+         omi_diagnostics_pack(buf + 1, &s);
+-        assert(buf[1] == 1 && buf[13] == 0 && buf[0] == 0xa5 && buf[26] == 0xa5);
++        assert(buf[1] == 1 && buf[13] == 0 && buf[0] == 0xa5 && buf[OMI_DIAGNOSTICS_SIZE + 1] == 0xa5);
+         assert(rd(buf + 2) == s.reset_cause && rd(buf + 6) == s.uptime_s);
+         assert(((unsigned) buf[10] | (unsigned) buf[11] << 8) == s.battery_mv && buf[12] == s.charging);
+         assert(rd(buf + 14) == s.mic_overrun_count && rd(buf + 18) == s.ble_tx_drop_count &&
+                rd(buf + 22) == s.storage_error_count);
++        assert(((unsigned) buf[31] | (unsigned) buf[32] << 8) == s.conn_interval);
++        assert(((unsigned) buf[33] | (unsigned) buf[34] << 8) == s.conn_latency);
++        assert(((unsigned) buf[35] | (unsigned) buf[36] << 8) == s.conn_timeout);
++        assert(buf[37] == s.tx_phy && buf[38] == s.rx_phy);
+     }
+     return 0;
+ }
+diff --git a/omi/firmware/omi/tests/host/diagnostics_cache_regression.c b/omi/firmware/omi/tests/host/diagnostics_cache_regression.c
+index 401e64e98e..6aa51b106f 100644
+--- a/omi/firmware/omi/tests/host/diagnostics_cache_regression.c
++++ b/omi/firmware/omi/tests/host/diagnostics_cache_regression.c
+@@ -26,6 +26,27 @@ struct bt_conn {
+ struct bt_gatt_attr {
+     int unused;
+ };
++#define BT_CONN_TYPE_LE 1
++#define BT_CONN_STATE_CONNECTED 2
++struct bt_conn_le_phy_info {
++    uint8_t tx_phy, rx_phy;
++};
++struct bt_conn_info {
++    uint8_t type, state;
++    struct {
++        uint16_t interval, latency, timeout;
++        struct bt_conn_le_phy_info *phy;
++    } le;
++};
++static struct bt_conn_le_phy_info phy = {2, 4};
++static struct bt_conn_info link = {BT_CONN_TYPE_LE, BT_CONN_STATE_CONNECTED, {36, 7, 600, &phy}};
++static int info_error;
++static int bt_conn_get_info(struct bt_conn *conn, struct bt_conn_info *info)
++{
++    (void) conn;
++    *info = link;
++    return info_error;
++}
+ static uint8_t bt_conn_index(struct bt_conn *c)
+ {
+     return c->index;
+@@ -75,7 +96,7 @@ static uint32_t rd(const uint8_t *p)
+ static void *stress(void *arg)
+ {
+     struct bt_conn *c = arg;
+-    uint8_t b[25];
++    uint8_t b[OMI_DIAGNOSTICS_SIZE];
+     for (unsigned i = 0; i < 10000; i++) {
+         assert(diagnostics_read_handler(c, 0, b, 22, 0) == 22);
+         omi_diagnostics_inc_storage_error();
+@@ -94,7 +115,7 @@ static void *reset_stress(void *arg)
+ int main(void)
+ {
+     struct bt_conn a = {0}, b = {1}, invalid = {2};
+-    uint8_t av[25], bv[25], v[25];
++    uint8_t av[OMI_DIAGNOSTICS_SIZE], bv[OMI_DIAGNOSTICS_SIZE], v[OMI_DIAGNOSTICS_SIZE];
+     for (unsigned i = 0; i < 255; i++)
+         omi_diagnostics_inc_storage_error();
+     assert(diagnostics_read_handler(&a, 0, av, 22, 0) == 22);
+@@ -105,10 +126,26 @@ int main(void)
+     assert(diagnostics_read_handler(&b, 0, bv + 22, 3, 22) == 3);
+     assert(rd(av + 21) == 255 && rd(bv + 21) == 256);
+     /* Invalid offsets cannot invalidate the pinned snapshot. */
+-    assert(diagnostics_read_handler(&a, 0, v, 25, 26) == -7);
++    assert(diagnostics_read_handler(&a, 0, v, OMI_DIAGNOSTICS_SIZE, OMI_DIAGNOSTICS_SIZE + 1) == -7);
+     assert(diagnostics_read_handler(&a, 0, av + 21, 4, 21) == 4 && rd(av + 21) == 255);
+-    assert(diagnostics_read_handler(&a, 0, v, 25, 25) == 0);
+-    assert(diagnostics_read_handler(&a, 0, v, 25, 0) == 25 && rd(v + 21) == 257);
++    assert(diagnostics_read_handler(&a, 0, v, OMI_DIAGNOSTICS_SIZE, OMI_DIAGNOSTICS_SIZE) == 0);
++    assert(diagnostics_read_handler(&a, 0, v, OMI_DIAGNOSTICS_SIZE, 0) == OMI_DIAGNOSTICS_SIZE && rd(v + 21) == 257);
++    assert(v[30] == 36 && v[32] == 7 && v[34] == 0x58 && v[35] == 2 && v[36] == 2 && v[37] == 4);
++    /* Split read pins the link too, even when params/PHY change mid-read. */
++    link.le.interval = 48;
++    link.le.timeout = 500;
++    phy.tx_phy = 1;
++    assert(diagnostics_read_handler(&a, 0, v + 30, 8, 30) == 8 && v[30] == 36 && v[36] == 2);
++    assert(diagnostics_read_handler(&a, 0, v, sizeof(v), 0) == sizeof(v));
++    assert(v[30] == 48 && v[34] == 0xf4 && v[35] == 1 && v[36] == 1);
++    link.le.phy = NULL;
++    assert(diagnostics_read_handler(&a, 0, v, sizeof(v), 0) == sizeof(v));
++    assert(v[30] == 48 && v[36] == 0xff && v[37] == 0xff);
++    info_error = -1;
++    assert(diagnostics_read_handler(&a, 0, v, sizeof(v), 0) == sizeof(v));
++    for (unsigned i = 30; i < sizeof(v); i++)
++        assert(v[i] == 0xff);
++    info_error = 0;
+     /* Simulate disconnect then same-index reconnect; no pointer is retained. */
+     diagnostics_reset_read_cache(&a);
+     struct bt_conn replacement = {0};
+@@ -116,9 +153,10 @@ int main(void)
+     assert(diagnostics_read_handler(&replacement, 0, v + 21, 4, 21) == 4 && rd(v + 21) == 258);
+     omi_diagnostics_inc_storage_error();
+     assert(diagnostics_read_handler(&replacement, 0, v + 21, 4, 21) == 4 && rd(v + 21) == 258);
+-    assert(diagnostics_read_handler(&replacement, 0, v, 25, 0) == 25 && rd(v + 21) == 259);
+-    assert(diagnostics_read_handler(0, 0, v, 25, 0) == -14);
+-    assert(diagnostics_read_handler(&invalid, 0, v, 25, 0) == -14);
++    assert(diagnostics_read_handler(&replacement, 0, v, OMI_DIAGNOSTICS_SIZE, 0) == OMI_DIAGNOSTICS_SIZE &&
++           rd(v + 21) == 259);
++    assert(diagnostics_read_handler(0, 0, v, OMI_DIAGNOSTICS_SIZE, 0) == -14);
++    assert(diagnostics_read_handler(&invalid, 0, v, OMI_DIAGNOSTICS_SIZE, 0) == -14);
+     diagnostics_reset_read_cache(0);
+     diagnostics_reset_read_cache(&invalid);
+     pthread_t t1, t2, t3;
+diff --git a/omi/firmware/omi/tests/run_host_regressions.py b/omi/firmware/omi/tests/run_host_regressions.py
+index 6716a6eda9..313c49ccf7 100644
+--- a/omi/firmware/omi/tests/run_host_regressions.py
++++ b/omi/firmware/omi/tests/run_host_regressions.py
+@@ -1,5 +1,6 @@
+ #!/usr/bin/env python3
+ """Compile current CV1 source with explicit host shims; never accesses hardware."""
++
+ import argparse
+ import hashlib
+ import json
+@@ -22,8 +23,13 @@ def main():
+     if args.output:
+         output.mkdir(parents=True, exist_ok=False)
+     compiler = shlex.split(os.environ.get("CC", "cc"))
+-    report = {"state": "running", "layer": "host C with explicit Zephyr/Opus/GATT shims",
+-              "hardware_access": False, "commands": [], "output": str(output)}
++    report = {
++        "state": "running",
++        "layer": "host C with explicit Zephyr/Opus/GATT shims",
++        "hardware_access": False,
++        "commands": [],
++        "output": str(output),
++    }
+     inputs = [app / "src/lib/core" / name for name in ("codec.c", "codec.h", "config.h", "utils.h", "transport.c")]
+     inputs += [app / "src" / name for name in ("diagnostics.c", "diagnostics.h", "diagnostics_packet.c")]
+     inputs += [tests / "diagnostics_packet_test.c"]
+@@ -36,8 +42,16 @@ def main():
+ 
+     def run(name, command, expected=0):
+         result = subprocess.run(command, cwd=output, capture_output=True, text=True, timeout=30)
+-        report["commands"].append({"name": name, "command": command, "exit_code": result.returncode,
+-                                   "expected_exit_code": expected, "stdout": result.stdout, "stderr": result.stderr})
++        report["commands"].append(
++            {
++                "name": name,
++                "command": command,
++                "exit_code": result.returncode,
++                "expected_exit_code": expected,
++                "stdout": result.stdout,
++                "stderr": result.stderr,
++            }
++        )
+         save()
+         if result.returncode != expected:
+             raise RuntimeError(name + " failed; see results.json")
+@@ -51,34 +65,107 @@ def main():
+         flags = compiler + ["-std=c11", "-Wall", "-Wextra", "-fsanitize=undefined", "-fno-sanitize-recover=all"]
+         shim = fixtures / "diagnostics-stubs"
+         includes = ["-I" + str(shim), "-I" + str(app / "src")]
+-        run("diagnostics-object", flags + ["-Werror"] + includes + ["-c", str(app / "src/diagnostics.c"), "-o", str(output / "diagnostics.o")])
++        run(
++            "diagnostics-object",
++            flags
++            + ["-Werror"]
++            + includes
++            + ["-c", str(app / "src/diagnostics.c"), "-o", str(output / "diagnostics.o")],
++        )
+         (output / "clock.c").write_text("#include <stdint.h>\nint64_t test_uptime;\n")
+         copied = output / "source/lib/core"
+         copied.mkdir(parents=True)
+         for name in ("codec.c", "codec.h", "config.h", "utils.h"):
+             shutil.copyfile(app / "src/lib/core" / name, copied / name)
+         shutil.copyfile(fixtures / "codec_regression.c", output / "codec_regression.c")
+-        run("codec-compile", flags + ["-DCONFIG_OMI_CODEC_OPUS=1", "-I" + str(fixtures / "codec-stubs"), "-I" + str(app / "src"),
+-                                      str(output / "codec_regression.c"), str(output / "clock.c"), str(output / "diagnostics.o"), "-o", str(output / "codec")])
++        run(
++            "codec-compile",
++            flags
++            + [
++                "-DCONFIG_OMI_CODEC_OPUS=1",
++                "-I" + str(fixtures / "codec-stubs"),
++                "-I" + str(app / "src"),
++                str(output / "codec_regression.c"),
++                str(output / "clock.c"),
++                str(output / "diagnostics.o"),
++                "-o",
++                str(output / "codec"),
++            ],
++        )
+         run("codec", [str(output / "codec")])
+-        cases = [("packet", [app / "src/diagnostics_packet.c", tests / "diagnostics_packet_test.c"]),
+-                 ("boundary", [app / "src/diagnostics.c", app / "src/diagnostics_packet.c", fixtures / "diagnostics_boundary_test.c"])]
++        cases = [
++            ("packet", [app / "src/diagnostics_packet.c", tests / "diagnostics_packet_test.c"]),
++            (
++                "boundary",
++                [app / "src/diagnostics.c", app / "src/diagnostics_packet.c", fixtures / "diagnostics_boundary_test.c"],
++            ),
++        ]
+         for name, sources in cases:
+-            run(name + "-compile", flags + ["-Werror", "-pedantic"] + includes + list(map(str, sources)) + ["-o", str(output / name)])
++            run(
++                name + "-compile",
++                flags + ["-Werror", "-pedantic"] + includes + list(map(str, sources)) + ["-o", str(output / name)],
++            )
+             run(name, [str(output / name)])
+         transport = (app / "src/lib/core/transport.c").read_text()
++        # Compile actual callback/request bodies, including the exact lifecycle resets.
++        declaration = "static atomic_t conn_param_requests[CONFIG_BT_MAX_CONN];"
++        request_start = transport.index("#define CONN_PARAM_MAX_REQUESTS")
++        request_end = transport.index("static void update_phy(struct bt_conn *conn)\n{", request_start)
++        callback_start = transport.index("static void _le_param_updated(")
++        callback_end = transport.index("static void _le_phy_updated(", callback_start)
++        block = declaration + "\n" + transport[request_start:request_end] + transport[callback_start:callback_end]
++        for event in ("connected", "disconnected"):
++            begin = transport.index("static void _transport_" + event + "(")
++            end = transport.index("\n}\n", begin)
++            reset = "atomic_set(&conn_param_requests[bt_conn_index(conn)], 0);"
++            if transport[begin:end].count(reset) != 1:
++                raise RuntimeError("Missing request-budget lifecycle reset: " + event)
++            block += "static void " + event + "_reset(struct bt_conn *conn) { " + reset + " }\n"
++        (output / "conn_params_block.inc").write_text(block)
++        shutil.copyfile(fixtures / "conn_params_regression.c", output / "conn_params_regression.c")
++        run(
++            "conn-params-compile",
++            flags
++            + ["-Werror", "-pedantic"]
++            + includes
++            + [str(output / "conn_params_regression.c"), "-o", str(output / "conn_params")],
++        )
++        run("conn-params", [str(output / "conn_params")])
+         start = "/* One snapshot per connection."
+         end = "static struct bt_gatt_attr diagnostics_service_attr"
+         if transport.count(start) != 1 or transport.count(end) != 1:
+             raise RuntimeError("Production diagnostics block moved; review extraction rather than use a stale copy")
+-        block = transport[transport.index(start):transport.index(end)]
++        block = transport[transport.index(start) : transport.index(end)]
+         (output / "diagnostics_gatt_block.inc").write_text(block)
+         shutil.copyfile(fixtures / "diagnostics_cache_regression.c", output / "cache_regression.c")
+-        run("coherent-cache-compile", flags + ["-Werror", "-pedantic", "-pthread"] + includes +
+-            [str(app / "src/diagnostics.c"), str(app / "src/diagnostics_packet.c"), str(output / "cache_regression.c"), "-o", str(output / "cache")])
++        run(
++            "coherent-cache-compile",
++            flags
++            + ["-Werror", "-pedantic", "-pthread"]
++            + includes
++            + [
++                str(app / "src/diagnostics.c"),
++                str(app / "src/diagnostics_packet.c"),
++                str(output / "cache_regression.c"),
++                "-o",
++                str(output / "cache"),
++            ],
++        )
+         run("coherent-cache", [str(output / "cache")])
+-        rejected = run("EATT-negative", compiler + ["-std=c11", "-DCONFIG_BT_EATT=1", "-I" + str(app / "src"),
+-                                                    "-c", str(output / "cache_regression.c"), "-o", str(output / "eatt.o")], expected=1)
++        rejected = run(
++            "EATT-negative",
++            compiler
++            + [
++                "-std=c11",
++                "-DCONFIG_BT_EATT=1",
++                "-I" + str(app / "src"),
++                "-c",
++                str(output / "cache_regression.c"),
++                "-o",
++                str(output / "eatt.o"),
++            ],
++            expected=1,
++        )
+         if "Diagnostics long reads require a single ATT bearer" not in rejected.stderr:
+             raise RuntimeError("Compile failed for a reason other than the expected EATT guard")
+         report["source_unchanged"] = digests() == report["source_sha256"]
+diff --git a/omi/firmware/tests/Makefile b/omi/firmware/tests/Makefile
+index 3abdc81b79..2c2838fe0a 100644
+--- a/omi/firmware/tests/Makefile
++++ b/omi/firmware/tests/Makefile
+@@ -20,6 +20,7 @@ test:
+ 	$(BUILD_DIR)/test_boot_telemetry
+ 	$(CC) $(CFLAGS) -I../omi/src ../omi/tests/diagnostics_packet_test.c ../omi/src/diagnostics_packet.c -o $(BUILD_DIR)/test_diagnostics_packet
+ 	$(BUILD_DIR)/test_diagnostics_packet
++	TMPDIR=$(BUILD_DIR) python3 ../omi/tests/run_host_regressions.py
+ 	python3 check_ota_slot_geometry.py
+ 	python3 test_build_guard.py
+ 	python3 test_rc_integration.py
+diff --git a/omi/firmware/tools/cv1/ble_central/Logic.swift b/omi/firmware/tools/cv1/ble_central/Logic.swift
+index a5d854fbdd..b019c08dee 100644
+--- a/omi/firmware/tools/cv1/ble_central/Logic.swift
++++ b/omi/firmware/tools/cv1/ble_central/Logic.swift
+@@ -129,15 +129,25 @@ struct DecodedValue: Codable {
+ }
+ func decodeDiagnostics(_ data: Data) -> DecodedValue {
+     let b = Array(data)
+-    guard b.count == 25, b[0] == 1, b[12] == 0 else {
++    guard b.count >= 25, b[0] == 1, b[12] == 0 else {
+         return DecodedValue(rawHex: hex(data), layout: "unknown; raw bytes only")
+     }
+-    return DecodedValue(rawHex: hex(data), layout: "diagnostics_v1", fields: [
++    var fields: [String: UInt32] = [
+         "version": UInt32(b[0]), "reset_cause": littleEndian(b, 1, 4), "uptime_s": littleEndian(b, 5, 4),
+         "battery_mv": littleEndian(b, 9, 2), "charging": UInt32(b[11]),
+         "mic_overrun_count": littleEndian(b, 13, 4), "ble_tx_drop_count": littleEndian(b, 17, 4),
+         "storage_error_count": littleEndian(b, 21, 4),
+-    ])
++    ]
++    if b.count >= 38 {
++        for (key, offset) in [("conn_interval", 30), ("conn_latency", 32), ("conn_timeout", 34)] {
++            let value = littleEndian(b, offset, 2)
++            if value != 0xffff { fields[key] = value }
++        }
++        for (key, offset) in [("tx_phy", 36), ("rx_phy", 37)] {
++            if b[offset] != 0xff { fields[key] = UInt32(b[offset]) }
++        }
++    }
++    return DecodedValue(rawHex: hex(data), layout: "diagnostics_v1", fields: fields)
+ }
+ func decodeRecovery(_ data: Data) -> DecodedValue {
+     DecodedValue(rawHex: hex(data), layout: data.count == 16 ? "recovery_v1; raw bytes" : "unknown; raw bytes only")
+diff --git a/omi/firmware/tools/cv1/ble_central/README.md b/omi/firmware/tools/cv1/ble_central/README.md
+index baa3913525..f52832b1d3 100644
+--- a/omi/firmware/tools/cv1/ble_central/README.md
++++ b/omi/firmware/tools/cv1/ble_central/README.md
+@@ -48,6 +48,8 @@ Read from `origin/fw/cv1-release-candidate`, commit `2810eaf332c50e4c9a6b72d1a1f
+ - `omi/firmware/docs/gatt-map.md`: base suffix `-E8F2-537E-4F6C-D104768A1214`, audio `19B10000/01`, features `19B10020/21`, diagnostics `19B10040/41`, safe-mode recovery state `19B10042` (read as raw bytes).
+ - `omi/firmware/omi/src/lib/core/transport.c`, `push_to_gatt`: three-byte header `[sequence low, sequence high, fragment index]`; `packet_next_index` is a `uint16_t` incremented per notification, and fragment index restarts at zero for each encoded frame. Wrap at 65535 is valid. First packet/fragment may begin mid-stream. Fragment zero counts frame starts; there is no final-fragment bit, so complete decoded audio-frame counts cannot be established. No codec or audio-content decoding is attempted.
+ - `transport.c`, `features_read_handler`: four-byte native nRF5340 little-endian feature mask; preserved as raw hex and decoded uint32, without inventing unknown feature meanings.
+-- `omi/firmware/omi/src/diagnostics.h` and `diagnostics_packet.c`: exactly 25 bytes. Version at 0 (1), reset cause u32 LE at 1, uptime seconds u32 LE at 5, battery mV u16 LE at 9, charging u8 at 11, reserved zero at 12, mic-overrun u32 LE at 13, BLE-TX-drop u32 LE at 17, storage-error u32 LE at 21.
++- `omi/firmware/omi/src/diagnostics.h` and `diagnostics_packet.c`: append-only v1 (25-byte base, 38 bytes with the optional connection tail). Version at 0 (1), reset cause u32 LE at 1, uptime seconds u32 LE at 5, battery mV u16 LE at 9, charging u8 at 11, reserved zero at 12, mic-overrun u32 LE at 13, BLE-TX-drop u32 LE at 17, storage-error u32 LE at 21.
+ 
+-Unknown diagnostic versions/reserved flags/lengths or feature lengths retain raw bytes with `unknown; raw bytes only`. Short or empty audio payloads fail rather than guessing a header. Pure tests establish these parsing/counting/outcome rules with synthetic bytes. Permission attribution, radio range, actual reads, reconnect behavior and notification delivery require a separately authorized live bench run and have not been established by the offline checks.
++The current main layout also appends negotiated interval/latency/timeout at offsets 30/32/34 (u16 LE, units 1.25 ms/events/10 ms) and TX/RX PHY at 36/37 (1=1M, 2=2M, 4=Coded); all-ones means unavailable. Bytes 25–29 remain reserved for the battery extension.
++
++Unknown diagnostic versions/reserved flags or short base lengths or feature lengths retain raw bytes with `unknown; raw bytes only`. Short or empty audio payloads fail rather than guessing a header. Pure tests establish these parsing/counting/outcome rules with synthetic bytes. Permission attribution, radio range, actual reads, reconnect behavior and notification delivery require a separately authorized live bench run and have not been established by the offline checks.
+diff --git a/omi/firmware/tools/cv1/ble_central/Tests.swift b/omi/firmware/tools/cv1/ble_central/Tests.swift
+index 86dc362f99..fab4c7576d 100644
+--- a/omi/firmware/tools/cv1/ble_central/Tests.swift
++++ b/omi/firmware/tools/cv1/ble_central/Tests.swift
+@@ -82,7 +82,13 @@ enum Tests {
+         check(decodeDiagnostics(unknown).fields.isEmpty && decodeDiagnostics(unknown).rawHex == hex(unknown), "Unknown version raw")
+         unknown = diagnostic; unknown[12] = 1
+         check(decodeDiagnostics(unknown).fields.isEmpty, "Reserved flags unknown")
+-        check(decodeDiagnostics(diagnostic + Data([0])).fields.isEmpty, "Oversized diagnostics raw")
++        check(decodeDiagnostics(diagnostic + Data([0])).fields == fields, "Appended diagnostics preserves base")
++        let connection = diagnostic + Data([255, 255, 255, 255, 255, 0x34, 0x12, 0x78, 0x56, 0x58, 2, 2, 4])
++        let connectionFields = decodeDiagnostics(connection).fields
++        check(connectionFields["conn_interval"] == 0x1234 && connectionFields["conn_latency"] == 0x5678 && connectionFields["conn_timeout"] == 600, "Connection units/endian")
++        check(connectionFields["tx_phy"] == 2 && connectionFields["rx_phy"] == 4, "Connection PHY")
++        for length in 25..<38 { check(decodeDiagnostics(connection.prefix(length)).fields["conn_interval"] == nil, "Incomplete connection tail") }
++        check(decodeDiagnostics(diagnostic + Data(repeating: 255, count: 13)).fields["conn_interval"] == nil, "Unknown connection")
+         check(decodeFeatures(Data([0x80, 0x05, 0, 0])).fields["bitmask"] == 0x580, "Features endian")
+         for length in [0, 1, 3, 5] { check(decodeFeatures(Data(repeating: 0, count: length)).fields.isEmpty, "Unknown features size") }
+         check(decodeText(Data([0xff])).text == nil, "Reject invalid DIS UTF-8")
+-- 
+2.47.3
+
