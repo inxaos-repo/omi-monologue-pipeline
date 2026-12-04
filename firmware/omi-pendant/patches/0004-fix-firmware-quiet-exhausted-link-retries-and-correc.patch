@@ -1,0 +1,58 @@
+From b286f6b6a97c03e401a7296fcda928a403747845 Mon Sep 17 00:00:00 2001
+From: David Zhang <david.d.zhang@gmail.com>
+Date: Tue, 17 Nov 2026 03:58:33 +0700
+Subject: [PATCH 4/6] fix(firmware): quiet exhausted link retries and correct
+ telemetry docs
+
+(cherry picked from commit 6d41b194eec79bbde67ce030d820ba9f2b6e2235)
+---
+ omi/firmware/docs/gatt-map.md             | 5 +++--
+ omi/firmware/omi/src/lib/core/transport.c | 2 --
+ 2 files changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/omi/firmware/docs/gatt-map.md b/omi/firmware/docs/gatt-map.md
+index bb1166231e..bce839694d 100644
+--- a/omi/firmware/docs/gatt-map.md
++++ b/omi/firmware/docs/gatt-map.md
+@@ -28,7 +28,8 @@ change; discover by UUID.
+ | Storage `30295780-4301-EABD-2904-2849ADFEAE43` | `30295781`, CCC; `30295782`, CCC (same suffix) |
+ | Diagnostics `19B10040` | Device telemetry `41`; recovery state `42`; both read-only, no CCC |
+ 
+-The backlog's 25-byte telemetry remains at `19B10041`, including its coherent
++Append-only telemetry remains at `19B10041` (25-byte base plus the optional
++battery and connection tails described below), including its coherent
+ per-connection long-read cache and single-ATT-bearer requirement. A new offset-zero
+ read refreshes that snapshot. The safe-mode release also claimed `41` for an
+ incompatible 16-byte format. This candidate moves that recovery prefix to
+@@ -104,7 +105,7 @@ field offsets and meaning; only its format-version byte changes. Version 1
+ readers must recognize version 2 before parsing the prefix. New readers accept
+ both lengths/versions. Offset reads use a per-connection snapshot, refreshed
+ on an offset-zero read and invalidated at disconnect/reconnect. `19B10041`
+-remains the unchanged 25-byte version 1 packet.
++retains its version 1 base layout, extended with the optional tails described above.
+ 
+ | Offset | Size | Meaning |
+ | --- | --- | --- |
+diff --git a/omi/firmware/omi/src/lib/core/transport.c b/omi/firmware/omi/src/lib/core/transport.c
+index 91727ee419..abaf5c30e4 100644
+--- a/omi/firmware/omi/src/lib/core/transport.c
++++ b/omi/firmware/omi/src/lib/core/transport.c
+@@ -1235,7 +1235,6 @@ static void _le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t
+             supervision_timeout);
+ 
+     if (interval > 24) {
+-        LOG_WRN("Connection interval still high (%u units). Re-requesting preferred params.", interval);
+         update_conn_params(conn);
+     }
+ }
+@@ -1299,7 +1298,6 @@ static void update_conn_params(struct bt_conn *conn)
+     atomic_val_t attempts = atomic_get(&conn_param_requests[index]);
+     for (;;) {
+         if (attempts >= CONN_PARAM_MAX_REQUESTS) {
+-            LOG_WRN("Connection parameter request budget exhausted; accepting central params.");
+             return;
+         }
+         if (atomic_cas(&conn_param_requests[index], attempts, attempts + 1)) {
+-- 
+2.47.3
+

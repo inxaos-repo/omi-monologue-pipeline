@@ -1,0 +1,6 @@
+repo=https://github.com/BasedHardware/omi.git
+tag=Omi_CV1_v3.0.24
+commit=2fd0a9d94f238b6c338d6c67aec1e77f783159d9
+ncs=v2.9.0
+key_sha256=1fc912d30251b821f251e127d4daf7ba9338dd5c04e5af100abfb5b7c7d4c022
+version=3.0.25-inxaos
