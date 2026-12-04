@@ -1,7 +1,7 @@
 # Omi CV1 pendant firmware (inxaos)
 
 Upstream `BasedHardware/omi` tag in `UPSTREAM` plus `patches/` (git format-patch, applied with `git am`).
-CI (`.github/workflows/omi-pendant-fw.yml`, runs-on inxaos-k8s) builds with NCS v2.9.0 in
+CI (`.github/workflows/omi-pendant-fw.yml`, hosted ubuntu-latest: public repo, runner policy) builds with NCS v2.9.0 in
 `ghcr.io/zephyrproject-rtos/ci:v0.27.4`, signs with upstream's `bootloader/mcuboot/root-rsa-2048.pem`
 (the key the stock CV1 MCUboot accepts) and fails unless every image verifies **and** has header
 version `0.0.0+0`. Keeping 0.0.0+0 preserves rollback to official 3.0.21 (official 3.0.24 stamps

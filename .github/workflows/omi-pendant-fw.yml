@@ -10,7 +10,7 @@ on:
 
 jobs:
   build:
-    runs-on: inxaos-k8s
+    runs-on: ubuntu-latest  # public repo: hosted only (runner policy)
     timeout-minutes: 90
     container:
       image: ghcr.io/zephyrproject-rtos/ci:v0.27.4
