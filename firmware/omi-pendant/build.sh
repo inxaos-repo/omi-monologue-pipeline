@@ -25,7 +25,10 @@ fi
 cd "$WORK/ncs"
 west update --narrow -o=--depth=1 >/dev/null
 west zephyr-export >/dev/null
-pip3 install -q -r zephyr/scripts/requirements-base.txt imgtool 2>/dev/null || true
+PIP="pip3 install -q"; $PIP --help 2>/dev/null | grep -q break-system-packages && PIP="$PIP --break-system-packages"
+$PIP -r zephyr/scripts/requirements-base.txt -r nrf/scripts/requirements-build.txt \
+  -r bootloader/mcuboot/scripts/requirements.txt ecdsa imgtool
+python3 -c "import ecdsa, imgtool"
 rm -rf "$WORK/build"
 west build -p always -d "$WORK/build" -b omi/nrf5340/cpuapp "$FW/omi" --sysbuild -- \
   -DBOARD_ROOT="$FW" -DCONF_FILE=omi.conf
