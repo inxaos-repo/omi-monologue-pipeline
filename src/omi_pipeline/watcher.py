@@ -35,7 +35,8 @@ def write_state(p: Path, state: dict) -> None:
     process (background tick) or another pod sharing the PVC never rename each other's tmp away."""
     tmp = p.with_name(f"{p.name}.{socket.gethostname()}.{os.getpid()}.{threading.get_ident()}.tmp")
     with STATE_LOCK:
-        tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+        # compact: 28k entries took 2.3 s to dump with indent/sort_keys (0.28 s compact)
+        tmp.write_text(json.dumps(state, separators=(",", ":")))
         tmp.replace(p)
 
 
@@ -71,6 +72,7 @@ class Watcher:
     defer: float = 120.0   # wait after a transient failure; does not use up attempts
     now: Callable[[], float] = time.time
     tick: Callable[[], object] | None = None   # called after each scan (retention)
+    async_save: bool = False  # write state on a background thread (serve mode)
     atomic: bool = False   # writer renames complete files into place (ingest): first sight is final
     state: dict = field(default_factory=dict)
     _seen: dict = field(default_factory=dict)
@@ -82,7 +84,34 @@ class Watcher:
             self.state = json.loads(p.read_text())
 
     def save(self) -> None:
-        write_state(self.folder / STATE_NAME, self.state)
+        if not self.async_save:
+            write_state(self.folder / STATE_NAME, self.state)
+            return
+        # off the scan thread: a sync save of the 5 MB state per chunk delayed the next voice chunk's STT
+        self._save_ev = getattr(self, "_save_ev", None) or threading.Event()
+        self._save_ev.set()
+        th = getattr(self, "_save_thread", None)
+        if th is None or not th.is_alive():
+            self._save_thread = threading.Thread(target=self._saver, daemon=True, name="omi-state-save")
+            self._save_thread.start()
+
+    def _saver(self) -> None:
+        while self._save_ev.wait(5):
+            th = getattr(self, "_tick_thread", None)
+            if (th is not None and th.is_alive()) or getattr(self, "_tick_reload", False):
+                # retention may be rewriting the state file; save after the scan thread reloads it
+                time.sleep(0.5)
+                continue
+            self._save_ev.clear()
+            try:
+                snap = {k: dict(v) for k, v in list(self.state.items())}
+                write_state(self.folder / STATE_NAME, snap)
+            except Exception as e:
+                log(f"state save failed: {type(e).__name__}: {e}")
+
+    def flush(self) -> None:
+        if self.async_save:
+            write_state(self.folder / STATE_NAME, {k: dict(v) for k, v in list(self.state.items())})
 
     def candidates(self) -> list[Path]:
         # os.scandir: d_type from readdir, no per-file stat. intake on NFS holds ~28k chunks;
@@ -178,6 +207,7 @@ class Watcher:
         finally:
             if observer:
                 observer.stop()
+            self.flush()
 
     def _tick(self) -> None:
         """Run closer/memory/retention off the scan thread. They walk the whole archive (seconds at
