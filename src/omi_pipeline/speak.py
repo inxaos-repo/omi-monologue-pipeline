@@ -55,10 +55,60 @@ def max_chars() -> int:
     return int(os.environ.get("OMI_SPEAK_MAX_CHARS", "600"))
 
 
+# Per-source freshness: a short spoken reply is only worth playing soon after it was queued. When the
+# phone is offline (wifi->cellular without VPN) it would otherwise play up to OMI_SPEAK_TTL_S later.
+SHORT_TTL_SOURCES = ("voice-ack", "voice-confirm", "voice-ha", "voice-media", "voice-music-move",
+                     "voice-answer", "voice-fast", "api", "followup")
+expired_log: list[dict] = []
+
+
+def item_ttl(item: dict) -> float:
+    if item.get("source") == "voice-ack":
+        return min(ttl(), float(os.environ.get("OMI_SPEAK_ACK_TTL_S", "8")))
+    if item.get("source") in SHORT_TTL_SOURCES:
+        return min(ttl(), float(os.environ.get("OMI_SPEAK_REPLY_TTL_S", "30")))
+    return ttl()
+
+
+def _on_expired(item: dict, now: float) -> None:
+    """Drop cleanly: log speech_expired, close the turn's reply, Telegram only for non-trivial lines."""
+    age = round(now - item.get("queued_at", now), 1)
+    rec = {"id": item.get("id"), "device": item.get("device"), "source": item.get("source"),
+           "text": item.get("text", "")[:120], "age_s": age, "reason": "speech_expired"}
+    expired_log.append(rec)
+    del expired_log[:-50]
+    print(f"[omi-speak] speech_expired {item.get('id')} source={item.get('source')} age={age}s "
+          f"(phone did not poll)", flush=True)
+    text = item.get("text", "")
+    # agent ('api') replies already went to Telegram via the hook; acks/confirmations are trivial
+    fallback = item.get("source") in ("voice-answer", "followup") and len(text) >= int(
+        os.environ.get("OMI_SPEAK_EXPIRED_TG_MIN_CHARS", "60"))
+
+    def bg():
+        try:
+            from . import turns
+            turns.on_expired(item, age)
+        except Exception:
+            pass
+        if fallback:
+            try:
+                from . import voiceguard
+                voiceguard.telegram_send(f"🔇 (not spoken, phone offline) {text}")
+            except Exception:
+                pass
+    threading.Thread(target=bg, daemon=True).start()
+
+
 def _expire(now: float) -> None:
     for d, q in _queues.items():
-        while q and now - _items.get(q[0], {}).get("queued_at", 0) > ttl():
-            _items.pop(q.popleft(), None)
+        for iid in list(q):
+            it = _items.get(iid)
+            if it is None:
+                q.remove(iid)
+            elif now - it.get("queued_at", 0) > item_ttl(it):
+                q.remove(iid)
+                it["expired_at"] = now
+                _on_expired(it, now)
     for k in [k for k, v in _items.items() if now - v["queued_at"] > ttl() + 600]:
         _items.pop(k, None)
 
@@ -89,7 +139,7 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
 #   None  -> dropped (fast-ack digging, media/approval lines: their Telegram record is sent elsewhere)
 #   True  -> routed to the output surfaces, Telegram already holds it (voice agent reply via omi__speak)
 #   False -> routed to the output surfaces including Telegram
-SILENT_ROUTE = {"api": True, "voice-answer": False, "followup": False}
+SILENT_ROUTE = {"api": True, "voice-answer": False, "followup": False, "voice-fast": False}
 
 
 def _silenced(device: str, text: str, source: str) -> dict:

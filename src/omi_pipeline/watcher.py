@@ -58,6 +58,9 @@ def log(m: str) -> None:
     print(f"[omi-watch] {m}", file=sys.stderr, flush=True)
 
 
+DONE = ("published", "dry-run", "transcribed", "held")
+
+
 @dataclass
 class Watcher:
     folder: Path
@@ -68,6 +71,7 @@ class Watcher:
     defer: float = 120.0   # wait after a transient failure; does not use up attempts
     now: Callable[[], float] = time.time
     tick: Callable[[], object] | None = None   # called after each scan (retention)
+    atomic: bool = False   # writer renames complete files into place (ingest): first sight is final
     state: dict = field(default_factory=dict)
     _seen: dict = field(default_factory=dict)
 
@@ -81,16 +85,26 @@ class Watcher:
         write_state(self.folder / STATE_NAME, self.state)
 
     def candidates(self) -> list[Path]:
-        return sorted(f for f in self.folder.iterdir()
-                      if f.is_file() and not f.name.startswith(".")
-                      and f.suffix.lower() in AUDIO_EXT)
+        # os.scandir: d_type from readdir, no per-file stat. intake on NFS holds ~28k chunks;
+        # iterdir()+is_file() stat'ed every one (1-6 s per scan, twice per new chunk) and held fresh
+        # voice chunks 13-18 s before STT.
+        with os.scandir(self.folder) as it:
+            names = [e.name for e in it
+                     if not e.name.startswith(".") and os.path.splitext(e.name)[1].lower() in AUDIO_EXT
+                     and e.is_file()]
+        return [self.folder / n for n in sorted(names)]
 
     def ready(self, f: Path) -> bool:
         st = f.stat()
         sig = (st.st_size, st.st_mtime)
         prev = self._seen.get(f.name)
         self._seen[f.name] = sig
-        if st.st_size == 0 or prev != sig:
+        if st.st_size == 0:
+            return False
+        if self.atomic and self.settle <= 0 and prev is None:
+            # ingest writes .part then renames: a visible file is complete; don't wait a second scan
+            return True
+        if prev != sig:
             return False
         # age since the file appeared (ctime: rename/utime in ingest), not mtime: mtime is the phone's
         # recording *start*, so settling on it held every chunk ~settle s after arrival (voice latency).
@@ -111,6 +125,8 @@ class Watcher:
     def scan(self) -> list[str]:
         processed = []
         for f in self.candidates():
+            if f.name in self.state and self.state[f.name].get("status") in DONE:
+                continue
             if not self.due(f.name) or not self.ready(f):
                 continue
             s = self.state.get(f.name, {"attempts": 0})
