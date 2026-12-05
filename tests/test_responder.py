@@ -84,7 +84,7 @@ def test_check_dedupes(tmp_path, monkeypatch):
     now = time.time()
     name = time.strftime("omi-devD-%Y%m%d-%H%M%S", time.localtime(now - 10))
     (arch / f"{name}.chunk.json").write_text(json.dumps(
-        {"device": "devD", "start": now - 10, "end": now - 6, "transcript": "Hey Bob, what time is it?"}))
+        {"device": "devD", "start": now - 10, "end": now - 6, "transcript": "Hey Bob, what's on my calendar?"}))
     be = Fake(0)
     assert responder.check(arch, now=now, be=be) == []  # just transcribed: quiet window open
     assert len(responder.check(arch, now=now + 5, be=be)) == 1
@@ -194,7 +194,7 @@ def test_early_ack_once_then_answer(tmp_path, monkeypatch):
     arch = tmp_path / "archive"; arch.mkdir()
     dev = "devE"; _drain(dev)
     now = time.time()
-    _chunk(arch, dev, now, "Hey Bob, what time is it?", 0)
+    _chunk(arch, dev, now, "Hey Bob, what's on my calendar?", 0)
     be = Fake(0.5)
     assert responder.check(arch, now=now + 0.5, be=be) == [] and _drain(dev) == []
     assert responder.check(arch, now=now + 2, be=be) == []
@@ -224,7 +224,7 @@ def test_short_ack_yes(t):
     assert responder.short_ack(t)
 
 
-@pytest.mark.parametrize("t", ["Yep?", "yeah what time is it", "ok skip the next one too", "what", "", "skip"])
+@pytest.mark.parametrize("t", ["Yep?", "yeah what's on my calendar", "ok skip the next one too", "what", "", "skip"])
 def test_short_ack_no(t):
     assert not responder.short_ack(t)
 

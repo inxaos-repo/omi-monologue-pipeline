@@ -215,6 +215,20 @@ def on_played(item_id: str, start: float | None, end: float | None) -> dict | No
     return followup.on_played(tr)
 
 
+def on_expired(item: dict, age: float) -> None:
+    """Reply dropped unplayed (phone offline past its TTL): close the turn as speech_expired now
+    instead of waiting for the turn timeout."""
+    with _lock:
+        tr = _by_item.pop(str(item.get("id")), None)
+        if tr is None:
+            return
+        tr["speech_expired"] = {"source": item.get("source"), "age_s": age}
+        if _open.get(tr["device"]) is tr:
+            _open.pop(tr["device"])
+        if "closed" not in tr:
+            _finish_locked(tr, "speech_expired")
+
+
 def _played(item_id: str, start: float | None, end: float | None) -> dict | None:
     with _lock:
         tr = _by_item.pop(str(item_id), None)

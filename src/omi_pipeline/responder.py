@@ -36,7 +36,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import followup, haact, ledger, media, mode, recent, speak, voiceguard, musicmove
+from . import trivia, followup, haact, ledger, media, mode, recent, speak, voiceguard, musicmove
 from . import status as qstatus
 from . import turns
 
@@ -107,8 +107,10 @@ class OpenClawAnswer:
                 + (f"{mc}\n\n" if (mc := media_context(device)) else "") +
                 f"Question: {question}\n\n"
                 f"How to answer:\n"
-                f"1. For context, first read the recent main Telegram session with sessions_history "
-                f"(sessionKey {MAIN_SESSION}).\n"
+                f"1. SPEED MATTERS (he is waiting, listening): if you can answer from what you already know, "
+                f"speak FIRST (step 2) as your very first tool call, before any other tool. Only when the "
+                f"question depends on earlier conversation, read the recent main Telegram session with "
+                f"sessions_history (sessionKey {MAIN_SESSION}) first.\n"
                 + (f"2. SILENT MODE is on: do NOT call omi__speak and never speak; answer in text only.\n"
                    if not mode.speech_allowed() else
                    f"2. Speak the answer by calling the omi__speak tool once with text = 1-2 short plain "
@@ -339,6 +341,15 @@ def handle(device: str, wake: dict, be=None) -> dict:
                    answer_latency_s=round(time.time() - t0, 2))
         _stats["fragment"] = _stats.get("fragment", 0) + 1
         turns.annotate(device, rec)
+        _log(rec)
+        return rec
+    triv = None if hc else trivia.answer(q)
+    if triv:  # "what time is it?": answer locally, no agent round-trip
+        turns.mark(device, "dispatch")
+        _say(device, triv, "voice-fast")
+        rec.update(kind="fast", spoken=triv, answer_latency_s=round(time.time() - t0, 2))
+        _stats["fast"] = _stats.get("fast", 0) + 1
+        turns.annotate(device, {**rec, "path": "fast"})
         _log(rec)
         return rec
     ha_hint = ""
