@@ -52,3 +52,18 @@ def test_reply_expires_clean(monkeypatch):
 def test_turn_closes_speech_expired():
     assert callable(turns.on_expired)
     turns.on_expired({"id": "nope"}, 1.0)  # unknown item: no-op
+
+
+def test_async_save_writes_compact_state(tmp_path):
+    import json as _j
+    (tmp_path / "a.ogg").write_bytes(b"x" * 10)
+    w = Watcher(tmp_path, handler=lambda f: {"status": "transcribed"}, settle=0, atomic=True, async_save=True)
+    assert w.scan() == ["a.ogg"]
+    for _ in range(50):
+        p = tmp_path / ".omi-state.json"
+        if p.exists():
+            break
+        time.sleep(0.05)
+    w.flush()
+    raw = (tmp_path / ".omi-state.json").read_text()
+    assert "\n" not in raw and _j.loads(raw)["a.ogg"]["status"] == "transcribed"

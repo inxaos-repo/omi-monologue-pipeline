@@ -331,7 +331,8 @@ def watch(folder: Path, args) -> None:
     print(f"[omi-retention] raw audio retention: "
           f"{f'{args.retention_days:g} days' if args.retention_days > 0 else 'disabled'}", file=sys.stderr)
     Watcher(folder, handler, settle=args.settle,
-            atomic=os.environ.get("OMI_WATCH_ATOMIC", "1") not in ("0", "false", "no"), max_attempts=args.max_attempts,
+            atomic=os.environ.get("OMI_WATCH_ATOMIC", "1") not in ("0", "false", "no"),
+            async_save=os.environ.get("OMI_WATCH_ASYNC_SAVE", "1") not in ("0", "false", "no"), max_attempts=args.max_attempts,
             defer=args.defer, tick=tick).run(interval=args.interval, once=args.once)
 
 
