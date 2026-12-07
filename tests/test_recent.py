@@ -58,3 +58,14 @@ def test_question_after_bare_wake_and_gap(tmp_path):
     put(tmp_path, 0, "what did I say?", start=T0 + 15)   # 5s gap after the bare wake chunk
     w = R.query(tmp_path, {"minutes": "5"}, now=T0 + 60)["wake"]
     assert w["question"] == "what did I say?"
+
+
+def test_names_cache_relists_on_change(tmp_path):
+    from omi_pipeline import recent
+    (tmp_path / "a.chunk.json").write_text("{}")
+    assert recent.names(tmp_path) == ["a.chunk.json"]
+    import os, time
+    (tmp_path / "b.pending").write_text("{}")
+    st = os.stat(tmp_path)
+    os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))  # coarse-mtime filesystems
+    assert recent.names(tmp_path) == ["a.chunk.json", "b.pending"]

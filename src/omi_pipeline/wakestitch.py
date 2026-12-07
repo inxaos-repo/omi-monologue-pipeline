@@ -67,8 +67,10 @@ def _audio(archive: Path, name: str, d: dict) -> Path | None:
 def _prior(archive: Path, device: str, since: float, before: float) -> list[dict]:
     lo = time.strftime("%Y%m%d-%H%M%S", time.localtime(since - 120))
     out = []
-    for f in Path(archive).iterdir():
-        m = _NAME.match(f.name)
+    from .recent import names
+    for n in names(Path(archive)):
+        f = Path(archive) / n
+        m = _NAME.match(n)
         if not m or m["dev"] != device or m["ts"] < lo:
             continue
         try:
