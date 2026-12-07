@@ -134,3 +134,22 @@ def test_concurrent_state_writes_do_not_crash(tmp_path):
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert not errs and not list(tmp_path.glob("*.tmp"))
+
+
+def test_inotify_wakes_only_on_audio_arrivals():
+    from types import SimpleNamespace as E
+    from omi_pipeline.watcher import wakes_watcher
+
+    def ev(t, p, dest="", d=False):
+        return E(event_type=t, src_path=p, dest_path=dest, is_directory=d)
+    # read-only opens of control files (~3/s in prod) must not wake the 29k-entry rescan
+    assert not wakes_watcher(ev("opened", "/i/mode.json"))
+    assert not wakes_watcher(ev("closed_no_write", "/i/speak-playback.jsonl"))
+    assert not wakes_watcher(ev("opened", "/i/a.ogg"))
+    assert not wakes_watcher(ev("modified", "/i/.omi-state.json"))
+    assert not wakes_watcher(ev("created", "/i/a.ogg.part"))
+    assert not wakes_watcher(ev("created", "/i", d=True))
+    # audio arrivals do
+    assert wakes_watcher(ev("moved", "/i/a.ogg.part", "/i/a.ogg"))
+    assert wakes_watcher(ev("created", "/i/b.OGG"))
+    assert wakes_watcher(ev("closed", "/i/c.wav"))
