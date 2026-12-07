@@ -24,6 +24,28 @@ import time
 from pathlib import Path
 
 _NAME = re.compile(r"^omi-(?P<dev>.+)-(?P<ts>\d{8}-\d{6})(?:-\d+)?\.chunk\.json$")
+
+
+# The archive holds ~90k files and responder.check() runs every second: iterdir() over all of it
+# cost ~0.7 s CPU per call (several calls per tick), pinning the pod at its CPU limit and delaying
+# wake dispatch by 5-15 s. Re-list only when the directory changes (mtime_ns), via scandir.
+_LIST: dict[str, tuple[int, list[str]]] = {}
+
+
+def names(archive: Path) -> list[str]:
+    """Sorted file names in `archive`; cached until the directory's mtime changes."""
+    key = str(archive)
+    try:
+        mt = os.stat(key).st_mtime_ns
+    except OSError:
+        return []
+    hit = _LIST.get(key)
+    if hit and hit[0] == mt:
+        return hit[1]
+    with os.scandir(key) as it:
+        ns = sorted(e.name for e in it)
+    _LIST[key] = (mt, ns)
+    return ns
 # Whisper renders the wake phrase many ways: "Hey Bob", "Hey, Bob.", "hey bob!", "Hay Bob"
 WAKE_RE = re.compile(r"\b(?:hey|hay|hi)[\s,.!-]+bob\b[\s,.!?:-]*", re.I)
 MAX_MINUTES = 24 * 60
@@ -36,8 +58,11 @@ def has_wake(text: str) -> bool:
 def load(archive: Path, since: float, until: float, device: str | None = None) -> list[dict]:
     lo = dt.datetime.fromtimestamp(since - 120).strftime("%Y%m%d-%H%M%S")
     out = []
-    for f in Path(archive).iterdir():
-        m = _NAME.match(f.name)
+    for n in names(Path(archive)):
+        if not n.endswith(".chunk.json"):
+            continue
+        f = Path(archive) / n
+        m = _NAME.match(n)
         if not m or m["ts"] < lo or (device and m["dev"] != device):
             continue
         try:
@@ -148,7 +173,7 @@ def pending(archive: Path, device: str, now: float | None = None) -> bool:
     import json as _j
     now = now or time.time()
     try:
-        for f in Path(archive).glob("*.pending"):
+        for f in (Path(archive) / n for n in names(Path(archive)) if n.endswith(".pending")):
             try:
                 d = _j.loads(f.read_text())
             except (OSError, ValueError):
