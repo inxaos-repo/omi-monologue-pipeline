@@ -262,6 +262,21 @@ class Watcher:
         return out
 
 
+_WAKE_EVENTS = ("created", "moved", "modified", "closed")
+
+
+def wakes_watcher(event) -> bool:
+    """Only audio arrivals should wake the scan loop. Every wake costs two scandirs of the ~29k-entry
+    NFS intake (~0.4 s CPU). Waking on any event let read-only opens of mode.json,
+    speak-playback.jsonl and the state/settings files (~3/s from other threads) pin the main
+    thread at ~60% of a core (2026-12-07)."""
+    if getattr(event, "is_directory", False) or event.event_type not in _WAKE_EVENTS:
+        return False
+    path = getattr(event, "dest_path", "") or event.src_path
+    name = os.path.basename(os.fsdecode(path))
+    return not name.startswith(".") and os.path.splitext(name)[1].lower() in AUDIO_EXT
+
+
 def _inotify(folder: Path, wake: threading.Event):
     try:
         from watchdog.events import FileSystemEventHandler
@@ -271,7 +286,8 @@ def _inotify(folder: Path, wake: threading.Event):
 
     class H(FileSystemEventHandler):
         def on_any_event(self, event):
-            wake.set()
+            if wakes_watcher(event):
+                wake.set()
 
     obs = Observer()
     obs.schedule(H(), str(folder), recursive=False)
