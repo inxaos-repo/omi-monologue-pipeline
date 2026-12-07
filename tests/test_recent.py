@@ -69,3 +69,28 @@ def test_names_cache_relists_on_change(tmp_path):
     st = os.stat(tmp_path)
     os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))  # coarse-mtime filesystems
     assert recent.names(tmp_path) == ["a.chunk.json", "b.pending"]
+
+
+def test_load_uses_ts_index_and_refreshes_on_new_files(tmp_path):
+    from omi_pipeline import recent
+    import json, os, time as _t
+    now = _t.time()
+
+    def put(dev, t, text):
+        ts = __import__("datetime").datetime.fromtimestamp(t).strftime("%Y%m%d-%H%M%S")
+        (tmp_path / f"omi-{dev}-{ts}.chunk.json").write_text(json.dumps(
+            {"device": dev, "start": t, "end": t + 5, "transcript": text}))
+
+    put("phone", now - 7200, "old")
+    put("phone", now - 30, "hey bob what time is it")
+    put("glass", now - 20, "other")
+    got = recent.load(tmp_path, now - 180, now + 60)
+    assert [c["text"] for c in got] == ["hey bob what time is it", "other"]
+    assert [c["device"] for c in recent.load(tmp_path, now - 180, now + 60, "glass")] == ["glass"]
+    put("phone", now - 5, "new")
+    st = os.stat(tmp_path)
+    os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    assert [c["text"] for c in recent.load(tmp_path, now - 180, now + 60)][-1] == "new"
+    (tmp_path / "omi-phone-x.pending").write_text(json.dumps({"device": "phone", "received_at": now}))
+    os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+    assert recent.pending(tmp_path, "phone", now)
