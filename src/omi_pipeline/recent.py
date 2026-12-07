@@ -17,6 +17,7 @@ So a responder gets "recent context + question" in one call.
 from __future__ import annotations
 
 import datetime as dt
+import bisect
 import json
 import os
 import re
@@ -46,6 +47,29 @@ def names(archive: Path) -> list[str]:
         ns = sorted(e.name for e in it)
     _LIST[key] = (mt, ns)
     return ns
+
+
+# Parsed chunk names sorted by timestamp, cached per names() list. load() runs every second and
+# re-matching + Path-joining ~30k chunk names cost ~0.6 s CPU per call (~35% of a core).
+_CHUNKS: dict[str, tuple[list[str], list[tuple[str, str, str]], list[str], list[str]]] = {}
+
+
+def _chunk_index(archive: Path) -> tuple[list[tuple[str, str, str]], list[str], list[str]]:
+    """(entries sorted by ts as (ts, dev, name), their ts keys, .pending names)."""
+    key = str(archive)
+    ns = names(archive)
+    hit = _CHUNKS.get(key)
+    if hit and hit[0] is ns:
+        return hit[1], hit[2], hit[3]
+    ents = []
+    for n in ns:
+        m = _NAME.match(n) if n.endswith(".chunk.json") else None
+        if m:
+            ents.append((m["ts"], m["dev"], n))
+    ents.sort()
+    pend = [n for n in ns if n.endswith(".pending")]
+    _CHUNKS[key] = (ns, ents, [e[0] for e in ents], pend)
+    return ents, _CHUNKS[key][2], pend
 # Whisper renders the wake phrase many ways: "Hey Bob", "Hey, Bob.", "hey bob!", "Hay Bob"
 WAKE_RE = re.compile(r"\b(?:hey|hay|hi)[\s,.!-]+bob\b[\s,.!?:-]*", re.I)
 MAX_MINUTES = 24 * 60
@@ -58,13 +82,12 @@ def has_wake(text: str) -> bool:
 def load(archive: Path, since: float, until: float, device: str | None = None) -> list[dict]:
     lo = dt.datetime.fromtimestamp(since - 120).strftime("%Y%m%d-%H%M%S")
     out = []
-    for n in names(Path(archive)):
-        if not n.endswith(".chunk.json"):
+    ents, keys, _ = _chunk_index(Path(archive))
+    for _ts, dev, n in ents[bisect.bisect_left(keys, lo):]:
+        if device and dev != device:
             continue
         f = Path(archive) / n
-        m = _NAME.match(n)
-        if not m or m["ts"] < lo or (device and m["dev"] != device):
-            continue
+        m = {"dev": dev}
         try:
             d = json.loads(f.read_text())
         except (OSError, ValueError):
@@ -173,7 +196,7 @@ def pending(archive: Path, device: str, now: float | None = None) -> bool:
     import json as _j
     now = now or time.time()
     try:
-        for f in (Path(archive) / n for n in names(Path(archive)) if n.endswith(".pending")):
+        for f in (Path(archive) / n for n in _chunk_index(Path(archive))[2]):
             try:
                 d = _j.loads(f.read_text())
             except (OSError, ValueError):
