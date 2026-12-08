@@ -187,7 +187,14 @@ def check(chunk: dict, intake: Path | str, mark_seen: bool = True) -> dict:
                 f.write(json.dumps(rec) + "\n")
         except OSError:
             pass
-    if e <= _f("OMI_ECHO_MAX_WER", 0.5):
+    from .recent import has_wake
+    if e <= _f("OMI_ECHO_MAX_WER", 0.5) and has_wake(text) and not has_wake(w["text"]):
+        # Bob's reply plus Damon's next "Hey Bob" in one chunk ("Paused. Hey Bob."): span_wer matches
+        # the reply part, but the wake phrase is Damon's. Tagging the whole chunk as echo hid the wake
+        # and dropped the follow-up turn (2026-12-07 16:10 "resume my Spotify").
+        chunk["bob_playback_partial"] = {"id": w["id"], "wer": round(e, 3)}
+        metrics.inc("omi_speak_echo_with_wake_total", device=w["device"])
+    elif e <= _f("OMI_ECHO_MAX_WER", 0.5):
         chunk["speaker"] = SPEAKER
         chunk["bob_playback"] = {"id": w["id"], "wer": round(e, 3)}
         metrics.inc("omi_speak_self_echo_total", device=w["device"])

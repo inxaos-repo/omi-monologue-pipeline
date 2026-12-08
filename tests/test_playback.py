@@ -92,3 +92,13 @@ def test_recent_no_wake_for_echo(tmp_path, monkeypatch):
     (tmp_path / f"omi-d-{ts}.chunk.json").write_text(json.dumps(d))
     cs = recent.load(tmp_path, T0 - 1, T0 + 100)
     assert cs and all(not c["wake"] for c in cs)
+
+
+def test_reply_plus_next_wake_not_echo(tmp_path):
+    # 2026-12-07 16:10: "Paused. Hey Bob." was tagged echo, hiding the wake for "resume my Spotify"
+    playback.record(tmp_path, "omi-phone", {"id": "p1", "text": "Paused."},
+                    {"id": "p1", "started_at_ms": (T0 + 2) * 1000, "audio_ms": 900}, now=T0 + 10)
+    c = playback.check(chunk("Paused. Hey Bob."), tmp_path)
+    assert not c.get("bob_playback") and c["bob_playback_partial"]["id"] == "p1"
+    c2 = playback.check(chunk("Paused."), tmp_path)
+    assert c2["bob_playback"]["id"] == "p1"
