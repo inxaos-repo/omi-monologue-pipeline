@@ -217,6 +217,11 @@ def transcribe_chunk(audio: Path, args) -> dict:
     playback.check(meta, audio.parent)
     from . import recent
     if fut is not None:
+        if not fut.done() and os.environ.get("OMI_EARLY_CHUNK_JSON", "1") not in ("0", "false", "no"):
+            # Publish the chunk ASR now; the stitch ASR (seconds on a long pre-roll chunk) used to
+            # hold chunk.json back, so fast-intent/EOU endpointing waited for it (+3-7 s, 2026-12-07).
+            # The responder treats wake_stitch_pending as "not quiet yet" for agent questions.
+            (archive / f"{audio.stem}.chunk.json").write_text(json.dumps({**meta, "wake_stitch_pending": True}, indent=2))
         ws = fut.result()
         ex.shutdown(wait=False)
         if ws and (meta.get("music") or recent.has_wake(raw)):

@@ -121,3 +121,12 @@ def test_early_ack_ignores_playback_and_empty():
     w2 = R.find_wake(only_pb)
     assert not responder.ack_due(w2, only_pb, only_pb[0]["transcribed_at"] + 1)
     assert not responder.ack_due(None, [], T0)
+
+
+def test_stitch_pending_holds_silence_endpoint():
+    # cli writes chunk.json before the stitch ASR finishes; agent questions wait for the stitch
+    cs = [ch(0, "Hey Bob, what's the weather today?", lag=0), ch(1, "", lag=0, eou=True, wake_stitch_pending=True)]
+    w = R.find_wake(cs)
+    assert responder.endpoint_reason(w, cs, T0 + 30) is None
+    cs[1]["wake_stitch_pending"] = False
+    assert responder.endpoint_reason(w, cs, T0 + 30) is not None

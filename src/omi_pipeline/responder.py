@@ -492,6 +492,9 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
     Fast-path commands (media / HA / mode) end earlier via fast_intent()."""
     if not w or not w.get("question"):
         return None
+    if w.get("endpoint_reason") != "fast_intent" and any(
+            c.get("wake_stitch_pending") for c in chunks if c["end"] >= w["detected_at"]):
+        return None  # stitched (boundary-safe) transcript still coming; fast_intent() is not gated
     if w.get("question_complete"):
         return w.get("endpoint_reason") or "silence"
     cap = _f("OMI_WAKE_MAX_S", "10")

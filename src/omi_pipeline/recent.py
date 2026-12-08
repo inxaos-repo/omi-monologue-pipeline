@@ -100,7 +100,8 @@ def load(archive: Path, since: float, until: float, device: str | None = None) -
                     "bob_playback": bool(d.get("bob_playback")),
                     "text": (d.get("transcript") or "").strip(), "transcribed_at": f.stat().st_mtime,
                     "music": d.get("music"), "wake_stitch": d.get("wake_stitch"),
-                    "received_at": d.get("received_at"), "eou": bool(d.get("eou"))})
+                    "received_at": d.get("received_at"), "eou": bool(d.get("eou")),
+                    "wake_stitch_pending": bool(d.get("wake_stitch_pending"))})
     out.sort(key=lambda c: c["start"])
     for c in out:
         c["wake"] = not c["music"] and not c.get("bob_playback") and has_wake(c["text"])
