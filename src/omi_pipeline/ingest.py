@@ -176,6 +176,15 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(400, {"error": "bad wait"})
                 rec = outreach.get(oid, wait)
                 return self._reply(200, rec) if rec else self._reply(404, {"error": "unknown outreach id"})
+            if urlparse(self.path).path == "/v1/oura/summary":
+                if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
+                    return self._reply(401, {"error": "unauthorized"})
+                from . import health_db  # HA REST sensors (docs/oura-home-assistant.md)
+                try:
+                    s = health_db.summary()
+                except Exception as e:  # noqa: BLE001
+                    return self._reply(503, {"error": f"health db: {type(e).__name__}"})
+                return self._reply(200, s) if s is not None else self._reply(503, {"error": "health db not configured"})
             if urlparse(self.path).path == "/v1/transcripts/recent":
                 if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
                     return self._reply(401, {"error": "unauthorized"})
