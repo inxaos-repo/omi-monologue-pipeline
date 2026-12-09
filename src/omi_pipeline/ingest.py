@@ -176,6 +176,15 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(400, {"error": "bad wait"})
                 rec = outreach.get(oid, wait)
                 return self._reply(200, rec) if rec else self._reply(404, {"error": "unknown outreach id"})
+            if urlparse(self.path).path == "/v1/oura/summary":
+                if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
+                    return self._reply(401, {"error": "unauthorized"})
+                from . import health_db  # HA REST sensors (docs/oura-home-assistant.md)
+                try:
+                    s = health_db.summary()
+                except Exception as e:  # noqa: BLE001
+                    return self._reply(503, {"error": f"health db: {type(e).__name__}"})
+                return self._reply(200, s) if s is not None else self._reply(503, {"error": "health db not configured"})
             if urlparse(self.path).path == "/v1/transcripts/recent":
                 if token and not hmac.compare_digest(self.headers.get("authorization", ""), f"Bearer {token}"):
                     return self._reply(401, {"error": "unauthorized"})
@@ -578,6 +587,9 @@ def serve_background(intake: Path, host: str, port: int, token: str | None, whis
     if os.environ.get("OMI_TTS_PREWARM", "1") not in ("0", "false", "no"):
         from . import speak  # render "Paused." / "Done." ... into the TTS cache once, off the hot path
         threading.Thread(target=speak.prewarm, name="tts-prewarm", daemon=True).start()
+    from . import health_db  # Oura -> health Postgres: startup backfill, daily prune (no-op if unset)
+    if health_db.dsn():
+        threading.Thread(target=health_db.maintain, args=(intake.parent,), name="health-db", daemon=True).start()
     t = threading.Thread(target=srv.serve_forever, name="ingest", daemon=True)
     t.start()
     log(f"listening on {host}:{srv.server_address[1]} -> {intake} (auth {'on' if token else 'OFF'})")
