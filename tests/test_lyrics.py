@@ -105,8 +105,18 @@ def test_diarize_apply_keeps_music_note(monkeypatch):
 MUS = {"title": "Bohemian Rhapsody", "artist": "Queen", "score": 0.94}
 
 
-def test_tag_mode_default_keeps_marked_lines(monkeypatch):
+def test_drop_mode_is_default(monkeypatch):
     monkeypatch.delenv("OMI_LYRICS_MODE", raising=False)
+    assert L.mode() == "drop"
+    sess = [{"start": T0, "end": T0 + 10, "transcript": "turn it up", "device": "d"},
+            {"start": T0 + 10, "end": T0 + 20, "transcript": "caught in a landslide", "music": MUS, "device": "d"}]
+    item = M.build_item(sess, "s1")["item"]
+    assert "landslide" not in item["content"] and "lyrics-match" not in item["tags"]
+    assert not any(t.startswith("track:") for t in item["tags"])
+
+
+def test_tag_mode_keeps_marked_lines(monkeypatch):
+    monkeypatch.setenv("OMI_LYRICS_MODE", "tag")
     sess = [{"start": T0, "end": T0 + 10, "transcript": "turn it up", "device": "d"},
             {"start": T0 + 10, "end": T0 + 20, "transcript": "caught in a landslide hey bob", "music": MUS, "device": "d"}]
     rec = M.build_item(sess, "s1")
@@ -120,7 +130,7 @@ def test_tag_mode_default_keeps_marked_lines(monkeypatch):
 
 def test_tag_mode_diarize_sends_marker_and_keeps_it(monkeypatch):
     from omi_pipeline import diarize
-    monkeypatch.delenv("OMI_LYRICS_MODE", raising=False)
+    monkeypatch.setenv("OMI_LYRICS_MODE", "tag")
     sess = [{"start": T0, "end": T0 + 10, "transcript": "turn it up", "device": "d"},
             {"start": T0 + 10, "end": T0 + 20, "transcript": "caught in a landslide", "music": MUS, "device": "d"}]
     rec = M.build_item(sess, "s1")
@@ -147,5 +157,5 @@ def test_matches_log_and_query(tmp_path, monkeypatch):
     assert L.tag("caught in a landslide no escape from reality", T0 + 30, T0 + 40)
     r = L.matches(tmp_path, 24, now=T0 + 60)
     assert r["count"] == 1 and r["matches"][0]["title"] == "Bohemian Rhapsody"
-    assert "landslide" in r["matches"][0]["text"] and r["mode"] == "tag"
+    assert "landslide" in r["matches"][0]["text"] and r["mode"] == "drop"
     assert L.matches(tmp_path, 24, now=T0 + 90000)["count"] == 0
