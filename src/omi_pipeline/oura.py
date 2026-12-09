@@ -128,6 +128,7 @@ def ingest(root: Path, device: str, data: dict) -> dict:
         "received": now, "device": device, "ring": ring,
         "battery_percent": data.get("battery_percent"),
         "cursor_from": data.get("cursor_from"), "cursor_to": data.get("cursor_to"),
+        "anchor_utc": data.get("anchor_utc"), "anchor_ring_ds": data.get("anchor_ring_ds"),
         "events": events, "malformed": bad,
     }
     d = root / "oura"
@@ -141,7 +142,14 @@ def ingest(root: Path, device: str, data: dict) -> dict:
              "battery_percent": data.get("battery_percent"), "last_batch_events": len(events),
              "cursor_to": data.get("cursor_to")}
     (d / "state.json").write_text(json.dumps(state))
-    return {"stored": len(events), "malformed": bad, "by_type": counts}
+    out = {"stored": len(events), "malformed": bad, "by_type": counts}
+    from . import health_db  # Postgres mirror; no-op unless HEALTH_DB_URL/HEALTH_PGHOST set
+    db = health_db.store(rec)
+    if db is not None:
+        out["db"] = db
+        if "error" in db:  # keep this day's landing file until a backfill succeeds
+            (d / time.strftime("db-pending-%Y-%m-%d", time.localtime(now))).touch()
+    return out
 
 
 def latest(root: Path) -> dict:
