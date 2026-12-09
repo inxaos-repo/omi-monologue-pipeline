@@ -333,3 +333,44 @@ def maintain(root: Path, period_s: float = 86400.0, stop=None) -> None:
             log.info("health db pending: %s pruned: %s", backfill_pending(root), prune(root, keep))
         except Exception as e:  # noqa: BLE001
             log.warning("health db maintenance failed: %s", e)
+
+
+def summary_from(conn, now: datetime | None = None) -> dict:
+    """Last-night sleep + latest vitals for Home Assistant REST sensors.
+    "Last night" = sleep_phase epochs in the 18 h before ``now`` (5-min epochs, assumed)."""
+    now = now or datetime.now(timezone.utc)
+    since = now - timedelta(hours=18)
+    out: dict = {"sleep_minutes": {}, "sleep_total_min": 0}
+    with conn.cursor() as cur:
+        cur.execute("SELECT phase, count(*) FROM sleep_phase WHERE ts > %s AND ts <= %s GROUP BY phase", (since, now))
+        for phase, n in cur.fetchall():
+            out["sleep_minutes"][phase] = n * 5
+        out["sleep_total_min"] = sum(v for k, v in out["sleep_minutes"].items() if k != "awake")
+        cur.execute("SELECT min(ts), max(ts) FROM sleep_phase WHERE ts > %s AND ts <= %s AND phase <> 'awake'", (since, now))
+        a, b = cur.fetchone()
+        out["sleep_start"] = a.isoformat() if a else None
+        out["sleep_end"] = b.isoformat() if b else None
+        cur.execute("SELECT min(bpm), avg(rmssd_ms) FROM heart_rate WHERE ts > %s AND ts <= %s", (since, now))
+        lo, hrv = cur.fetchone()
+        out["resting_hr_bpm"] = lo
+        out["avg_hrv_ms"] = round(float(hrv), 1) if hrv is not None else None
+        cur.execute("SELECT bpm, ts FROM heart_rate WHERE bpm IS NOT NULL ORDER BY ts DESC LIMIT 1")
+        r = cur.fetchone()
+        out["latest_hr_bpm"], out["latest_hr_at"] = (r[0], r[1].isoformat()) if r else (None, None)
+        cur.execute("SELECT percent FROM battery ORDER BY ts DESC LIMIT 1")
+        r = cur.fetchone()
+        out["battery_percent"] = r[0] if r else None
+        cur.execute("SELECT max(received_at) FROM oura_batch")
+        r = cur.fetchone()
+        out["last_sync"] = r[0].isoformat() if r and r[0] else None
+    return out
+
+
+def summary() -> dict | None:
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        return summary_from(conn)
+    finally:
+        conn.close()

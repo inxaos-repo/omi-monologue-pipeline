@@ -99,3 +99,19 @@ def test_roundtrip_idempotent_and_backfill(tmp_path, monkeypatch):
                       " (SELECT count(*) FROM battery), (SELECT bool_and(NOT ts_estimated) FROM heart_rate)").fetchone()
     assert n[0] == 3 and n[1] == 2 and n[2] >= 1 and n[3] is True
     assert json.loads((tmp_path / "oura" / next((tmp_path / "oura").glob("events-*.jsonl")).name).read_text().splitlines()[0])
+
+
+@pytest.mark.skipif(not PG, reason="HEALTH_TEST_DB_URL not set")
+def test_summary_last_night(tmp_path, monkeypatch):
+    import psycopg
+    monkeypatch.setenv("HEALTH_DB_URL", PG)
+    health_db._ready.clear()
+    with psycopg.connect(PG) as c:
+        c.execute("DROP TABLE IF EXISTS oura_event_raw, oura_batch, battery, heart_rate, temperature,"
+                  " spo2, activity, sleep_phase CASCADE")
+    oura.ingest(tmp_path, "pixel", batch(anchor_utc=time.time(), anchor_ring_ds=1200))
+    s = health_db.summary()
+    assert s["sleep_minutes"] == {"deep": 5, "light": 5, "rem": 5, "awake": 5}
+    assert s["sleep_total_min"] == 15
+    assert s["resting_hr_bpm"] == 55 and s["latest_hr_bpm"] == 60
+    assert s["battery_percent"] == 63 and s["last_sync"]
