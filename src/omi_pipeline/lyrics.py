@@ -14,7 +14,7 @@
    words). score >= OMI_LYRICS_THRESHOLD (0.6) and >= OMI_LYRICS_MIN_WORDS (4) words -> music.
    Result is stored in chunk.json as "music": {title, artist, album, player, score}.
 
-Mode (OMI_LYRICS_MODE, default "tag"): in tag mode the Hindsight doc keeps matched lines, marked
+Mode (OMI_LYRICS_MODE, default "drop" since 2026-12-09 Hindsight cleanup): in tag mode the Hindsight doc keeps matched lines, marked
 `[lyrics-match: <title> - <artist>, score 0.94] <text>` (tags lyrics-match, track:...); "drop" swaps
 them for a `[music: ...]` note. The Hey Bob /recent path always excludes music.
 Every match is appended to <archive>/lyrics/matches.jsonl (GET /v1/lyrics/matches?hours=24).
@@ -321,7 +321,7 @@ def note(m: dict) -> str:
 
 
 def mode() -> str:
-    return "drop" if os.environ.get("OMI_LYRICS_MODE", "tag").strip().lower() == "drop" else "tag"
+    return "drop" if os.environ.get("OMI_LYRICS_MODE", "drop").strip().lower() != "tag" else "tag"
 
 
 def marker(m: dict) -> str:

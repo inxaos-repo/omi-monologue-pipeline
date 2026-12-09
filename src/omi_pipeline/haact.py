@@ -175,6 +175,10 @@ def flush_retain() -> int:
     from . import memory
     with _lock:
         items, _retain_q[:] = list(_retain_q), []
+    # HA device/action events are no longer retained into Hindsight (they were 82% of bank `bob`,
+    # 2026-12-09 cleanup). Opt back in with OMI_HA_RETAIN=1; the queue is drained either way.
+    if os.environ.get("OMI_HA_RETAIN", "0").strip().lower() not in ("1", "true", "yes", "on"):
+        return 0
     if not items or not memory.enabled() or not os.environ.get("HINDSIGHT_API_KEY"):
         return 0
     batch = [{"content": "Home Assistant action log: " + summary_line(r),
