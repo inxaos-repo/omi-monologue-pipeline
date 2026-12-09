@@ -1,0 +1,41 @@
+import json
+
+from omi_pipeline import oura
+
+
+def frame(tag: int, ts: int, body: bytes) -> str:
+    payload = ts.to_bytes(4, "little") + body
+    return (bytes([tag, len(payload)]) + payload).hex()
+
+
+def test_hrv_decode():
+    ev = oura.decode_frame(frame(0x5D, 1234, bytes([55, 40, 60, 32])))
+    assert ev["name"] == "hrv_event"
+    assert ev["ring_ts_ds"] == 1234
+    assert ev["decoded"] == {"hr_bpm": [55, 60], "rmssd_ms": [40, 32], "interval_min": 5}
+
+
+def test_temp_activity_sleep_decode():
+    t = oura.decode_frame(frame(0x46, 1, (3512).to_bytes(2, "little", signed=True)))
+    assert t["decoded"] == {"temps_c": [35.12]}
+    a = oura.decode_frame(frame(0x50, 1, bytes([2, 10, 0x81])))
+    assert a["decoded"] == {"state": 2, "met": [1.0, 13.0]}
+    s = oura.decode_frame(frame(0x5A, 1, bytes([0, 0b00011011])))
+    assert s["decoded"]["phases"] == ["deep", "light", "rem", "awake"]
+
+
+def test_unknown_tag_kept_raw_and_malformed_counted(tmp_path):
+    good = frame(0x99, 7, b"\x01\x02")
+    out = oura.ingest(tmp_path, "pixel", {"ring": "EB7FBD8652F8", "battery_percent": 63,
+                                           "cursor_from": 0, "cursor_to": 8, "frames": [good, "zz", "0102"]})
+    assert out["stored"] == 1 and out["malformed"] == 2
+    files = list((tmp_path / "oura").glob("events-*.jsonl"))
+    rec = json.loads(files[0].read_text().splitlines()[0])
+    assert rec["events"][0]["raw"] == "0102" and "decoded" not in rec["events"][0]
+    assert oura.latest(tmp_path)["battery_percent"] == 63
+
+
+def test_rejects_non_list_frames(tmp_path):
+    import pytest
+    with pytest.raises(ValueError):
+        oura.ingest(tmp_path, "pixel", {"frames": "nope"})

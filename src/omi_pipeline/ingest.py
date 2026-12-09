@@ -485,6 +485,15 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 out["event_id"], out["reason"] = ev.get("event_id"), ("dictation" if out["dictation"] else ev.get("reason"))
                 metrics.inc("omi_ledger_telegram_total", dictation=str(out["dictation"]).lower())
                 return self._reply(200, out)
+            if u.path == "/v1/oura/events":
+                # Oura ring history frames from the phone bridge (raw kept, known bodies decoded)
+                from . import oura
+                try:
+                    out = oura.ingest(intake.parent, device, json.loads(body))
+                except ValueError as e:
+                    return self._reply(400, {"error": f"bad oura batch: {e}"})
+                metrics.inc("omi_oura_events_total", device=device)
+                return self._reply(200, {"device": device, **out})
             if u.path == "/v1/bridge-health":
                 if n > 4096:
                     return self._reply(413, {"error": "health body > 4096"})
