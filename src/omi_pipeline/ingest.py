@@ -578,6 +578,9 @@ def serve_background(intake: Path, host: str, port: int, token: str | None, whis
     if os.environ.get("OMI_TTS_PREWARM", "1") not in ("0", "false", "no"):
         from . import speak  # render "Paused." / "Done." ... into the TTS cache once, off the hot path
         threading.Thread(target=speak.prewarm, name="tts-prewarm", daemon=True).start()
+    from . import health_db  # Oura -> health Postgres: startup backfill, daily prune (no-op if unset)
+    if health_db.dsn():
+        threading.Thread(target=health_db.maintain, args=(intake.parent,), name="health-db", daemon=True).start()
     t = threading.Thread(target=srv.serve_forever, name="ingest", daemon=True)
     t.start()
     log(f"listening on {host}:{srv.server_address[1]} -> {intake} (auth {'on' if token else 'OFF'})")
