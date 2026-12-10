@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+TURN_SUFFIX = ".turn"  # wake-turn sidecar written by ingest.store (same constant there)
 
 AUDIO_EXT = {".m4a", ".mp3", ".wav", ".opus", ".ogg", ".webm", ".flac"}
 STATE_NAME = ".omi-state.json"
@@ -118,10 +119,17 @@ class Watcher:
         # iterdir()+is_file() stat'ed every one (1-6 s per scan, twice per new chunk) and held fresh
         # voice chunks 13-18 s before STT.
         with os.scandir(self.folder) as it:
-            names = [e.name for e in it
-                     if not e.name.startswith(".") and os.path.splitext(e.name)[1].lower() in AUDIO_EXT
-                     and e.is_file()]
-        return [self.folder / n for n in sorted(names)]
+            names, turn = [], set()
+            for e in it:
+                if e.name.endswith(TURN_SUFFIX):
+                    turn.add(e.name[:-len(TURN_SUFFIX)])
+                elif (not e.name.startswith(".") and os.path.splitext(e.name)[1].lower() in AUDIO_EXT
+                      and e.is_file()):
+                    names.append(e.name)
+        # Wake-turn chunks (ingest wrote <audio>.turn: wake_ms/eou upload) go first: serial STT
+        # queued them behind ambient 10 s chunks (+15-25 s voice latency, 2026-12-09). Ambient
+        # chunks still follow in name order on the same scan.
+        return [self.folder / n for n in sorted(names, key=lambda n: (n not in turn, n))]
 
     def ready(self, f: Path) -> bool:
         st = f.stat()

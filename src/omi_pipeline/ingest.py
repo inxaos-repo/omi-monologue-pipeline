@@ -72,12 +72,20 @@ def _safe(s: str, default: str) -> str:
     return s or default
 
 
+TURN_SUFFIX = ".turn"  # sidecar <audio>.turn: chunk belongs to an active wake turn (wake_ms / eou)
+
+
+def _turn(q: dict) -> bool:
+    return bool(str(q.get("wake_ms") or "").strip())
+
+
 def _eou(q: dict) -> bool:
     v = str(q.get("eou") or q.get("end_of_utterance") or "").lower()
     return v in ("1", "true", "yes")
 
 
-def store(intake: Path, data: bytes, ext: str, device: str, start: float, eou: bool = False) -> Path:
+def store(intake: Path, data: bytes, ext: str, device: str, start: float, eou: bool = False,
+          turn: bool = False) -> Path:
     intake.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.fromtimestamp(start).strftime("%Y%m%d-%H%M%S")
     with _lock:
@@ -90,6 +98,8 @@ def store(intake: Path, data: bytes, ext: str, device: str, start: float, eou: b
     os.utime(part, (start, start))
     if eou:  # phone VAD: speech ended in this chunk (end_of_utterance); read by cli.transcribe_chunk
         final.with_name(final.name + ".eou").write_text("1")
+    if turn or eou:  # wake-turn audio: watcher transcribes it ahead of ambient backlog (TURN_SUFFIX)
+        final.with_name(final.name + TURN_SUFFIX).write_text("1")
     part.rename(final)
     return final
 
@@ -540,7 +550,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     ext = _safe(q.get("ext", "ogg"), "ogg").lower()
                     if ext not in SEGMENT_EXT:
                         return self._reply(415, {"error": f"ext {ext} not allowed"})
-                    f = store(intake, body, ext, device, start, _eou(q))
+                    f = store(intake, body, ext, device, start, _eou(q), _turn(q))
                     frames = None
                 elif u.path == "/v1/frames":
                     codec = int(q.get("codec", O.CODEC_OPUS_FS320))
@@ -555,7 +565,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                         return self._reply(400, {"error": f"unknown format {fmt}"})
                     if not fl:
                         return self._reply(400, {"error": "no frames"})
-                    f = store(intake, O.ogg_opus(fl), "ogg", device, start, _eou(q))
+                    f = store(intake, O.ogg_opus(fl), "ogg", device, start, _eou(q), _turn(q))
                     frames = len(fl)
                 else:
                     return self._reply(404, {"error": "not found"})

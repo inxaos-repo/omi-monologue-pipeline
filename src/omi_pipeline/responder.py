@@ -31,6 +31,7 @@ import json
 import os
 import random
 import re
+import sys
 import threading
 import time
 import urllib.request
@@ -693,6 +694,39 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
     return started
 
 
+_check_lock = threading.Lock()  # one check() at a time: ticker and kick() share the dedup state
+_kicked = threading.Event()
+
+
+def _timed_check(archive: Path, why: str) -> list[dict]:
+    t0 = time.time()
+    with _check_lock:
+        t1 = time.time()
+        r = check(archive)
+    dt_ = time.time() - t0
+    if dt_ > _f("OMI_ANSWER_SLOW_CHECK_S", "1"):
+        print(f"[heybob] slow check ({why}): {dt_:.2f}s (lock wait {t1 - t0:.2f}s)", file=sys.stderr)
+    return r
+
+
+def kick(archive: Path, why: str = "turn") -> list[dict]:
+    """Run check() now in the caller's thread (watcher, right after a wake-turn chunk.json lands)
+    instead of waiting for the 1 s ticker. 2026-12-09: 'pause my Spotify' was answerable at +16 s
+    but the ticker endpointed it at +40 s. If a check is already running, wake the ticker to run
+    again as soon as it finishes (that check may predate this chunk)."""
+    if not enabled():
+        return []
+    if not _check_lock.acquire(blocking=False):
+        _kicked.set()
+        return []
+    _check_lock.release()
+    try:
+        return _timed_check(archive, why)
+    except Exception:
+        _stats["errors"] += 1
+        return []
+
+
 def start_ticker(archive: Path) -> None:
     if not enabled():
         return
@@ -700,11 +734,12 @@ def start_ticker(archive: Path) -> None:
     def loop():
         while True:
             try:
-                check(archive)
+                _timed_check(archive, "tick")
                 turns.flush()
             except Exception:
                 _stats["errors"] += 1
-            time.sleep(_f("OMI_ANSWER_TICK_S", "1"))
+            _kicked.wait(_f("OMI_ANSWER_TICK_S", "1"))
+            _kicked.clear()
     threading.Thread(target=loop, daemon=True, name="heybob-ticker").start()
 
 

@@ -180,6 +180,12 @@ def transcribe_chunk(audio: Path, args) -> dict:
     archive.mkdir(parents=True, exist_ok=True)
     import time as _t
     received_at = _t.time()
+    turn_f = audio.with_name(audio.name + ".turn")  # ingest: wake-turn upload (wake_ms / eou)
+    is_turn = turn_f.exists()
+    try:  # stage timing: stored (file mtime = rename by ingest) -> STT start -> STT end -> chunk.json
+        queued_s = received_at - audio.stat().st_ctime
+    except OSError:
+        queued_s = -1.0
     meta = chunk_meta(audio, duration(audio))
     pending = archive / f"{audio.stem}.pending"  # endpoint: this device is still streaming
     try:
@@ -191,13 +197,16 @@ def transcribe_chunk(audio: Path, args) -> dict:
     # (was serial: chunk ASR + stitch ASR). Its result is dropped below if this chunk turns out to
     # hold the wake phrase itself or music (what plan() would have checked with the transcript).
     ex = fut = None
+    early = False
     if os.environ.get("OMI_WAKE_STITCH_PARALLEL", "1") not in ("0", "false", "no"):
         from concurrent.futures import ThreadPoolExecutor
         ex = ThreadPoolExecutor(1)
         fut = ex.submit(wakestitch.stitch, archive, audio, {**meta, "transcript": ""},
                         lambda p: _transcribe_inner(p, args))
     try:
+        t_stt = _t.time()
         raw = _transcribe(audio, args)
+        t_stt_end = _t.time()
     finally:
         try:
             pending.unlink()
@@ -222,6 +231,8 @@ def transcribe_chunk(audio: Path, args) -> dict:
             # hold chunk.json back, so fast-intent/EOU endpointing waited for it (+3-7 s, 2026-12-07).
             # The responder treats wake_stitch_pending as "not quiet yet" for agent questions.
             (archive / f"{audio.stem}.chunk.json").write_text(json.dumps({**meta, "wake_stitch_pending": True}, indent=2))
+            early = True
+            _kick(archive, is_turn or meta.get("eou"))
         ws = fut.result()
         ex.shutdown(wait=False)
         if ws and (meta.get("music") or recent.has_wake(raw)):
@@ -235,7 +246,26 @@ def transcribe_chunk(audio: Path, args) -> dict:
         if not dest.exists():
             shutil.copy2(audio, dest)
     (archive / f"{audio.stem}.chunk.json").write_text(json.dumps(meta, indent=2))
+    t_done = _t.time()
+    if is_turn:
+        try:
+            turn_f.unlink()
+        except OSError:
+            pass
+    print(f"[omi] timing {audio.name}: turn={int(bool(is_turn or meta.get('eou')))} queued={queued_s:.2f}s "
+          f"pre={t_stt - received_at:.2f}s stt={t_stt_end - t_stt:.2f}s post={t_done - t_stt_end:.2f}s "
+          f"chars={len(raw or '')}", file=sys.stderr)
+    if not early:
+        _kick(archive, is_turn or meta.get("eou"))
     return {"status": "transcribed"}
+
+
+def _kick(archive: Path, turn) -> None:
+    """Wake-turn chunk just landed in chunk.json: endpoint/dispatch now, not on the next ticker pass."""
+    if not turn or os.environ.get("OMI_TURN_KICK", "1") in ("0", "false", "no"):
+        return
+    from . import responder
+    responder.kick(archive, "turn-chunk")
 
 
 def publish_session(sess: list[dict], sid: str, args) -> dict:
