@@ -172,11 +172,11 @@ def on_settings_changed(st: dict) -> None:
             k.request()
 
 
-def _finish_stitch_later(fut, ex, archive: Path, audio: Path, meta: dict, raw: str, is_turn) -> None:
+def _finish_stitch_later(fut, ex, archive: Path, audio: Path, meta: dict, raw: str, is_turn):
     """Write the final chunk.json (wake_stitch added, wake_stitch_pending cleared) once the
     background stitch ASR finishes, then kick the responder."""
     import threading
-    from . import recent
+    from . import atomicio, recent
 
     def run():
         try:
@@ -190,12 +190,14 @@ def _finish_stitch_later(fut, ex, archive: Path, audio: Path, meta: dict, raw: s
         out = {**meta, **({"wake_stitch": ws} if ws else {})}
         out.pop("wake_stitch_pending", None)
         try:
-            (archive / f"{audio.stem}.chunk.json").write_text(json.dumps(out, indent=2))
+            atomicio.write_json(archive / f"{audio.stem}.chunk.json", out)
         except OSError as e:
             print(f"[omi] chunk.json rewrite failed for {audio.name}: {e}", file=sys.stderr)
         _kick(archive, is_turn or meta.get("eou"))
 
-    threading.Thread(target=run, daemon=True, name="wake-stitch").start()
+    t = threading.Thread(target=run, daemon=True, name="wake-stitch")
+    t.start()
+    return t
 
 
 def transcribe_chunk(audio: Path, args) -> dict:
@@ -220,7 +222,7 @@ def transcribe_chunk(audio: Path, args) -> dict:
         _rc.note(archive, pending.name)
     except OSError:
         pass
-    from . import wakestitch  # after a wake: re-transcribe wake chunk..this chunk as one piece
+    from . import atomicio, wakestitch  # after a wake: re-transcribe wake chunk..this chunk as one piece
     # The stitch ASR does not need this chunk's own text, so run it in parallel with the chunk ASR
     # (was serial: chunk ASR + stitch ASR). Its result is dropped below if this chunk turns out to
     # hold the wake phrase itself or music (what plan() would have checked with the transcript).
@@ -260,7 +262,7 @@ def transcribe_chunk(audio: Path, args) -> dict:
             # Publish the chunk ASR now; the stitch ASR (seconds on a long pre-roll chunk) used to
             # hold chunk.json back, so fast-intent/EOU endpointing waited for it (+3-7 s, 2026-12-07).
             # The responder treats wake_stitch_pending as "not quiet yet" for agent questions.
-            (archive / f"{audio.stem}.chunk.json").write_text(json.dumps({**meta, "wake_stitch_pending": True}, indent=2))
+            atomicio.write_json(archive / f"{audio.stem}.chunk.json", {**meta, "wake_stitch_pending": True})
             early = True
             recent.note(archive, f"{audio.stem}.chunk.json")
             _kick(archive, is_turn or meta.get("eou"))
@@ -286,7 +288,7 @@ def transcribe_chunk(audio: Path, args) -> dict:
         if not dest.exists():
             shutil.copy2(audio, dest)
     if not deferred:  # else the wake-stitch thread writes the final chunk.json
-        (archive / f"{audio.stem}.chunk.json").write_text(json.dumps(meta, indent=2))
+        atomicio.write_json(archive / f"{audio.stem}.chunk.json", meta)
         recent.note(archive, f"{audio.stem}.chunk.json")
     t_done = _t.time()
     if is_turn:
