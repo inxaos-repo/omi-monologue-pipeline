@@ -172,6 +172,32 @@ def on_settings_changed(st: dict) -> None:
             k.request()
 
 
+def _finish_stitch_later(fut, ex, archive: Path, audio: Path, meta: dict, raw: str, is_turn) -> None:
+    """Write the final chunk.json (wake_stitch added, wake_stitch_pending cleared) once the
+    background stitch ASR finishes, then kick the responder."""
+    import threading
+    from . import recent
+
+    def run():
+        try:
+            ws = fut.result()
+        except Exception as e:  # noqa: BLE001
+            print(f"[omi] wake stitch failed for {audio.name}: {e}", file=sys.stderr)
+            ws = None
+        ex.shutdown(wait=False)
+        if ws and (meta.get("music") or recent.has_wake(raw)):
+            ws = None
+        out = {**meta, **({"wake_stitch": ws} if ws else {})}
+        out.pop("wake_stitch_pending", None)
+        try:
+            (archive / f"{audio.stem}.chunk.json").write_text(json.dumps(out, indent=2))
+        except OSError as e:
+            print(f"[omi] chunk.json rewrite failed for {audio.name}: {e}", file=sys.stderr)
+        _kick(archive, is_turn or meta.get("eou"))
+
+    threading.Thread(target=run, daemon=True, name="wake-stitch").start()
+
+
 def transcribe_chunk(audio: Path, args) -> dict:
     """Session mode stage 1: transcribe one chunk, keep it for the session closer."""
     from .review import duration
@@ -190,6 +216,8 @@ def transcribe_chunk(audio: Path, args) -> dict:
     pending = archive / f"{audio.stem}.pending"  # endpoint: this device is still streaming
     try:
         pending.write_text(json.dumps({"device": meta.get("device"), "received_at": received_at}))
+        from . import recent as _rc
+        _rc.note(archive, pending.name)
     except OSError:
         pass
     from . import wakestitch  # after a wake: re-transcribe wake chunk..this chunk as one piece
@@ -197,7 +225,7 @@ def transcribe_chunk(audio: Path, args) -> dict:
     # (was serial: chunk ASR + stitch ASR). Its result is dropped below if this chunk turns out to
     # hold the wake phrase itself or music (what plan() would have checked with the transcript).
     ex = fut = None
-    early = False
+    early = deferred = False
     if os.environ.get("OMI_WAKE_STITCH_PARALLEL", "1") not in ("0", "false", "no"):
         from concurrent.futures import ThreadPoolExecutor
         ex = ThreadPoolExecutor(1)
@@ -212,6 +240,8 @@ def transcribe_chunk(audio: Path, args) -> dict:
             pending.unlink()
         except OSError:
             pass
+        from . import recent as _rc
+        _rc.note(archive, pending.name, present=False)
     meta.update(audio=str(audio), transcript=raw, received_at=round(received_at, 3))
     eou_f = audio.with_name(audio.name + ".eou")
     if eou_f.exists():
@@ -232,10 +262,20 @@ def transcribe_chunk(audio: Path, args) -> dict:
             # The responder treats wake_stitch_pending as "not quiet yet" for agent questions.
             (archive / f"{audio.stem}.chunk.json").write_text(json.dumps({**meta, "wake_stitch_pending": True}, indent=2))
             early = True
+            recent.note(archive, f"{audio.stem}.chunk.json")
             _kick(archive, is_turn or meta.get("eou"))
-        ws = fut.result()
-        ex.shutdown(wait=False)
-        if ws and (meta.get("music") or recent.has_wake(raw)):
+            if os.environ.get("OMI_WAKE_STITCH_BACKGROUND", "1") not in ("0", "false", "no"):
+                # Don't hold the single worker on the stitch ASR (post=3-10 s while later turn
+                # chunks sat queued 15-25 s, 2026-12-09): finish it on its own thread.
+                _finish_stitch_later(fut, ex, archive, audio, meta, raw, is_turn)
+                ws = fut = None
+                deferred = True
+        if fut is not None:
+            ws = fut.result()
+            ex.shutdown(wait=False)
+            if ws and (meta.get("music") or recent.has_wake(raw)):
+                ws = None
+        else:
             ws = None
     else:
         ws = wakestitch.stitch(archive, audio, meta, lambda p: _transcribe_inner(p, args))
@@ -245,7 +285,9 @@ def transcribe_chunk(audio: Path, args) -> dict:
         dest = archive / audio.name
         if not dest.exists():
             shutil.copy2(audio, dest)
-    (archive / f"{audio.stem}.chunk.json").write_text(json.dumps(meta, indent=2))
+    if not deferred:  # else the wake-stitch thread writes the final chunk.json
+        (archive / f"{audio.stem}.chunk.json").write_text(json.dumps(meta, indent=2))
+        recent.note(archive, f"{audio.stem}.chunk.json")
     t_done = _t.time()
     if is_turn:
         try:

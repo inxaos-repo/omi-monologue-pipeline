@@ -33,20 +33,76 @@ _NAME = re.compile(r"^omi-(?P<dev>.+)-(?P<ts>\d{8}-\d{6})(?:-\d+)?\.chunk\.json$
 _LIST: dict[str, tuple[int, list[str]]] = {}
 
 
+_LIST_AT: dict[str, float] = {}  # monotonic time of the last full relist per directory
+_LIST_LOCK = __import__("threading").Lock()
+_REFRESHING: set[str] = set()
+
+
+def _relist(key: str) -> None:
+    try:
+        mt = os.stat(key).st_mtime_ns
+        ns = sorted(os.listdir(key))
+    except OSError:
+        return
+    finally:
+        with _LIST_LOCK:
+            _REFRESHING.discard(key)
+    with _LIST_LOCK:
+        _LIST[key] = (mt, ns)
+        _LIST_AT[key] = time.monotonic()
+
+
 def names(archive: Path) -> list[str]:
-    """Sorted file names in `archive`; cached until the directory's mtime changes."""
+    """Sorted file names in `archive`, cached.
+
+    The archive holds ~100k entries on NFS, and its mtime changes with every chunk.json/.pending
+    write, so relisting on every change cost 0.6-9 s per call (scandir = READDIRPLUS, 2026-12-09)
+    and made the 1 s heybob tick take 6-10 s. Now: in-process writers call note() so their files
+    show up at once, and a stale cache (mtime changed) is relisted with os.listdir in a background
+    thread at most every OMI_NAMES_REFRESH_S (3 s); callers keep the cached list meanwhile. Only
+    the very first call per directory lists synchronously."""
     key = str(archive)
+    with _LIST_LOCK:
+        hit = _LIST.get(key)
+    if hit is None:
+        _relist(key)
+        with _LIST_LOCK:
+            hit = _LIST.get(key)
+        return hit[1] if hit else []
     try:
         mt = os.stat(key).st_mtime_ns
     except OSError:
         return []
-    hit = _LIST.get(key)
-    if hit and hit[0] == mt:
-        return hit[1]
-    with os.scandir(key) as it:
-        ns = sorted(e.name for e in it)
-    _LIST[key] = (mt, ns)
-    return ns
+    if mt != hit[0]:
+        age = time.monotonic() - _LIST_AT.get(key, 0.0)
+        if age >= float(os.environ.get("OMI_NAMES_REFRESH_S", "3")):
+            with _LIST_LOCK:
+                start = key not in _REFRESHING
+                _REFRESHING.add(key)
+            if start:
+                if os.environ.get("OMI_NAMES_SYNC") == "1":
+                    _relist(key)
+                else:
+                    __import__("threading").Thread(target=_relist, args=(key,), daemon=True,
+                                                   name="names-relist").start()
+    with _LIST_LOCK:
+        return _LIST[key][1]
+
+
+def note(archive: Path, name: str, present: bool = True) -> None:
+    """Tell the names() cache that `name` was just created (or removed) in `archive`."""
+    key = str(archive)
+    with _LIST_LOCK:
+        hit = _LIST.get(key)
+        if hit is None:
+            return
+        ns = hit[1]
+        i = bisect.bisect_left(ns, name)
+        there = i < len(ns) and ns[i] == name
+        if present == there:
+            return
+        ns = ns[:i] + ([name] if present else []) + ns[i + (0 if present else 1):]
+        _LIST[key] = (hit[0], ns)  # new list object: _chunk_index re-derives from it
 
 
 # Parsed chunk names sorted by timestamp, cached per names() list. load() runs every second and
