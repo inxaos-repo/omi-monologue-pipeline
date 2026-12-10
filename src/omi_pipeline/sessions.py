@@ -138,7 +138,8 @@ class SessionCloser:
                 playback.check(c, self.intake)
                 if c.get("bob_playback_checked"):
                     try:
-                        cf.write_text(json.dumps({k: v for k, v in c.items() if k != "name"}, indent=2))
+                        from . import atomicio
+                        atomicio.write_json(cf, {k: v for k, v in c.items() if k != "name"})
                     except OSError:
                         pass
             chunks.append(c)

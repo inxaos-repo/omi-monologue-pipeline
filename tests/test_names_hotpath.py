@@ -50,13 +50,11 @@ def test_finish_stitch_later_rewrites_chunk_json(tmp_path, monkeypatch):
     (tmp_path / f"{audio.stem}.chunk.json").write_text(json.dumps(meta))
     ex = ThreadPoolExecutor(1)
     fut = ex.submit(lambda: {"text": "hey bob turn the lights"})
-    cli._finish_stitch_later(fut, ex, tmp_path, audio, meta, "turn the lights", True)
-    f = tmp_path / f"{audio.stem}.chunk.json"
-    for _ in range(200):
-        d = json.loads(f.read_text())
-        if "wake_stitch" in d and kicks:
-            break
-        time.sleep(0.01)
+    t = cli._finish_stitch_later(fut, ex, tmp_path, audio, meta, "turn the lights", True)
+    t.join(timeout=10)
+    assert not t.is_alive()
+    d = json.loads((tmp_path / f"{audio.stem}.chunk.json").read_text())
+    assert not list(tmp_path.glob("*.tmp"))
     assert d["wake_stitch"] == {"text": "hey bob turn the lights"}
     assert "wake_stitch_pending" not in d
     assert kicks == [True]

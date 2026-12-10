@@ -318,9 +318,8 @@ class Diarizer:
                         if c.get("bob_playback"):  # Bob's own playback: never relabel as a person
                             continue
                         c.update(speaker=lab["speaker"], speaker_confidence=lab["confidence"])
-                        tmp = cf.with_suffix(".tmp")
-                        tmp.write_text(json.dumps(c, indent=2))
-                        tmp.replace(cf)
+                        from . import atomicio
+                        atomicio.write_json(cf, c)
                     except (OSError, ValueError):
                         pass
             apply(rec, res)
