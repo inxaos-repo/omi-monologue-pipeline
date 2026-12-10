@@ -54,7 +54,7 @@ def test_finish_stitch_later_rewrites_chunk_json(tmp_path, monkeypatch):
     f = tmp_path / f"{audio.stem}.chunk.json"
     for _ in range(200):
         d = json.loads(f.read_text())
-        if "wake_stitch" in d:
+        if "wake_stitch" in d and kicks:
             break
         time.sleep(0.01)
     assert d["wake_stitch"] == {"text": "hey bob turn the lights"}
