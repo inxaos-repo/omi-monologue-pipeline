@@ -58,7 +58,15 @@ def write_wav(path: Path, pcm: bytes) -> None:
 
 
 def _audio(archive: Path, name: str, d: dict) -> Path | None:
-    for p in [archive / f"{name}.ogg", Path(d.get("audio") or "/nonexistent")] + sorted(archive.glob(f"{name}.*")):
+    import bisect
+    from .recent import names
+    ns = names(Path(archive))  # cached; archive.glob() relisted ~100k NFS entries per call
+    i = bisect.bisect_left(ns, name + ".")
+    sib = []
+    while i < len(ns) and ns[i].startswith(name + "."):
+        sib.append(archive / ns[i])
+        i += 1
+    for p in [archive / f"{name}.ogg", Path(d.get("audio") or "/nonexistent")] + sib:
         if p.is_file() and p.suffix.lower() in (".ogg", ".opus", ".wav", ".m4a", ".mp3", ".flac"):
             return p
     return None
@@ -67,11 +75,13 @@ def _audio(archive: Path, name: str, d: dict) -> Path | None:
 def _prior(archive: Path, device: str, since: float, before: float) -> list[dict]:
     lo = time.strftime("%Y%m%d-%H%M%S", time.localtime(since - 120))
     out = []
-    from .recent import names
-    for n in names(Path(archive)):
+    import bisect
+    from .recent import _chunk_index
+    ents, keys, _ = _chunk_index(Path(archive))  # ts-sorted; was a regex over all ~100k names
+    hi = time.strftime("%Y%m%d-%H%M%S", time.localtime(before + 120))
+    for ts, dev, n in ents[bisect.bisect_left(keys, lo):bisect.bisect_right(keys, hi)]:
         f = Path(archive) / n
-        m = _NAME.match(n)
-        if not m or m["dev"] != device or m["ts"] < lo:
+        if dev != device:
             continue
         try:
             d = json.loads(f.read_text())
