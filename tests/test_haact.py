@@ -203,3 +203,28 @@ def test_responder_fallback_goes_to_agent_with_reason(monkeypatch, tmp_path):
     r = responder.handle("devI", {"question": "turn on the bed"}, be)
     assert be.asked and "omi__ha_call" in be.asked[0][1] and "ambiguous" in be.asked[0][1]
     assert "ambiguous" in r["ha_fallback"]
+
+
+def test_gate_restart_by_agent():
+    assert haact.gate("homeassistant", "restart", [], agent="main") is None
+    assert haact.gate("homeassistant", "reload_all", [], agent="main") is None
+    assert haact.gate("homeassistant", "restart", [], agent="voice")
+    assert haact.gate("homeassistant", "restart", [])
+    assert haact.gate("homeassistant", "stop", [], agent="main")
+    assert haact.gate("lock", "unlock", ["lock.front_door"], agent="main")
+    assert haact.gate("alarm_control_panel", "alarm_disarm", ["alarm_control_panel.home"], agent="main")
+    assert haact.gate("recorder", "purge", [], agent="main")
+    assert haact.gate("recorder", "purge_entities", [], agent="main")
+    st = [{"entity_id": "cover.garage_door", "attributes": {"device_class": "garage"}}]
+    assert haact.gate("cover", "open_cover", ["cover.garage_door"], st, agent="main")
+
+
+def test_call_main_restart_not_gated_but_logged(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMI_HA_LOG", str(tmp_path / "log.jsonl"))
+    monkeypatch.setattr(haact, "configured", lambda: False)
+    r = haact.call("homeassistant", "restart", agent="main")
+    assert not r.get("gated")
+    r = haact.call("homeassistant", "restart", agent="voice")
+    assert r["gated"] and "APPROVAL NEEDED" in r["approval"]
+    r = haact.call("lock", "unlock", entities=["lock.front_door"], agent="main")
+    assert r["gated"]
