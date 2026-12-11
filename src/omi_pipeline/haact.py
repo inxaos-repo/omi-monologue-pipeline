@@ -53,11 +53,17 @@ GATED_SERVICES = {
 }
 DESTRUCTIVE = re.compile(r"(^|_)(delete|remove|purge|clear|reset|overwrite|wipe|erase|factory)(_|$)")
 GARAGE = re.compile(r"garage|gate", re.I)
+# Main Bob only acts on Damon's typed Telegram request, so HA restart/reloads are not gated for him.
+# Voice (overheard speech) stays gated; homeassistant.stop stays gated for everyone.
+MAIN_UNGATED = {("homeassistant", "restart")}
 
 
-def gate(domain: str, service: str, entities: list[str], states: list[dict] | None = None) -> str | None:
+def gate(domain: str, service: str, entities: list[str], states: list[dict] | None = None,
+         agent: str = "voice") -> str | None:
     """-> reason string when the call needs Damon's approval, else None."""
     d, s = (domain or "").lower(), (service or "").lower()
+    if agent == "main" and ((d, s) in MAIN_UNGATED or (d == "homeassistant" and s.startswith("reload"))):
+        return None
     if (d, s) in GATED_SERVICES or (d == "alarm_control_panel" and s.startswith("alarm_disarm")):
         return f"{d}.{s}"
     if d == "cover" and s in ("open_cover", "toggle", "set_cover_position"):
@@ -253,7 +259,7 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         st = states() if domain == "cover" else None
     except Exception:
         st = None
-    g = gate(domain, service, ents, st)
+    g = gate(domain, service, ents, st, agent=agent if path != "fast" else "voice")
     if g:
         msg = f"APPROVAL NEEDED: {g} for {', '.join(ents) or 'no entity'}. Bob does not run this without Damon's explicit OK."
         write({**base, "result": "refused: approval needed", "gated": g})
