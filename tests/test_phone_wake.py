@@ -1,9 +1,10 @@
 """07:44 2026-12-14: phone wake fired, STT lost "Hey Bob" -> turn must still open."""
 import json
+import time
 
 from omi_pipeline import recent as R, responder
 
-T = 1797263045.0
+T = time.time() - 60  # find_wake only looks at recent wakes
 
 
 def _w(arch, name, start, end, text, **kw):
