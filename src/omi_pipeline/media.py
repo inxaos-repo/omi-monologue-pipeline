@@ -178,6 +178,16 @@ def plan(cmd: dict, player: dict) -> tuple[str, dict, str]:
     return "volume_set", {"entity_id": eid, "volume_level": lvl}, f"Volume {round(lvl * 100)}."
 
 
+def provisional(cmd: dict) -> str | None:
+    """Ack spoken while the HA call is still running (exact volume unknown until it resolves)."""
+    c = cmd.get("cmd")
+    if c in SPOKEN:
+        return SPOKEN[c]
+    if c == "volume_set" and cmd.get("level") is not None:
+        return f"Volume {int(cmd['level'])}."
+    return None  # up/down: the spoken level needs the player state; wait for the result
+
+
 def track(state: dict | None) -> str | None:
     """'Title - Artist' from an HA media_player state (None if unknown)."""
     a = (state or {}).get("attributes") or {}

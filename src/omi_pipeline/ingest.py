@@ -142,6 +142,27 @@ def append_bridge_log(intake: Path, device: str, data: bytes) -> Path:
     return f
 
 
+DRAIN_MAX = 1 << 20  # unread POST body up to 1 MiB is drained to keep the connection; bigger -> close
+
+
+class _Capped:
+    """rfile view limited to content-length (read() never blocks past the body on a kept-alive socket)."""
+
+    def __init__(self, raw, n: int):
+        self.raw, self.left = raw, n
+
+    def read(self, k: int = -1) -> bytes:
+        k = self.left if k is None or k < 0 else min(k, self.left)
+        if k <= 0:
+            return b""
+        b = self.raw.read(k)
+        self.left -= len(b)
+        return b
+
+    def __getattr__(self, a):
+        return getattr(self.raw, a)
+
+
 def make_handler(intake: Path, token: str | None, whisper_url: str | None = None):
     from . import metrics, turns
     turns.configure(intake)
@@ -155,6 +176,10 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 print(f"[omi-ingest] client {self.client_address[0]} disconnected ({type(e).__name__})", flush=True)
 
         server_version = "omi-ingest/1"
+        # HTTP/1.1 keep-alive: the phone reuses one connection for its serial chunk POSTs instead of a TCP
+        # (re)connect per request. Every reply sends content-length (or closes); POST bodies are drained.
+        protocol_version = "HTTP/1.1"
+        timeout = 75  # idle keep-alive socket closes after this (> the 25 s /v1/speak/next long-poll)
 
         def log_message(self, fmt, *a):  # quieter default logging
             log(f"{self.client_address[0]} {fmt % a}")
@@ -297,6 +322,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 item = speak.next_item(_safe(q.get("device", ""), "bridge"), wait)
                 if not item:
                     self.send_response(204)
+                    self.send_header("content-length", "0")
                     self._mode_headers()
                     self.end_headers()
                     return None
@@ -319,6 +345,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 self.send_header("content-type", "audio/L16; rate=24000; channels=1")
                 self.send_header("x-sample-rate", str(speak.SAMPLE_RATE))
                 self.send_header("x-audio-format", "pcm_s16le")
+                self.send_header("connection", "close")  # streamed, no length: end of body = close
+                self.close_connection = True
                 self.end_headers()
                 n, first = 0, None
                 try:
@@ -417,6 +445,31 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 return self._reply(400, {"error": str(e)})
 
         def do_POST(self):
+            """Keep-alive safe: the body is read through a length-capped reader and whatever the route
+            left unread (early 401/413/400 replies) is drained, or the connection is closed."""
+            try:
+                n = int(self.headers.get("content-length", "0"))
+            except ValueError:
+                n = -1
+            if n < 0:
+                self.close_connection = True
+            raw = self.rfile
+            body = _Capped(raw, max(n, 0))
+            self.rfile = body
+            try:
+                return self._do_post()
+            finally:
+                self.rfile = raw
+                if body.left > 0:
+                    if body.left <= DRAIN_MAX and not self.close_connection:
+                        try:
+                            raw.read(body.left)
+                        except OSError:
+                            self.close_connection = True
+                    else:
+                        self.close_connection = True
+
+        def _do_post(self):
             u = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             if token:
