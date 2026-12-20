@@ -216,6 +216,7 @@ def reset() -> None:  # tests
 # cancelled retroactively (cancelled()/device_cancelled() before it acts or speaks).
 
 _dlock = threading.Lock()
+_dcond = threading.Condition(_dlock)  # notified when a Telegram message lands (cancel or not)
 _tg: list[dict] = []        # recent Telegram texts {text, ts}
 _vturns: dict = {}          # voice turn key -> {device, text, ts, turn_id, chunks, cancelled}
 _dictated: dict = {}        # chunk name -> {telegram_ts, score, text}
@@ -283,6 +284,7 @@ def telegram(text: str, ts: float | None = None, chunks: list[dict] | None = Non
                 t["cancelled"] = "dictation"
                 out["cancelled"].append(t.get("turn_id") or k)
                 out["dictation"] = True
+        _dcond.notify_all()
     if out["dictation"]:
         log("drop", "telegram-dictation", source="telegram", text=text[:200], score=out["score"],
             chunks=out["chunks"], cancelled_turns=out["cancelled"], telegram_ts=ts)
@@ -340,6 +342,28 @@ def cancelled(key: str | None) -> str | None:
     with _dlock:
         t = _vturns.get(key or "")
         return t.get("cancelled") if t else None
+
+
+def wait_cancelled(key: str | None, timeout: float) -> str | None:
+    """Wait up to timeout for a racing Telegram copy to cancel this voice turn. Returns early (with the
+    reason) as soon as it is cancelled; event-driven, no fixed sleep."""
+    end = time.time() + max(0.0, timeout)
+    with _dcond:
+        while True:
+            t = _vturns.get(key or "")
+            if t and t.get("cancelled"):
+                return t["cancelled"]
+            left = end - time.time()
+            if left <= 0:
+                return None
+            _dcond.wait(left)
+
+
+def telegram_recent(within: float) -> bool:
+    """A Telegram message from Damon landed in the last `within` seconds (typing/dictation in flight)."""
+    now = time.time()
+    with _dlock:
+        return any(now - m["ts"] <= within for m in _tg)
 
 
 def device_cancelled(device: str, within: float | None = None) -> str | None:

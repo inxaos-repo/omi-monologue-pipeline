@@ -246,6 +246,49 @@ def _say(device: str, text: str, source: str) -> None:
     speak.enqueue(device, text[: speak.max_chars()], source=source)
 
 
+def _hold_s(wake: dict) -> float:
+    """Dictation hold: skipped when the phone's own end-of-utterance closed this turn and no Telegram
+    message is in flight (nothing to race); otherwise at most OMI_DICTATION_HOLD_S (0.5 s)."""
+    hold = _f("OMI_DICTATION_HOLD_S", "0.5")
+    if hold <= 0:
+        return 0.0
+    eou = wake.get("endpoint_reason") == "eou" or wake.get("eou")
+    if eou and _f("OMI_DICTATION_EOU_SKIP", "1") and not ledger.telegram_recent(_f("OMI_DICTATION_INFLIGHT_S", "3")):
+        return 0.0
+    return hold
+
+
+def _act_and_say(fn, provisional: str | None, device: str, source: str) -> dict:
+    """Run a fast-path HA action and speak concurrently: if the action finishes within
+    OMI_ACTION_SPEAK_WAIT_S (0.3 s) speak its own confirmation; otherwise speak the provisional ack now
+    and, once the action returns, speak a correction only if it failed / was a no-op."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["r"] = fn()
+        except Exception as e:  # noqa: BLE001  (execute() never raises; belt and braces)
+            box["r"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200], "spoken": "That didn't work."}
+
+    th = threading.Thread(target=run, daemon=True, name="fast-action")
+    th.start()
+    th.join(_f("OMI_ACTION_SPEAK_WAIT_S", "0.3"))
+    if "r" in box or not provisional:
+        th.join()
+        turns.mark(device, "action_done")
+        r = box["r"]
+        _say(device, r["spoken"], source)
+        return r
+    _say(device, provisional, source)
+    th.join()
+    turns.mark(device, "action_done")
+    r = box["r"]
+    r["provisional"] = provisional
+    if not r.get("ok") or r.get("already"):
+        _say(device, r["spoken"], source + "-correction")
+    return r
+
+
 # ---------------------------------------------------------------- core
 def _dictated(device: str, key: str | None, rec: dict, stage: str) -> bool:
     """Retroactive cancel: a matching Telegram message (Gboard dictation) landed while this ran."""
@@ -275,9 +318,9 @@ def handle(device: str, wake: dict, be=None) -> dict:
     if wake.get("followup"):
         rec["followup"] = wake["followup"]
         rec["parent_turn_id"] = wake["followup"].get("parent_turn_id")
-    hold = _f("OMI_DICTATION_HOLD_S", "0.5")  # let a racing Telegram copy of this speech land first
+    hold = _hold_s(wake)  # let a racing Telegram copy of this speech land first (event wait, not a sleep)
     if lk and hold > 0:
-        time.sleep(hold)
+        ledger.wait_cancelled(lk, hold)
     if _dictated(device, lk, rec, "before-action") or _graced(wake, rec):
         return rec
     rec["mode"] = mode.current()
@@ -296,9 +339,8 @@ def handle(device: str, wake: dict, be=None) -> dict:
     mm = musicmove.classify(q) if musicmove.enabled() and haact.enabled() else None
     if mm:  # 'play in the media room' / 'move the music to the loft': Spotify source switch, no LLM
         turns.mark(device, "dispatch")
-        r = musicmove.execute(mm, device=device, turn_id=tid, transcript=q)
-        turns.mark(device, "action_done")
-        _say(device, r["spoken"], "voice-music-move")
+        r = _act_and_say(lambda: musicmove.execute(mm, device=device, turn_id=tid, transcript=q),
+                         f"Moving the music to {mm.get('name') or 'there'}.", device, "voice-music-move")
         tg = voiceguard.telegram_send(f"🎵 {q} -> {r.get('source') or mm['source']}: "
                                       f"{'ok' if r['ok'] else r.get('error')}")
         rec.update(kind="music_move", music_cmd=mm, ok=r["ok"], error=r.get("error"), spoken=r["spoken"],
@@ -310,11 +352,10 @@ def handle(device: str, wake: dict, be=None) -> dict:
     mc = wake.get("media_cmd") or (media.classify(q) if media.enabled() else None)
     if mc:  # voice media transport control: act on HA directly, no LLM round-trip
         turns.mark(device, "dispatch")
-        r = media.execute(mc, device=device, turn_id=tid, transcript=q)
-        turns.mark(device, "action_done")
+        r = _act_and_say(lambda: media.execute(mc, device=device, turn_id=tid, transcript=q),
+                         media.provisional(mc), device, "voice-media")
         if r.get("already"):
             ledger.already_done(wake.get("ledger"), r["already"])
-        _say(device, r["spoken"], "voice-media")
         tg = voiceguard.telegram_send(f"🎙️ {q} -> {r.get('service') or 'media'} "
                                       f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}")
         rec.update(kind="media", media_cmd=mc, ok=r["ok"], service=r.get("service"), entity=r.get("entity"),
