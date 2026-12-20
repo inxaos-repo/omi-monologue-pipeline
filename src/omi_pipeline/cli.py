@@ -82,7 +82,8 @@ def _transcribe_inner(audio: Path, args) -> str:
     else:
         log(f"transcribing {audio.name} via {args.whisper_url} ({args.whisper_model})")
         try:
-            raw = P.transcribe(audio, args.whisper_url, args.whisper_model)
+            from .watcher import turn_bytes
+            raw = P.transcribe(audio, args.whisper_url, args.whisper_model, data=turn_bytes(audio.name))
         except Exception as e:
             if not args.fallback_local:
                 raise
@@ -228,15 +229,24 @@ def transcribe_chunk(audio: Path, args) -> dict:
     # hold the wake phrase itself or music (what plan() would have checked with the transcript).
     ex = fut = None
     early = deferred = False
-    if os.environ.get("OMI_WAKE_STITCH_PARALLEL", "1") not in ("0", "false", "no"):
+    parallel = os.environ.get("OMI_WAKE_STITCH_PARALLEL", "1") not in ("0", "false", "no")
+    # Tier B: Ix whisper serializes requests (2 parallel ~1.6x one), so a stitch ASR started next to a
+    # turn chunk's own ASR delayed it. Turn chunks submit the stitch after their plain ASR instead.
+    after = is_turn and os.environ.get("OMI_WAKE_STITCH_AFTER", "1") not in ("0", "false", "no")
+
+    def _submit():
         from concurrent.futures import ThreadPoolExecutor
-        ex = ThreadPoolExecutor(1)
-        fut = ex.submit(wakestitch.stitch, archive, audio, {**meta, "transcript": ""},
-                        lambda p: _transcribe_inner(p, args))
+        e = ThreadPoolExecutor(1)
+        return e, e.submit(wakestitch.stitch, archive, audio, {**meta, "transcript": ""},
+                           lambda p: _transcribe_inner(p, args))
+    if parallel and not after:
+        ex, fut = _submit()
     try:
         t_stt = _t.time()
         raw = _transcribe(audio, args)
         t_stt_end = _t.time()
+        if parallel and after:
+            ex, fut = _submit()
     finally:
         try:
             pending.unlink()
@@ -320,6 +330,11 @@ def _kick(archive: Path, turn) -> None:
     if not turn or os.environ.get("OMI_TURN_KICK", "1") in ("0", "false", "no"):
         return
     from . import responder
+    if os.environ.get("OMI_KICK_VIA_TICKER", "1") not in ("0", "false", "no") and responder.ticker_running():
+        # Tier B: wake the responder's ticker thread instead of running check() inline here; a 7.8 s
+        # check held the turn lane and later turn chunks queued 3-5.6 s (2026-12-20).
+        responder.wake_ticker()
+        return
     responder.kick(archive, "turn-chunk")
 
 
@@ -423,7 +438,7 @@ def watch(folder: Path, args) -> None:
     Watcher(folder, handler, settle=args.settle,
             atomic=os.environ.get("OMI_WATCH_ATOMIC", "1") not in ("0", "false", "no"),
             async_save=os.environ.get("OMI_WATCH_ASYNC_SAVE", "1") not in ("0", "false", "no"), max_attempts=args.max_attempts,
-            defer=args.defer, tick=tick).run(interval=args.interval, once=args.once)
+            defer=args.defer, tick=tick, turn_worker=bool(getattr(args, "serve", None))).run(interval=args.interval, once=args.once)
 
 
 def serve(folder: Path, args) -> None:

@@ -108,6 +108,7 @@ def _expire(now: float) -> None:
             elif now - it.get("queued_at", 0) > item_ttl(it):
                 q.remove(iid)
                 it["expired_at"] = now
+                drop_prerender(iid)
                 _on_expired(it, now)
     for k in [k for k, v in _items.items() if now - v["queued_at"] > ttl() + 600]:
         _items.pop(k, None)
@@ -132,7 +133,113 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
         _cv.notify_all()
     from . import turns
     turns.on_speak(device, item)
+    prerender(item)
     return item
+
+
+# ---- Tier B: render TTS in memory as soon as a line is queued -----------------------------------
+# The phone only asks /v1/speak/audio after its long-poll returns; starting Higgs at enqueue time
+# overlaps that round trip with rendering. Bounded: OMI_TTS_PRERENDER_MAX live buffers and
+# OMI_TTS_PRERENDER_MAX_BYTES each; a buffer is dropped once served, on expiry, or when evicted.
+_pre: dict[str, "_Prerender"] = {}
+_pre_lock = threading.Lock()
+
+
+class _Prerender:
+    def __init__(self, item: dict):
+        self.item, self.buf, self.done, self.err, self.cancelled = item, bytearray(), False, None, False
+        self.cv = threading.Condition()
+        self.cap = int(os.environ.get("OMI_TTS_PRERENDER_MAX_BYTES", str(8 * 1024 * 1024)))
+
+    def run(self) -> None:
+        try:
+            with open_tts(self.item) as r:
+                while not self.cancelled:
+                    b = r.read(16384)
+                    if not b:
+                        break
+                    with self.cv:
+                        if len(self.buf) + len(b) > self.cap:
+                            raise ValueError("prerender buffer cap")
+                        self.buf += b
+                        self.cv.notify_all()
+        except Exception as e:  # reader falls back to a live render if nothing was buffered
+            self.err = e
+        finally:
+            with self.cv:
+                self.done = True
+                self.cv.notify_all()
+
+    def cancel(self) -> None:
+        with self.cv:
+            self.cancelled = True
+            self.done = True
+            self.cv.notify_all()
+
+
+class _PrerenderReader:
+    def __init__(self, pr: _Prerender, timeout: float):
+        self._p, self._pos, self._t = pr, 0, timeout
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+    def close(self):
+        pass
+
+    def read(self, n: int = 8192) -> bytes:
+        p = self._p
+        with p.cv:
+            end = time.time() + self._t
+            while self._pos >= len(p.buf) and not p.done:
+                left = end - time.time()
+                if left <= 0:
+                    raise TimeoutError("prerender stalled")
+                p.cv.wait(left)
+            b = bytes(p.buf[self._pos:self._pos + n])
+        self._pos += len(b)
+        return b
+
+
+def prerender_enabled() -> bool:
+    return bool(tts_url()) and os.environ.get("OMI_TTS_PRERENDER", "1") not in ("0", "false", "no")
+
+
+def prerender(item: dict) -> None:
+    if not prerender_enabled():
+        return
+    pr = _Prerender(item)
+    with _pre_lock:
+        _pre[item["id"]] = pr
+        while len(_pre) > int(os.environ.get("OMI_TTS_PRERENDER_MAX", "4")):
+            _pre.pop(next(iter(_pre))).cancel()
+    threading.Thread(target=pr.run, daemon=True, name="tts-prerender").start()
+
+
+def drop_prerender(item_id: str) -> None:
+    with _pre_lock:
+        pr = _pre.pop(item_id, None)
+    if pr:
+        pr.cancel()
+
+
+def take_prerender(item: dict, timeout: float = 30):
+    """Reader over the in-memory render for this item, or None (not prerendered / failed early)."""
+    with _pre_lock:
+        pr = _pre.pop(item.get("id", ""), None)
+    if pr is None or pr.cancelled:
+        return None
+    with pr.cv:
+        while not pr.buf and not pr.done:
+            pr.cv.wait(timeout)
+            break
+        if not pr.buf:
+            if pr.done:
+                return None  # failed before any audio: caller renders live
+    return _PrerenderReader(pr, timeout)
 
 
 # Silent mode: what happens to a line that would have been spoken, by source.
