@@ -1,4 +1,5 @@
 """Phone eou hint endpointing + in-process chunk cache (turn 82034d8da2a844dc, 2026-12-20)."""
+import datetime as dt
 import json
 
 import pytest
@@ -6,6 +7,10 @@ import pytest
 from omi_pipeline import recent as R, responder
 
 T0 = 1_800_000_000.0
+
+
+def _ts(t):
+    return dt.datetime.fromtimestamp(t).strftime("%Y%m%d-%H%M%S")
 
 
 @pytest.fixture(autouse=True)
@@ -77,12 +82,12 @@ def test_old_hint_from_before_wake_is_ignored():
 
 def test_put_is_visible_before_disk_write_and_disk_cache(tmp_path):
     doc = {"start": T0, "end": T0 + 3, "transcript": "Hey Bob, pause my Spotify.", "device": "d", "turn": True}
-    R.put(tmp_path, "omi-d-20270115-000000.chunk.json", doc, at=T0 + 3.5)
+    R.put(tmp_path, f"omi-d-{_ts(T0)}.chunk.json", doc, at=T0 + 3.5)
     cs = R.load(tmp_path, T0 - 10, T0 + 10, "d")
     assert [c["text"] for c in cs] == ["Hey Bob, pause my Spotify."]
     assert cs[0]["transcribed_at"] == T0 + 3.5
     # disk-only doc: read once, then served from the (mtime, size) cache
-    f = tmp_path / "omi-d-20270115-000005.chunk.json"
+    f = tmp_path / f"omi-d-{_ts(T0 + 5)}.chunk.json"
     f.write_text(json.dumps({**doc, "start": T0 + 5, "end": T0 + 6, "transcript": "x."}))
     R._LIST.clear(); R._CHUNKS.clear()
     assert len(R.load(tmp_path, T0 - 10, T0 + 10, "d")) == 2
