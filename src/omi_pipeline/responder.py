@@ -252,7 +252,7 @@ def _hold_s(wake: dict) -> float:
     hold = _f("OMI_DICTATION_HOLD_S", "0.5")
     if hold <= 0:
         return 0.0
-    eou = wake.get("endpoint_reason") == "eou" or wake.get("eou")
+    eou = wake.get("endpoint_reason") == "eou" or wake.get("eou") or wake.get("early_intent")
     if eou and _f("OMI_DICTATION_EOU_SKIP", "1") and not ledger.telegram_recent(_f("OMI_DICTATION_INFLIGHT_S", "3")):
         return 0.0
     return hold
@@ -352,8 +352,12 @@ def handle(device: str, wake: dict, be=None) -> dict:
     mc = wake.get("media_cmd") or (media.classify(q) if media.enabled() else None)
     if mc:  # voice media transport control: act on HA directly, no LLM round-trip
         turns.mark(device, "dispatch")
-        r = _act_and_say(lambda: media.execute(mc, device=device, turn_id=tid, transcript=q),
-                         media.provisional(mc), device, "voice-media")
+        def _media_run():
+            if mc.get("cmd") in ("volume_up", "volume_down", "volume_set", "mute", "unmute"):
+                from . import duck  # the command owns the volume now: un-duck first, no later restore
+                duck.release_for_volume(device)
+            return media.execute(mc, device=device, turn_id=tid, transcript=q)
+        r = _act_and_say(_media_run, media.provisional(mc), device, "voice-media")
         if r.get("already"):
             ledger.already_done(wake.get("ledger"), r["already"])
         tg = voiceguard.telegram_send(f"🎙️ {q} -> {r.get('service') or 'media'} "
@@ -692,6 +696,22 @@ def dangling(text: str) -> bool:
     return words[-1] in _DANGLING
 
 
+# 'and then turn on ...', 'then tell me ...': a conjunction followed by a new request. Bare 'and use the
+# kitchen' (ASR/lyric tail, turn 4306eaaae43d4679) is not a continuation.
+_CONTINUES = re.compile(
+    r"^\W*(?:(?:and|but|plus|also|or|so)\W+(?:then\W+|also\W+|after\W+that\W+)?|then\W+|after\W+that\W+|afterwards\W+)"
+    r"(?:please\W+)?(?:turn|tell|what|what's|whats|play|set|add|remind|text|send|start|stop|open|close|lock|"
+    r"show|check|call|make|put|move|skip|resume|pause|dim|switch|how|when|where|who|is|are|can|could|do|"
+    r"give|read|find|search|order|email|message|book|schedule|cancel|delete|create|run|go|let|i\b|me\b)", re.I)
+
+
+def early_intent_enabled() -> bool:
+    """OMI_EARLY_INTENT_ENDPOINT (default on): a complete fast command closes the turn and dispatches at
+    once (no dictation hold, like a phone eou) but never while a later chunk is in ASR or when the
+    following words continue the request ('and then ...')."""
+    return os.environ.get("OMI_EARLY_INTENT_ENDPOINT", "1") not in ("0", "false", "no", "off")
+
+
 def fast_intent(w: dict) -> dict | None:
     """Incremental fast-path endpoint: as soon as the question so far (the wake chunk's tail, then each
     following chunk added in order) parses as a complete media / HA / mode command, end the turn without
@@ -701,10 +721,17 @@ def fast_intent(w: dict) -> dict | None:
     if not w or w.get("followup") or os.environ.get("OMI_FAST_ENDPOINT", "1") in ("0", "false", "no"):
         return None
     parts = w.get("parts") or ([w["question"]] if w.get("question") else [])
+    early = early_intent_enabled()
     for i in range(1, len(parts) + 1):
         q = " ".join(parts[:i]).strip()
         if not q or dangling(q):
             continue
+        if early:
+            rest = " ".join(parts[i:]).strip()
+            if rest and _CONTINUES.match(rest):
+                return None  # 'pause my spotify ... and then ...': a longer request, keep normal endpointing
+            if not rest and w.get("_pending"):
+                return None  # a later chunk is still in ASR: it may extend the command; wait for it
         try:
             mp = mode.parse(q)
         except Exception:
@@ -781,7 +808,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
         fi = fast_intent(w)
         if fi:  # complete fast-path command: endpoint now, drop trailing lyrics/noise chunks
             w = {**w, "question": fi["question"], "question_complete": True, "unfinished": False,
-                 "endpoint_reason": "fast_intent"}
+                 "endpoint_reason": "fast_intent", "early_intent": early_intent_enabled()}
             if fi["kind"] == "media":
                 w["media_cmd"] = fi["cmd"]
         else:
