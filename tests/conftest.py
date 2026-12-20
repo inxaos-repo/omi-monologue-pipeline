@@ -2,6 +2,7 @@ import os
 
 # The dictation hold (sleep before acting, responder.handle) would slow every responder test.
 os.environ.setdefault("OMI_DICTATION_HOLD_S", "0")
+os.environ.setdefault("OMI_DUCK", "0")
 
 import pytest
 

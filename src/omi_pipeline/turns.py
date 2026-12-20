@@ -313,6 +313,11 @@ def _observe(metric: str, label: str, v: float) -> None:
 
 def _finish_locked(tr: dict, reason: str) -> dict:
     tr["closed"] = reason
+    try:
+        from . import duck
+        duck.on_turn_end(tr.get("device"))
+    except Exception:
+        pass
     ts = tr.pop("_t")
     tr["t"] = {s: int(round(ts[s] * 1000)) for s in STAGES if isinstance(ts.get(s), (int, float))}
     d, prev = {}, None
