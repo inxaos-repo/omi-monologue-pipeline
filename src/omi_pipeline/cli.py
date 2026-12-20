@@ -189,6 +189,7 @@ def _finish_stitch_later(fut, ex, archive: Path, audio: Path, meta: dict, raw: s
             ws = None
         out = {**meta, **({"wake_stitch": ws} if ws else {})}
         out.pop("wake_stitch_pending", None)
+        recent.put(archive, f"{audio.stem}.chunk.json", out)
         try:
             atomicio.write_json(archive / f"{audio.stem}.chunk.json", out)
         except OSError as e:
@@ -268,15 +269,27 @@ def transcribe_chunk(audio: Path, args) -> dict:
     from . import playback  # ad-lib check + bob-playback self-echo tag
     playback.check(meta, audio.parent)
     from . import recent
+    t_tag = _t.time()
+    fast_pub = False
+    if (is_turn or meta.get("eou")) and os.environ.get("OMI_MEM_PUBLISH", "1") not in ("0", "false", "no"):
+        # Publish the transcript in-process before any NFS write (chunk.json fsync on /data took
+        # up to 1.1 s; post-STT stage 2.7 s + sync kick 1.7 s held "Pause my Spotify" ~4.5 s,
+        # 2026-12-20 turn 82034d8da2a844dc). The responder sees it via recent.load at once.
+        recent.put(archive, f"{audio.stem}.chunk.json",
+                   {**meta, **({"wake_stitch_pending": True} if fut is not None else {})})
+        _kick_async(archive, True)
+        fast_pub = True
     if fut is not None:
         if not fut.done() and os.environ.get("OMI_EARLY_CHUNK_JSON", "1") not in ("0", "false", "no"):
             # Publish the chunk ASR now; the stitch ASR (seconds on a long pre-roll chunk) used to
             # hold chunk.json back, so fast-intent/EOU endpointing waited for it (+3-7 s, 2026-12-07).
             # The responder treats wake_stitch_pending as "not quiet yet" for agent questions.
+            recent.put(archive, f"{audio.stem}.chunk.json", {**meta, "wake_stitch_pending": True})
             atomicio.write_json(archive / f"{audio.stem}.chunk.json", {**meta, "wake_stitch_pending": True})
             early = True
             recent.note(archive, f"{audio.stem}.chunk.json")
-            _kick(archive, is_turn or meta.get("eou"))
+            if not fast_pub:
+                _kick(archive, is_turn or meta.get("eou"))
             if os.environ.get("OMI_WAKE_STITCH_BACKGROUND", "1") not in ("0", "false", "no"):
                 # Don't hold the single worker on the stitch ASR (post=3-10 s while later turn
                 # chunks sat queued 15-25 s, 2026-12-09): finish it on its own thread.
@@ -298,7 +311,10 @@ def transcribe_chunk(audio: Path, args) -> dict:
         dest = archive / audio.name
         if not dest.exists():
             shutil.copy2(audio, dest)
+    t_copy = _t.time()
     if not deferred:  # else the wake-stitch thread writes the final chunk.json
+        if fast_pub:
+            recent.put(archive, f"{audio.stem}.chunk.json", meta)
         atomicio.write_json(archive / f"{audio.stem}.chunk.json", meta)
         recent.note(archive, f"{audio.stem}.chunk.json")
     t_done = _t.time()
@@ -309,10 +325,21 @@ def transcribe_chunk(audio: Path, args) -> dict:
             pass
     print(f"[omi] timing {audio.name}: turn={int(bool(is_turn or meta.get('eou')))} queued={queued_s:.2f}s "
           f"pre={t_stt - received_at:.2f}s stt={t_stt_end - t_stt:.2f}s post={t_done - t_stt_end:.2f}s "
-          f"chars={len(raw or '')}", file=sys.stderr)
+          f"chars={len(raw or '')} tag={t_tag - t_stt_end:.2f}s mem_pub={int(fast_pub)} "
+          f"stitch+copy={t_copy - t_tag:.2f}s write={t_done - t_copy:.2f}s", file=sys.stderr)
     if not early:
-        _kick(archive, is_turn or meta.get("eou"))
+        if fast_pub:
+            _kick_async(archive, True)  # final doc (wake_stitch) without holding the worker
+        else:
+            _kick(archive, is_turn or meta.get("eou"))
     return {"status": "transcribed"}
+
+
+def _kick_async(archive: Path, turn) -> None:
+    """responder.kick on its own thread: a check() took 1.7 s on NFS and held the single STT worker
+    (the eou chunk then sat queued 5.8 s, 2026-12-20). kick() coalesces concurrent calls."""
+    import threading
+    threading.Thread(target=_kick, args=(archive, turn), daemon=True, name="kick").start()
 
 
 def _kick(archive: Path, turn) -> None:
