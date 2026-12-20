@@ -33,14 +33,36 @@ _turn_lock = threading.Lock()
 _turn_queue: list[str] = []
 _turn_event = threading.Event()
 _last_turn = float("-inf")  # time.monotonic() of the newest turn chunk
+# Tier B: turn chunk bytes kept in memory so the turn worker sends them to ASR without re-reading
+# the file from NFS. Bounded (OMI_TURN_MEM_MAX entries); popped when the chunk is transcribed.
+_turn_mem: dict[str, bytes] = {}
+_turn_seen: set[str] = set()  # names handed to the dedicated turn worker in this process
 
 
-def note_turn(name: str) -> None:
+def note_turn(name: str, data: bytes | None = None) -> None:
     global _last_turn
     with _turn_lock:
         _turn_queue.append(name)
+        _turn_seen.add(name)
+        if len(_turn_seen) > 2000:
+            _turn_seen.clear()
+            _turn_seen.update(_turn_queue)
+        if data is not None:
+            _turn_mem[name] = data
+            while len(_turn_mem) > int(os.environ.get("OMI_TURN_MEM_MAX", "16")):
+                _turn_mem.pop(next(iter(_turn_mem)))
         _last_turn = time.monotonic()
     _turn_event.set()
+
+
+def turn_bytes(name: str) -> bytes | None:
+    """In-memory audio for a turn chunk (popped: one use)."""
+    with _turn_lock:
+        return _turn_mem.pop(name, None)
+
+
+def turn_worker_enabled() -> bool:
+    return os.environ.get("OMI_TURN_WORKER", "1") not in ("0", "false", "no")
 
 
 def turn_active() -> bool:
@@ -107,6 +129,9 @@ class Watcher:
     state: dict = field(default_factory=dict)
     _seen: dict = field(default_factory=dict)
     _turn_names: set = field(default_factory=set)
+    turn_worker: bool = False  # serve mode: dedicated thread for turn chunks (Tier B)
+    _inflight: set = field(default_factory=set)
+    _claim_lock: object = field(default_factory=threading.Lock)
 
     def __post_init__(self):
         self.folder = Path(self.folder)
@@ -197,6 +222,9 @@ class Watcher:
         for f in cands:
             if f.name in self._turn_names:
                 turn_names.add(f.name)
+        if self._worker_on():
+            # the turn worker owns turn chunks queued in this process; leftovers (pod restart) stay here
+            cands = [f for f in cands if f.name not in _turn_seen]
         for f in cands:
             if f.name not in turn_names:
                 # ambient file: voice turn chunks that arrived meanwhile go first (#96)
@@ -212,7 +240,7 @@ class Watcher:
         OMI_TURN_PAUSE_MAX_S, 15 s) so its STT never waits behind a 2.7 s ambient file."""
         deadline = None
         while True:
-            for n in _take_turns():
+            for n in ([] if self._worker_on() else _take_turns()):
                 f = self.folder / n
                 if n not in processed and f.exists():
                     self._process(f, processed)
@@ -223,12 +251,57 @@ class Watcher:
                 deadline = now + float(os.environ.get("OMI_TURN_PAUSE_MAX_S", "15"))
             if now >= deadline:
                 return
-            _turn_event.wait(min(0.25, deadline - now))
+            if self._worker_on():
+                time.sleep(min(0.25, deadline - now))
+            else:
+                _turn_event.wait(min(0.25, deadline - now))
 
-    def _process(self, f: Path, processed: list[str]) -> None:
+    def _worker_on(self) -> bool:
+        th = getattr(self, "_turn_thread", None)
+        return th is not None and th.is_alive()
+
+    def start_turn_worker(self) -> None:
+        """Turn chunks get their own thread: they no longer wait for the scan thread to finish an
+        ambient file, a 29k-entry NFS scandir or a slow responder kick (queued=3-5.6 s, 2026-12-20)."""
+        if not self.turn_worker or not turn_worker_enabled() or self._worker_on():
+            return
+        self._turn_thread = threading.Thread(target=self._turn_loop, daemon=True, name="omi-turn")
+        self._turn_thread.start()
+
+    def stop_turn_worker(self) -> None:
+        self._turn_stop = True
+        _turn_event.set()
+
+    def _turn_loop(self) -> None:
+        self._turn_stop = False
+        while not self._turn_stop:
+            _turn_event.wait(5)
+            if self._turn_stop:
+                break
+            for n in _take_turns():
+                f = self.folder / n
+                try:
+                    if f.exists():
+                        self._process(f, [], trusted=True)
+                except Exception as e:  # never kill the turn lane
+                    log(f"turn worker {n}: {type(e).__name__}: {e}")
+
+    def _process(self, f: Path, processed: list[str], trusted: bool = False) -> None:
+        with self._claim_lock:  # scan thread and turn worker: one transcription per chunk
+            if f.name in self._inflight:
+                return
+            self._inflight.add(f.name)
+        try:
+            self._process_claimed(f, processed, trusted)
+        finally:
+            with self._claim_lock:
+                self._inflight.discard(f.name)
+
+    def _process_claimed(self, f: Path, processed: list[str], trusted: bool = False) -> None:
         if f.name in self.state and self.state[f.name].get("status") in DONE:
             return
-        if not f.exists() or not self.due(f.name) or not self.ready(f):
+        # trusted: handed over by ingest.store right after its atomic rename -> complete, no settle
+        if not f.exists() or not self.due(f.name) or not (trusted or self.ready(f)):
             return
         s = self.state.get(f.name, {"attempts": 0})
         s.update(last=self.now(), size=f.stat().st_size)
@@ -262,7 +335,10 @@ class Watcher:
             except ValueError:  # not main thread
                 pass
         observer = _inotify(self.folder, wake) if not once else None
-        log(f"watching {self.folder} ({'inotify' if observer else 'polling'}, interval {interval}s)")
+        if not once:
+            self.start_turn_worker()
+        log(f"watching {self.folder} ({'inotify' if observer else 'polling'}, interval {interval}s"
+            f"{', turn worker' if self._worker_on() else ''})")
         try:
             while not stop.is_set():
                 self.scan()

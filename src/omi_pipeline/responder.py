@@ -881,15 +881,30 @@ def start_ticker(archive: Path) -> None:
         return
 
     def loop():
+        why = "tick"
         while True:
+            _kicked.clear()  # before the check: a kick landing mid-check runs one more pass (not lost)
             try:
-                _timed_check(archive, "tick")
+                _timed_check(archive, why)
                 turns.flush()
             except Exception:
                 _stats["errors"] += 1
-            _kicked.wait(_f("OMI_ANSWER_TICK_S", "1"))
-            _kicked.clear()
-    threading.Thread(target=loop, daemon=True, name="heybob-ticker").start()
+            why = "turn-chunk" if _kicked.wait(_f("OMI_ANSWER_TICK_S", "1")) else "tick"
+    global _ticker
+    _ticker = threading.Thread(target=loop, daemon=True, name="heybob-ticker")
+    _ticker.start()
+
+
+_ticker: threading.Thread | None = None
+
+
+def ticker_running() -> bool:
+    return _ticker is not None and _ticker.is_alive()
+
+
+def wake_ticker() -> None:
+    """Ask the ticker thread to run check() now (Tier B: the turn lane no longer runs it inline)."""
+    _kicked.set()
 
 
 def status() -> dict:

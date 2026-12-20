@@ -124,7 +124,7 @@ def whisper_prompt() -> str:
     return (f"{base} {('Hey Bob. ' if 'Bob' not in base else '')}{v}." if v else base).strip()
 
 
-def transcribe(path: Path, url: str | None, model: str) -> str:
+def transcribe(path: Path, url: str | None, model: str, data: bytes | None = None) -> str:
     if not url:
         raise RuntimeError("OMI_WHISPER_URL / --whisper-url is not set (no built-in default)")
     boundary = "omiboundary7f3a"
@@ -139,7 +139,7 @@ def transcribe(path: Path, url: str | None, model: str) -> str:
     for k, v in fields:
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
-                 f'Content-Type: application/octet-stream\r\n\r\n'.encode() + path.read_bytes() + b"\r\n")
+                 f'Content-Type: application/octet-stream\r\n\r\n'.encode() + (data if data else path.read_bytes()) + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
     d = _post(url, b"".join(parts), {"content-type": f"multipart/form-data; boundary={boundary}"}, 1800)
     if isinstance(d.get("segments"), list):

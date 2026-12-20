@@ -118,7 +118,7 @@ def store(intake: Path, data: bytes, ext: str, device: str, start: float, eou: b
     part.rename(final)
     if turn or eou:
         from .watcher import note_turn
-        note_turn(final.name)  # priority lane: preempt the ambient backlog between files (#96)
+        note_turn(final.name, data)  # priority lane: preempt the ambient backlog between files (#96)
     return final
 
 
@@ -336,7 +336,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(503, {"error": "OMI_TTS_URL not set"})
                 t0 = time.time()
                 try:
-                    up = speak.open_tts(item)
+                    up = speak.take_prerender(item) or speak.open_tts(item)
                 except (urllib.error.URLError, OSError) as e:
                     metrics.inc("omi_speak_tts_failures_total")
                     log(f"speak {item['id']} TTS failed: {e}")
