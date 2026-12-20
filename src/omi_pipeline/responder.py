@@ -336,7 +336,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
             _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
             return rec
     hc = haact.classify(q) if haact.enabled() else None
-    if (not hc and wake.get("endpoint_reason") in ("silence", "max", "eou", "eou_hint") and fragment(q)
+    if (not hc and wake.get("endpoint_reason") in ("silence", "max", "eou") and fragment(q)
             and os.environ.get("OMI_DROP_FRAGMENTS", "1") not in ("0", "false", "no")):
         # truncated half-sentence ("turn off the", "can you") that never finished: a whole agent turn
         # on it is slow and useless; ask once to repeat instead
@@ -509,8 +509,6 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
     eou_at = _eou_arrived(w, chunks)
     if eou_at is not None and now - eou_at >= _f("OMI_WAKE_EOU_MAX_WAIT_S", "1.5"):
         return "eou"  # phone VAD ended the speech: messy/unfinished-looking text can't stall it
-    if eou_at is None and _eou_hint_ready(w, chunks, now):
-        return "eou_hint"
     if w.get("question_complete"):
         return w.get("endpoint_reason") or "silence"
     cap = _f("OMI_WAKE_MAX_S", "10")
@@ -536,38 +534,6 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
     return "silence" if now - arrived > endpoint_wait(shape_) else None
 
 
-def _eou_hint(w: dict, chunks: list[dict]) -> dict | None:
-    dev = w.get("device") or next((c.get("device") for c in chunks if c["end"] >= w["detected_at"]), None)
-    if not dev:
-        return None
-    return recent.eou_hint(dev, w["detected_at"] - 1)
-
-
-def _eou_hint_ready(w: dict, chunks: list[dict], now: float) -> bool:
-    """2026-12-20 (turn 82034d8da2a844dc): the phone's VAD eou chunk *arrived* at +8 s but sat in
-    the STT queue, so eou_seen stayed false and the turn waited on server timers. ingest.store()
-    records the eou arrival in-process (recent.eou_hint): once every turn chunk stored before it is
-    transcribed, nothing is mid-ASR, the eou chunk itself is tiny (no words left in it) and the
-    question doesn't look cut off, endpoint after a short grace (OMI_EOU_HINT_GRACE_S, 0.3 s).
-    Unfinished/dangling questions keep the normal quiet/unfinished timers."""
-    if os.environ.get("OMI_EOU_HINT", "1").lower() in ("0", "false", "no", "off"):
-        return False
-    if w.get("_pending"):
-        return False
-    h = _eou_hint(w, chunks)
-    if not h or now - h["at"] < _f("OMI_EOU_HINT_GRACE_S", "0.3"):
-        return False
-    have = {c.get("name") for c in chunks}
-    if any(s not in have for s in h.get("before", [])):
-        return False  # an earlier turn chunk isn't transcribed yet
-    if h["name"] not in have and h.get("bytes", 0) > int(_f("OMI_EOU_HINT_MAX_BYTES", "4000")):
-        return False  # the eou chunk may still hold words: wait for its transcript
-    q = str(w.get("question") or "")
-    if w.get("unfinished") or dangling(q) or question_shape(w) == "unfinished":
-        return False
-    return True
-
-
 def _eou_arrived(w: dict, chunks: list[dict]) -> float | None:
     """When the phone's end_of_utterance chunk of this turn arrived (None if not yet)."""
     ts = [max(float(c.get("received_at") or c["end"]), c["end"]) for c in chunks
@@ -585,12 +551,6 @@ def endpoint_debug(w: dict, chunks: list[dict], now: float) -> dict:
          "since_detect_s": round(now - w["detected_at"], 2),
          "stitch_pending": any(c.get("wake_stitch_pending") for c in cs),
          "eou_seen": eou_at is not None, "pending_asr": bool(w.get("_pending"))}
-    try:
-        h = _eou_hint(w, chunks)
-    except Exception:  # noqa: BLE001
-        h = None
-    if h:
-        d["eou_hint_s"] = round(now - h["at"], 2)
     if eou_at is not None:
         d["since_eou_s"] = round(now - eou_at, 2)
     if newest is not None:

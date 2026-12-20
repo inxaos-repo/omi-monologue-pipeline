@@ -135,116 +135,26 @@ def has_wake(text: str) -> bool:
     return bool(WAKE_RE.search(text or ""))
 
 
-# In-process chunk.json cache (2026-12-20, turn 82034d8da2a844dc): /data is NFS and an fsync'd
-# chunk.json write took up to 1.1 s; check() re-read + stat'd every chunk.json in the window each
-# tick (slow checks 1.7-7.5 s). The watcher now put()s each doc here *before* the NFS write, so the
-# responder can endpoint on a fresh transcript at once; disk reads are cached by (mtime_ns, size).
-_MEM_LOCK = __import__("threading").Lock()
-_MEM: dict[str, tuple[float, dict]] = {}          # path -> (put wall time, doc)
-_DISK: dict[str, tuple[tuple[int, int], dict, float]] = {}  # path -> (sig, doc, mtime)
-
-
-def _mem_ttl() -> float:
-    return float(os.environ.get("OMI_RECENT_MEM_TTL_S", "300"))
-
-
-def put(archive: Path, name: str, doc: dict, at: float | None = None) -> None:
-    """Publish a chunk doc (`name` = '<stem>.chunk.json') to load() before/while it hits disk."""
-    now = time.time()
-    with _MEM_LOCK:
-        _MEM[str(Path(archive) / name)] = (at if at is not None else now, dict(doc))
-        if len(_MEM) > 512:
-            ttl = _mem_ttl()
-            for k in [k for k, (t, _) in _MEM.items() if now - t > ttl]:
-                _MEM.pop(k, None)
-    note(archive, name)
-
-
-# Phone VAD end-of-utterance hints, recorded by ingest.store() when the eou chunk *arrives* (the
-# watcher may transcribe it seconds later behind the command chunk): device -> list of
-# {name, at, bytes}. Also every stored chunk per device, to know what is still untranscribed.
-_HINTS: dict[str, list[dict]] = {}
-_STORED: dict[str, list[tuple[float, str]]] = {}
-
-
-def note_stored(device: str, name: str, nbytes: int, eou: bool, at: float | None = None) -> None:
-    at = time.time() if at is None else at
-    stem = name.rsplit(".", 1)[0]
-    with _MEM_LOCK:
-        st = _STORED.setdefault(device, [])
-        st.append((at, stem))
-        del st[:-64]
-        if eou:
-            h = _HINTS.setdefault(device, [])
-            h.append({"name": stem, "at": at, "bytes": nbytes})
-            del h[:-16]
-
-
-def eou_hint(device: str, since: float) -> dict | None:
-    """Newest phone eou hint for `device` that arrived at/after `since`, with `before`: stems of
-    chunks stored up to that hint (from `since` - 30 s) so the caller can check they're transcribed."""
-    with _MEM_LOCK:
-        hs = [h for h in _HINTS.get(device, []) if h["at"] >= since]
-        if not hs:
-            return None
-        h = dict(hs[-1])
-        h["before"] = [s for t, s in _STORED.get(device, []) if since - 30 <= t <= h["at"] and s != h["name"]]
-        return h
-
-
-def _read_doc(f: Path) -> tuple[dict, float] | None:
-    key = str(f)
-    with _MEM_LOCK:
-        hit = _MEM.get(key)
-    if hit is not None and time.time() - hit[0] <= _mem_ttl():
-        return hit[1], hit[0]
-    try:
-        st = f.stat()
-    except OSError:
-        return None
-    sig = (st.st_mtime_ns, st.st_size)
-    c = _DISK.get(key)
-    if c is not None and c[0] == sig:
-        return c[1], c[2]
-    try:
-        d = json.loads(f.read_text())
-    except (OSError, ValueError):
-        return None
-    _DISK[key] = (sig, d, st.st_mtime)
-    if len(_DISK) > 4096:
-        _DISK.clear()
-    return d, st.st_mtime
-
-
 def load(archive: Path, since: float, until: float, device: str | None = None) -> list[dict]:
     lo = dt.datetime.fromtimestamp(since - 120).strftime("%Y%m%d-%H%M%S")
     out = []
     ents, keys, _ = _chunk_index(Path(archive))
-    todo = [(dev, n) for _ts, dev, n in ents[bisect.bisect_left(keys, lo):]]
-    seen = {n for _, n in todo}
-    pre = str(Path(archive)) + os.sep
-    with _MEM_LOCK:
-        extra = [k[len(pre):] for k in _MEM if k.startswith(pre) and k[len(pre):] not in seen]
-    for n in extra:  # put() before the names() cache was primed/refreshed
-        mm = _NAME.match(n)
-        if mm and mm.group("ts") >= lo:
-            todo.append((mm.group("dev"), n))
-    for dev, n in todo:
+    for _ts, dev, n in ents[bisect.bisect_left(keys, lo):]:
         if device and dev != device:
             continue
         f = Path(archive) / n
         m = {"dev": dev}
-        r = _read_doc(f)
-        if r is None:
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
             continue
-        d, tat = r
         if d.get("end", d.get("start", 0)) < since or d.get("start", 0) > until:
             continue
         out.append({"name": f.name[: -len(".chunk.json")], "device": d.get("device", m["dev"]),
                     "start": d["start"], "end": d.get("end", d["start"]),
                     "speaker": d.get("speaker", "unlabeled"),
                     "bob_playback": bool(d.get("bob_playback")),
-                    "text": (d.get("transcript") or "").strip(), "transcribed_at": tat,
+                    "text": (d.get("transcript") or "").strip(), "transcribed_at": f.stat().st_mtime,
                     "music": d.get("music"), "wake_stitch": d.get("wake_stitch"),
                     "received_at": d.get("received_at"), "eou": bool(d.get("eou")), "turn": bool(d.get("turn")),
                     "wake_stitch_pending": bool(d.get("wake_stitch_pending")),

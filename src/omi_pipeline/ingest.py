@@ -116,12 +116,6 @@ def store(intake: Path, data: bytes, ext: str, device: str, start: float, eou: b
     if turn or eou:  # wake-turn audio: watcher transcribes it ahead of ambient backlog (TURN_SUFFIX)
         final.with_name(final.name + TURN_SUFFIX).write_text(json.dumps(turn_meta) if turn_meta else "1")
     part.rename(final)
-    try:  # in-process eou hint: the responder may endpoint before the eou chunk is transcribed
-        from . import recent
-        if turn or eou:
-            recent.note_stored(device, final.name, len(data), eou)
-    except Exception:  # noqa: BLE001
-        pass
     if turn or eou:
         from .watcher import note_turn
         note_turn(final.name)  # priority lane: preempt the ambient backlog between files (#96)
