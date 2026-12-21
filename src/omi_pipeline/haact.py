@@ -31,7 +31,9 @@ from . import hawire
 _lock = threading.Lock()
 _bob_ctx: "OrderedDict[str, dict]" = OrderedDict()   # context_id -> meta (also feeds halisten dedupe)
 _logged: "OrderedDict[str, float]" = OrderedDict()   # context ids already written
-_states_cache: dict = {"t": 0.0, "states": []}
+_states_cache: dict = {"t": 0.0, "states": [], "live": False}
+_states_idx: dict[str, int] = {}
+_st_lock = threading.Lock()
 _retain_q: list[dict] = []
 MAX_IDS = 5000
 
@@ -206,13 +208,65 @@ def configured() -> bool:
     return bool(os.environ.get("OMI_HASS_URL") and os.environ.get("OMI_HASS_TOKEN"))
 
 
+def _live_max() -> float:
+    try:
+        return float(os.environ.get("OMI_HA_STATES_LIVE_S", "900"))
+    except ValueError:
+        return 900.0
+
+
 def states(max_age: float = 20.0) -> list[dict]:
-    if time.time() - _states_cache["t"] < max_age and _states_cache["states"]:
+    """All HA states. While the halisten websocket mirror is live (Tier C #5) the cache is kept current
+    from state_changed events, so this returns instantly (full resync every OMI_HA_STATES_LIVE_S);
+    otherwise it is a plain max_age cache over GET /api/states (max_age=0 -> always fresh)."""
+    age = time.time() - _states_cache["t"]
+    if _states_cache["states"] and (age < max_age or (_states_cache["live"] and age < _live_max())):
         return _states_cache["states"]
     from .media import _ha
     st = _ha("GET", "/api/states") or []
-    _states_cache.update(t=time.time(), states=st)
+    with _st_lock:
+        _states_cache.update(t=time.time(), states=st)
+        _states_idx.clear()
+        _states_idx.update({x.get("entity_id"): i for i, x in enumerate(st) if isinstance(x, dict)})
     return st
+
+
+def set_live(on: bool) -> None:
+    """halisten: the state_changed subscription is (dis)connected. Going live forces one resync."""
+    with _st_lock:
+        if on and not _states_cache["live"]:
+            _states_cache["t"] = 0.0
+        _states_cache["live"] = bool(on)
+
+
+def apply_state_event(data: dict) -> None:
+    """Patch the cached state list from a state_changed event (no-op until a full fetch happened)."""
+    eid, ns = data.get("entity_id"), data.get("new_state")
+    if not eid or not _states_cache["states"]:
+        return
+    with _st_lock:
+        st, i = _states_cache["states"], _states_idx.get(eid)
+        if ns is None:
+            if i is not None:
+                st = [x for x in st if x.get("entity_id") != eid]
+                _states_cache["states"] = st
+                _states_idx.clear()
+                _states_idx.update({x.get("entity_id"): j for j, x in enumerate(st)})
+        elif i is not None and i < len(st):
+            st[i] = ns
+        else:
+            _states_idx[eid] = len(st)
+            st.append(ns)
+
+
+def state_of(entity_id: str) -> dict | None:
+    """One entity's state: from the live mirror when available, else GET /api/states/<id>."""
+    if _states_cache["live"] and _states_cache["states"] and time.time() - _states_cache["t"] < _live_max():
+        i = _states_idx.get(entity_id)
+        if i is not None and i < len(_states_cache["states"]):
+            return _states_cache["states"][i]
+    from .media import _ha
+    return _ha("GET", f"/api/states/{entity_id}") or None
 
 
 def _ws_call(domain: str, service: str, data: dict, target: dict | None) -> dict:
@@ -274,7 +328,8 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
             with _lock:
                 _remember(_bob_ctx, cid, {"source": src, "path": path, "agent": agent, "turn_id": turn_id,
                                           "device": device, "session_key": session_key})
-        _states_cache["t"] = 0.0
+        if not _states_cache["live"]:
+            _states_cache["t"] = 0.0  # live mirror: state_changed events patch the cache instead
         resp = ctx.get("response") if isinstance(ctx, dict) else None
         write({**base, "result": "ok", "context_id": cid, "parent_id": c.get("parent_id"), "ha_user_id": c.get("user_id")})
         return {"ok": True, "context_id": cid, "result": "ok", **({"response": resp} if resp is not None else {})}
@@ -720,7 +775,8 @@ def reset() -> None:  # tests
         _bob_ctx.clear()
         _logged.clear()
         _retain_q.clear()
-    _states_cache.update(t=0.0, states=[])
+    _states_cache.update(t=0.0, states=[], live=False)
+    _states_idx.clear()
     _meta_cache.update(t=0.0, meta={})
 
 

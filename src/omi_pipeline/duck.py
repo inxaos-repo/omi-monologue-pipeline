@@ -46,9 +46,9 @@ def _log(m: str) -> None:
 def _get(entity: str) -> dict | None:
     if _getter:
         return _getter(entity)
-    from . import media
+    from . import haact
     try:
-        return media._ha("GET", f"/api/states/{entity}") or None
+        return haact.state_of(entity)  # live websocket mirror, else one REST GET
     except Exception:
         return None
 

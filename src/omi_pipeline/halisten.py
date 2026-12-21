@@ -108,6 +108,7 @@ def _session(cl: Classifier) -> None:
         for et in ("call_service", "automation_triggered", "state_changed"):
             ws.subscribe(et)
         _status["connected"] = True
+        haact.set_live(True)
         log(f"subscribed (HA {ws.ha_version}, token user {_status['token_user']})")
         ws.sock.settimeout(None)
         while True:
@@ -115,7 +116,13 @@ def _session(cl: Classifier) -> None:
             if m.get("type") != "event":
                 continue
             _status["events"] += 1
-            rec = cl.on_event(m.get("event") or {})
+            ev = m.get("event") or {}
+            if ev.get("event_type") == "state_changed":
+                try:
+                    haact.apply_state_event(ev.get("data") or {})
+                except Exception:
+                    pass
+            rec = cl.on_event(ev)
             if rec and rec.get("context_id") and not ledger.admit(
                     "ha-event", rec.get("device"), f"{rec.get('domain')}.{rec.get('service')}",
                     key=f"ha:{rec['context_id']}", intent=f"{rec.get('domain')}.{rec.get('service')}")["act"]:
@@ -132,6 +139,7 @@ def _run() -> None:
         try:
             _session(cl)
         except Exception as e:
+            haact.set_live(False)
             _status.update(connected=False, last_error=f"{type(e).__name__}: {e}"[:200])
             _status["errors"] += 1
             log(f"disconnected: {_status['last_error']}")

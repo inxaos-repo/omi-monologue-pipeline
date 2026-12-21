@@ -200,7 +200,8 @@ def now_playing(entity: str) -> tuple[str | None, str | None]:
     try:
         if not entity or not os.environ.get("OMI_HASS_URL") or not os.environ.get("OMI_HASS_TOKEN"):
             return None, None
-        st = _ha("GET", f"/api/states/{entity}") or {}
+        from . import haact
+        st = haact.state_of(entity) or {}
         return st.get("state"), track(st)
     except Exception:
         return None, None
@@ -211,7 +212,8 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
     try:
         if not os.environ.get("OMI_HASS_URL") or not os.environ.get("OMI_HASS_TOKEN"):
             return {"ok": False, "error": "no HA config", "spoken": "Media control isn't set up."}
-        player = resolve(_ha("GET", "/api/states") or [], cmd["cmd"])
+        from . import haact
+        player = resolve(haact.states(max_age=0) or [], cmd["cmd"])  # live mirror, else a fresh fetch
         if not player:
             return {"ok": False, "error": "no active player", "spoken": "Nothing's playing."}
         if cmd["cmd"] == "play" and player.get("state") == "playing":  # ledger: already true -> no-op
