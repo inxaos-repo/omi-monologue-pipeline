@@ -269,13 +269,85 @@ def state_of(entity_id: str) -> dict | None:
     return _ha("GET", f"/api/states/{entity_id}") or None
 
 
+_ws: dict = {"c": None, "t": 0.0}
+_ws_lock = threading.Lock()
+
+
+def _ws_conn(t: float):
+    """Tier C #8: one persistent websocket for Bob's service calls (saves connect+auth per call).
+    A socket idle > 30 s gets a 1.5 s ping first so a dead connection is replaced before the call is sent
+    (never retry a sent call: a timed-out skip may already have happened)."""
+    c = _ws["c"]
+    if c is not None and time.time() - _ws["t"] > 25:
+        try:
+            _ws_ping(c)
+        except (hawire.WSError, OSError):
+            c.close()
+            c = None
+    if c is None:
+        c = hawire.HAWS(timeout=t).connect()
+        _ws.update(c=c, t=time.time())
+        if not _ws.get("ka"):
+            _ws["ka"] = True
+            threading.Thread(target=_ws_keepalive, daemon=True, name="ha-ws-keepalive").start()
+    return c
+
+
+def _ws_keepalive() -> None:
+    """Answer HA's heartbeat (it drops a client that doesn't pong within ~55 s) so the socket stays warm."""
+    while True:
+        time.sleep(20)
+        with _ws_lock:
+            c = _ws["c"]
+            if c is None or time.time() - _ws["t"] < 20:
+                continue
+            try:
+                _ws_ping(c)
+                _ws["t"] = time.time()
+            except (hawire.WSError, OSError):
+                _ws_drop()
+
+
+def _ws_ping(c) -> None:
+    c._id += 1
+    mid = c._id
+    c.send({"id": mid, "type": "ping"})
+    c.sock.settimeout(1.5)
+    while True:
+        m = c.recv()
+        if m.get("id") == mid and m.get("type") == "pong":
+            return
+
+
+def _ws_drop() -> None:
+    c, _ws["c"] = _ws["c"], None
+    if c is not None:
+        c.close()
+
+
 def _ws_call(domain: str, service: str, data: dict, target: dict | None) -> dict:
     t = float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
-    with hawire.HAWS(timeout=t) as ws:
-        msg = {"type": "call_service", "domain": domain, "service": service, "service_data": data or {}}
-        if target:
-            msg["target"] = target
-        return ws.command(msg, timeout=t) or {}
+    msg = {"type": "call_service", "domain": domain, "service": service, "service_data": data or {}}
+    if target:
+        msg["target"] = target
+    if os.environ.get("OMI_HA_WS_PERSIST", "1").strip().lower() in ("0", "false", "no", "off"):
+        with hawire.HAWS(timeout=t) as ws:
+            return ws.command(msg, timeout=t) or {}
+    with _ws_lock:
+        try:
+            c = _ws_conn(t)
+            out = c.command(msg, timeout=t) or {}
+            _ws["t"] = time.time()
+            return out
+        except OSError:
+            _ws_drop()
+            raise
+        except hawire.WSError as e:
+            if "server closed" in str(e):
+                _ws_drop()
+            else:
+                _ws["t"] = time.time()  # HA answered (service error): the socket is fine
+            raise
 
 
 def _rest_call(domain: str, service: str, data: dict, target: dict | None) -> dict:
@@ -775,6 +847,7 @@ def reset() -> None:  # tests
         _bob_ctx.clear()
         _logged.clear()
         _retain_q.clear()
+    _ws_drop()
     _states_cache.update(t=0.0, states=[], live=False)
     _states_idx.clear()
     _meta_cache.update(t=0.0, meta={})

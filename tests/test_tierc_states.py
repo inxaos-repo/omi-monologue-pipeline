@@ -66,3 +66,36 @@ def test_vocab_refresh_is_background(monkeypatch):
             break
         threading.Event().wait(0.02)
     assert "Loft" in providers.whisper_prompt()
+
+
+class _FakeWS:
+    made = 0
+
+    def __init__(self, timeout=5.0):
+        _FakeWS.made += 1
+        self._id = 0
+        self.closed = False
+
+    def connect(self):
+        return self
+
+    def close(self):
+        self.closed = True
+
+    def command(self, msg, timeout=None):
+        return {"context": {"id": f"c{_FakeWS.made}"}}
+
+
+def test_ws_persistent_reused(monkeypatch):
+    from omi_pipeline import hawire
+    haact.reset()
+    _FakeWS.made = 0
+    monkeypatch.setenv("OMI_HA_WS_PERSIST", "1")
+    monkeypatch.setattr(hawire, "HAWS", _FakeWS)
+    haact._ws_call("light", "turn_on", {}, {"entity_id": ["light.x"]})
+    haact._ws_call("light", "turn_off", {}, {"entity_id": ["light.x"]})
+    assert _FakeWS.made == 1
+    haact._ws_drop()
+    haact._ws_call("light", "turn_on", {}, None)
+    assert _FakeWS.made == 2
+    haact.reset()
