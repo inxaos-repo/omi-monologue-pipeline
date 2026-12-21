@@ -36,6 +36,17 @@ from pathlib import Path
 _lock = threading.Lock()
 _recent: list[dict] = []   # recent admitted events (this pod)
 _shadowed: set[str] = set()
+# Tier C #6: keep NFS off the voice hot path. Claims are checked in memory first (the file create is the
+# only synchronous NFS op, kept for cross-pod overlap); stale-claim cleanup runs in the background;
+# ledger appends are queued to a writer thread; the shared ledger file is only read for
+# OMI_LEDGER_SHARED_S (180 s) after start, when another pod may still be finishing a turn.
+_claimed: dict[str, float] = {}
+_started = time.time()
+_wq: list[dict] = []
+_wcond = threading.Condition()
+_io_lock = threading.Lock()
+_writer: threading.Thread | None = None
+_last_sweep = 0.0
 
 
 def _f(name: str, default: str) -> float:
@@ -60,9 +71,26 @@ def similar(a: str, b: str, thresh: float = 0.85) -> bool:
     return bool(a and b) and (a == b or difflib.SequenceMatcher(None, a, b).ratio() >= thresh)
 
 
+def _sweep_claims(d: Path, now: float) -> None:
+    try:
+        for f in d.iterdir():
+            if now - f.stat().st_mtime > 3600:
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def claim(key: str, now: float | None = None) -> bool:
     """Cross-pod/restart idempotency: atomically create <intake>/.voice-claims/<sha1(key)>."""
+    global _last_sweep
     now = now or time.time()
+    with _lock:
+        if key in _claimed:
+            return False
+        _claimed[key] = now
+        if len(_claimed) > 2000:
+            for k in list(_claimed)[:500]:
+                _claimed.pop(k, None)
     d = Path(os.environ.get("OMI_INTAKE_DIR", "/data/intake")) / ".voice-claims"
     try:
         d.mkdir(parents=True, exist_ok=True)
@@ -73,18 +101,18 @@ def claim(key: str, now: float | None = None) -> bool:
         return False
     except OSError:
         return True
-    try:
-        for f in d.iterdir():
-            if now - f.stat().st_mtime > 3600:
-                f.unlink(missing_ok=True)
-    except OSError:
-        pass
+    if time.time() - _last_sweep > 600:
+        _last_sweep = time.time()
+        threading.Thread(target=_sweep_claims, args=(d, now), daemon=True, name="claim-sweep").start()
     return True
 
 
 def _shared(now: float, horizon: float) -> list[dict]:
     """Recent acted events from today's ledger file (other pods) + this pod's memory."""
     rows = []
+    if time.time() - _started > _f("OMI_LEDGER_SHARED_S", "180"):
+        return [r for r in _recent if now - r["ts"] <= horizon]
+    flush()
     try:
         p = _dir() / f"ledger-{datetime.fromtimestamp(now, timezone.utc):%Y-%m-%d}.jsonl"
         if p.exists():
@@ -164,20 +192,56 @@ def shadowed(key: str) -> bool:
     return key in _shadowed
 
 
+def _append(evs: list[dict]) -> None:
+    with _io_lock:
+        try:
+            _dir().mkdir(parents=True, exist_ok=True)
+            by_day: dict = {}
+            for ev in evs:
+                day = datetime.fromtimestamp(ev["ts"], timezone.utc)
+                by_day.setdefault(f"ledger-{day:%Y-%m-%d}.jsonl", []).append(json.dumps(ev) + "\n")
+            for name, lines in by_day.items():
+                with (_dir() / name).open("a") as f:
+                    f.write("".join(lines))
+        except OSError:
+            pass
+
+
+def flush() -> None:
+    """Write any queued ledger rows now (readers of the file call this first)."""
+    with _wcond:
+        evs, _wq[:] = list(_wq), []
+    if evs:
+        _append(evs)
+
+
+def _writer_loop() -> None:
+    while True:
+        with _wcond:
+            while not _wq:
+                _wcond.wait()
+        time.sleep(0.2)  # batch bursts
+        flush()
+
+
 def _write(ev: dict) -> None:
+    global _writer
     with _lock:
         _recent.append(ev)
         del _recent[:-500]
-    try:
-        _dir().mkdir(parents=True, exist_ok=True)
-        day = datetime.fromtimestamp(ev["ts"], timezone.utc)
-        with (_dir() / f"ledger-{day:%Y-%m-%d}.jsonl").open("a") as f:
-            f.write(json.dumps(ev) + "\n")
-    except OSError:
-        pass
+    if os.environ.get("OMI_LEDGER_ASYNC", "1").strip().lower() in ("0", "false", "no", "off"):
+        _append([ev])
+        return
+    with _wcond:
+        _wq.append(ev)
+        if _writer is None or not _writer.is_alive():
+            _writer = threading.Thread(target=_writer_loop, daemon=True, name="ledger-writer")
+            _writer.start()
+        _wcond.notify()
 
 
 def recent(limit: int = 50) -> list[dict]:
+    flush()
     files = sorted(_dir().glob("ledger-*.jsonl")) if _dir().is_dir() else []
     rows: list[dict] = []
     for f in reversed(files):
@@ -203,7 +267,11 @@ def prune(now: float | None = None) -> list[str]:
 
 
 def reset() -> None:  # tests
+    global _started
+    flush()
+    _started = time.time()
     with _lock:
+        _claimed.clear()
         _recent.clear()
         _shadowed.clear()
     _reset_dictation()

@@ -48,3 +48,19 @@ def test_already_playing_is_noop(monkeypatch):
     assert r["already"] and r["ok"] and calls == [("GET", "/api/states")]
     ev = ledger.already_done({"event_id": "e1"}, r["already"])
     assert ev["reason"] == "already-done" and ev["ref"] == "e1"
+
+
+def test_async_writer_and_claim_memory(monkeypatch, tmp_path):
+    monkeypatch.setenv("OMI_LEDGER_ASYNC", "1")
+    a = ledger.admit("omi-wake", "p", "pause the music", key="ka", ts=5000.0)
+    assert [e["event_id"] for e in ledger.recent(5)] == [a["event_id"]]  # recent() flushes the queue
+    assert list((tmp_path / "tel").glob("ledger-*.jsonl"))
+    assert not ledger.claim("ka")  # in-memory fast reject
+
+
+def test_shared_file_only_read_after_start(monkeypatch):
+    a = ledger.admit("omi-wake", "pendant", "skip this track", key="s1", ts=1000.0)
+    ledger.reset()
+    monkeypatch.setenv("OMI_LEDGER_SHARED_S", "0")  # long-running pod: memory only
+    b = ledger.admit("omi-wake", "phone", "skip this track", key="s2", ts=1003.0)
+    assert a["act"] and b["act"]
