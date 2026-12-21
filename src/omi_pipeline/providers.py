@@ -96,6 +96,24 @@ def get_llm(name: str, model: str | None = None):
 _VOCAB: dict = {"t": 0.0, "v": ""}
 
 
+def _refresh_vocab() -> None:
+    try:
+        from . import haact
+        st = haact.states() if haact.enabled() else []
+        names = []
+        for x in st:
+            if x.get("entity_id", "").split(".")[0] in ("light", "switch", "media_player", "scene"):
+                n = str((x.get("attributes") or {}).get("friendly_name") or "").strip()
+                if n and len(n) <= 30 and n not in names:
+                    names.append(n)
+            a = str(x.get("_area") or "").strip()
+            if a and a not in names:
+                names.insert(0, a)
+        _VOCAB["v"] = ", ".join(names)[:400].rsplit(",", 1)[0] if names else ""
+    except Exception:
+        pass
+
+
 def whisper_prompt() -> str:
     """OMI_WHISPER_PROMPT plus (OMI_WHISPER_VOCAB_AUTO=1, default) Home Assistant area and light/switch/
     media_player names, refreshed every 10 min, capped at ~400 chars (whisper keeps ~224 prompt tokens)."""
@@ -105,21 +123,11 @@ def whisper_prompt() -> str:
     import time
     if time.time() - _VOCAB["t"] > 600:
         _VOCAB["t"] = time.time()
-        try:
-            from . import haact
-            st = haact.states() if haact.enabled() else []
-            names = []
-            for x in st:
-                if x.get("entity_id", "").split(".")[0] in ("light", "switch", "media_player", "scene"):
-                    n = str((x.get("attributes") or {}).get("friendly_name") or "").strip()
-                    if n and len(n) <= 30 and n not in names:
-                        names.append(n)
-                a = str(x.get("_area") or "").strip()
-                if a and a not in names:
-                    names.insert(0, a)
-            _VOCAB["v"] = ", ".join(names)[:400].rsplit(",", 1)[0] if names else ""
-        except Exception:
-            pass
+        if os.environ.get("OMI_VOCAB_ASYNC", "1").strip().lower() in ("0", "false", "no", "off"):
+            _refresh_vocab()
+        else:  # Tier C #7: never make a transcription wait on the HA states fetch
+            import threading
+            threading.Thread(target=_refresh_vocab, daemon=True, name="vocab-refresh").start()
     v = _VOCAB["v"]
     return (f"{base} {('Hey Bob. ' if 'Bob' not in base else '')}{v}." if v else base).strip()
 
