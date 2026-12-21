@@ -49,3 +49,20 @@ def test_going_live_forces_resync(monkeypatch):
     haact.set_live(True)
     haact.states()
     assert calls == ["/api/states", "/api/states"]
+
+
+def test_vocab_refresh_is_background(monkeypatch):
+    import threading
+    from omi_pipeline import providers
+    gate = threading.Event()
+    monkeypatch.setenv("OMI_VOCAB_ASYNC", "1")
+    monkeypatch.setenv("OMI_WHISPER_VOCAB_AUTO", "1")
+    monkeypatch.setattr(providers, "_refresh_vocab", lambda: (gate.wait(5), providers._VOCAB.update(v="Loft")))
+    providers._VOCAB.update(t=0.0, v="")
+    assert providers.whisper_prompt() == ""  # returned without waiting for HA
+    gate.set()
+    for _ in range(50):
+        if providers._VOCAB["v"]:
+            break
+        threading.Event().wait(0.02)
+    assert "Loft" in providers.whisper_prompt()
