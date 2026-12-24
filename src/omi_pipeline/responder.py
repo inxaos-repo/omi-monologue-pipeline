@@ -836,7 +836,8 @@ _CONTINUES = re.compile(
 
 def _media(q: str) -> dict | None:
     """A media command, unless the sentence was cut off: "Resume my music on the..." is not "resume" (2026-12-24)."""
-    cut = dangling(q) and not re.search(r"\b(?:up|down|percent)\W*$", q or "", re.I)
+    whole = re.search(r"\b(?:up|down|percent|volume)\W*$|^\W*play on[.!]?$", (q or "").strip(), re.I)  # "lower the volume", "play on"
+    cut = dangling(q) and not whole
     return media.classify(q) if media.enabled() and not cut else None
 
 
@@ -846,7 +847,7 @@ _first: dict[str, dict] = {}  # device -> the quick command just run, for "... a
 
 def _second_part(device: str, base: str, w: dict, now: float) -> dict | None:
     """A quick command runs at once; what follows it with "and ..." comes in later pieces and runs as a turn of its own. Song lyrics can
-    follow too, so while music plays on only another quick command counts."""
+    follow too, and speech that was not for Bob, so only another quick command for music or lights counts."""
     f = _first.get(device)
     if not f or f["base"] != base or f["used"] or now - f["at"] > _f("OMI_AND_WINDOW_S", "15"):
         return None
@@ -860,7 +861,7 @@ def _second_part(device: str, base: str, w: dict, now: float) -> dict | None:
         return None
     rest = _AND.sub("", rest).strip()
     w2 = {**w, "question": rest, "parts": [rest], "unfinished": recent.unfinished(rest), "_key": f"{base}:and"}
-    return w2 if f["quiet"] or fast_intent(w2) else None
+    return w2 if (fast_intent(w2) or {}).get("kind") in ("media", "music_move", "ha") else None
 
 
 def early_intent_enabled() -> bool:
@@ -998,8 +999,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 continue
             _done[k] = now
             if fi and fi["kind"] in ("media", "music_move", "ha") and not k.endswith(":and"):
-                _first[d] = {"base": w.get("_key") or _key(d, w), "q": fi["question"], "at": now, "used": False,
-                             "quiet": fi["kind"] != "media" or fi["cmd"].get("cmd") in ("pause", "stop")}
+                _first[d] = {"base": w.get("_key") or _key(d, w), "q": fi["question"], "at": now, "used": False}
             elif k.endswith(":and") and d in _first:
                 _first[d]["used"] = True
             ev = ledger.admit("omi-wake-followup" if w.get("followup") else "omi-wake", d, str(w.get("question") or ""), key=k, ts=now)

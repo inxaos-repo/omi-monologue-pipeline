@@ -82,6 +82,7 @@ def test_musicmove_execute_loft_volume_after_play(monkeypatch):
             st["state"], st["attributes"]["volume_level"] = "playing", 0.9  # Spotify resets it
         if s == "volume_set":
             assert data == {"volume_level": 0.5}  # as it was, not the usual 0.7125
+            st["attributes"]["volume_level"] = 0.5
         return {"context": {"id": "c"}}
     r = musicmove.execute(musicmove.classify("move the music to the loft"), caller=caller,
                           get_state=lambda e: st, sleep=lambda s: None)

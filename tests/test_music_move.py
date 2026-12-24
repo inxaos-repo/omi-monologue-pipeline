@@ -25,7 +25,7 @@ class House:
         self.calls, self.fail, self.dead, self.loud, self.keeps = [], {}, set(), {}, False
 
     def get(self, e):
-        return {"entity_id": e, **self.s[e]} if e in self.s else None
+        return {"entity_id": e, "state": self.s[e]["state"], "attributes": dict(self.s[e]["attributes"])} if e in self.s else None
 
     def all(self, **k):
         return [self.get(e) for e in self.s]
@@ -166,7 +166,7 @@ def test_the_same_request_twice_starts_once(house):
 def test_spotify_that_switches_but_does_not_play_is_not_moved(house):
     house.dead = {SP}
     r = house.run("move the music to the loft")
-    assert not r["ok"] and "isn't playing" in r["spoken"]
+    assert not r["ok"] and r["spoken"] == "Spotify wouldn't start in the loft. Say play, or start it in the app."
 
 
 # --- loudness
@@ -192,6 +192,87 @@ def test_a_group_is_not_louder_than_before(house):
     assert (house.s[K1]["attributes"]["volume_level"], house.s[K2]["attributes"]["volume_level"]) == (0.63, 0.3)
 
 
+def test_the_loud_moment_of_1532_does_not_happen(house):
+    """Receiver at 50, Spotify brought it to 76, and it stayed there until the check 4 s later."""
+    # 0.76 comes with the play call, again 1.5 s later, and once more in the last wait
+    house.s[RX]["attributes"]["volume_level"] = 0.5; house.loud = {RX: 0.76}
+    clock, seen = [0.0], []
+
+    def sleep(s):
+        lvl = house.s[RX]["attributes"]["volume_level"]
+        if house.did("media_play"):
+            seen.append((lvl, s))
+            clock[0] += s
+            if clock[0] in (1.5, 3.0):
+                house.s[RX]["attributes"]["volume_level"] = 0.76
+    r = musicmove.execute(go("move the music to the loft"), device="omi-phone", get_state=house.get, sleep=sleep)
+    assert r["ok"] and house.s[RX]["attributes"]["volume_level"] == 0.5
+    assert all(s <= 0.5 for _, s in seen) and all(lvl == 0.5 for lvl, _ in seen)  # looked at least twice a second, and put right each time
+    i = [c[1] for c in house.calls].index("media_play")
+    assert house.calls[i + 1] == (RX, "volume_set", {"volume_level": 0.5})  # the very next call
+
+
+def test_the_looks_only_lower_and_the_one_step_up_comes_once(house):
+    house.s[RX]["attributes"]["volume_level"] = 0.6; house.loud = {RX: 0.2}
+    assert house.run("move the music to the loft")["ok"]
+    assert [d["volume_level"] for _, s, d in house.calls if s == "volume_set"] == [0.3]
+
+
+# --- a start that fails must not leave silence
+def test_the_old_place_plays_again_after_a_failed_start(house):
+    house.s[SP]["state"] = "playing"; house.dead = {DOWN}
+    inner = house.call
+
+    def call(domain, svc, data, target):  # Music Assistant takes Spotify away, then does not start
+        r = inner(domain, svc, data, target)
+        if svc == "play_media":
+            house.s[SP]["state"] = "idle"; house.s[SP]["attributes"]["source"] = None
+        return r
+    r = house.run("move the music to downstairs", caller=call)
+    assert not r["ok"] and r["spoken"].endswith("It's playing where it was again.") and house.s[SP]["state"] == "playing"
+    assert house.did("select_source", "media_play", "media_stop") == [(DOWN, "media_stop"), (SP, "select_source"), (SP, "media_play")]
+    assert house.s[SP]["attributes"]["source"] == "Pixel"
+
+
+def test_or_says_that_the_music_has_stopped(house):
+    house.s[SP]["state"] = "playing"; house.dead = {DOWN, SP}
+    r = house.run("move the music to the loft")
+    assert not r["ok"] and r["spoken"] == "Spotify wouldn't start in the loft. The music has stopped." and house.did("media_play") == [(SP, "media_play")] * 2  # one for the move, one try back
+    house.s[SP]["state"] = "paused"; house.s[SP]["attributes"]["source"] = "Pixel"  # nothing was playing: nothing to bring back
+    assert "stopped" not in house.run("move the music to downstairs")["spoken"]
+
+
+@pytest.mark.parametrize("dead,says", [({DOWN}, "It's playing where it was again."), ({DOWN, LOFT}, "The music has stopped.")])
+def test_a_queue_that_does_not_arrive_goes_back(house, dead, says):
+    house.s[LOFT]["state"] = "playing"; house.s[SP]["state"] = "playing"; house.s[SP]["attributes"]["source"] = FEED; house.dead = dead
+    house.s[RX]["attributes"]["volume_level"] = 0.5; inner = house.call
+
+    def call(domain, svc, data, target):
+        r = inner(domain, svc, data, target)
+        if svc == "transfer_queue":
+            house.s[LOFT]["state"] = "idle"
+        if svc == "media_play":
+            house.s[RX]["attributes"]["volume_level"] = 0.8
+        return r
+    r = house.run("move the music to downstairs", caller=call)
+    assert not r["ok"] and r["spoken"].endswith(says) and house.did("media_play") == [(LOFT, "media_play")] and house.s[RX]["attributes"]["volume_level"] == 0.5
+
+
+def test_a_queue_still_playing_is_left_alone(house):
+    house.s[LOFT]["state"] = "playing"; house.s[SP]["state"] = "playing"; house.s[SP]["attributes"]["source"] = FEED; house.fail = {"transfer_queue"}
+    assert house.run("move the music to downstairs")["spoken"].endswith("It's still playing where it was.") and house.did("media_play") == []
+
+
+# --- a house speaker before it has the shared agent
+@pytest.mark.parametrize("queue", [False, True])
+def test_a_refused_way_gives_the_real_reason(house, monkeypatch, queue):
+    monkeypatch.setenv("OMI_ROOM_SPEAKERS", '{"pinevoice": {"satellite": "assist_satellite.p", "name": "Loft"}}'); monkeypatch.setenv("OMI_ONE_BRAIN", "")
+    if queue:
+        house.s[LOFT]["state"] = "playing"; house.s[SP]["state"] = "idle"
+    r = musicmove.execute(go("move the music to downstairs"), device="pinevoice", get_state=house.get, sleep=lambda s: None)
+    assert not r["ok"] and r["gated"] and "needs your OK" in r["spoken"] and "Spotify" not in r["spoken"] and house.calls == []
+
+
 # --- 2. the cut-off repeat, and Spotify without a device
 def ch(n, start, end, text, **k):
     return {"name": n, "device": "omi-phone", "start": start, "end": end, "text": text, "speaker": "unlabeled", "bob_playback": False, "music": None, "wake_stitch": None, "received_at": end + 0.1,
@@ -211,7 +292,9 @@ def test_a_cut_off_sentence_is_no_command(house, monkeypatch):
     monkeypatch.setattr(responder, "_say", lambda d, t, s: said.append(t)); monkeypatch.setattr(responder, "_tg", lambda *a, **k: False)
     responder.handle("omi-phone", {"question": "Resume my music on the...", "chunk": None, "detected_at": time.time(), "context": "", "endpoint_reason": "silence"}, None)
     assert house.calls == [] and said == ["Sorry, I missed the end of that."]
-    for q in ("Turn it up.", "Turn the volume down.", "Skip.", "Go back.", "Set the volume to 40 percent.", "Pause my music."):
+    for q in ("Turn the volume down...", "Play on...", "Play on the", "Turn up the", "Lower the..."):
+        assert responder._media(q) is None or q == "Turn the volume down...", q
+    for q in ("Turn it up.", "Turn down the volume.", "Turn up the volume", "Lower the volume.", "Raise the volume.", "Play on.", "Turn the volume down.", "Skip.", "Go back.", "Set the volume to 40 percent.", "Pause my music."):
         assert responder._media(q), q
 
 
@@ -272,12 +355,20 @@ def test_lyrics_after_skip_are_not_a_second_command(hear):
         assert hear(cs[:2], W + 6.2 + i)[-1] == "Skip this song." and len(hear(cs, W + 12.2 + i)) == i + 1
 
 
-def test_a_question_after_pause_runs_and_a_late_one_does_not(hear):
-    cs = pieces("and tell me what time it is.", None)
+@pytest.mark.parametrize("first", ["Pause my music.", "Turn off the kitchen light."])
+@pytest.mark.parametrize("second,runs", [("and I will always love you", None), ("and open the garage door.", None), ("and unlock the front door", None), ("and tell me what time it is.", None), ("and be quiet", None),
+                                         ("and move it to the loft receiver.", "move it to the loft receiver."), ("and turn off the hall light.", "turn off the hall light.")])
+def test_only_a_quick_command_for_music_or_lights_may_follow(hear, monkeypatch, first, second, runs):
+    monkeypatch.setenv("OMI_HA_FAST", "1")
+    cs = pieces(second, None, first)
+    assert hear(cs[:2], W + 6.2) == [first]
+    assert hear(cs, W + 12.2) == [first] + ([runs] if runs else [])
+
+
+def test_a_late_second_half_does_not_run(hear):
+    cs = pieces()
     hear(cs[:2], W + 6.2)
     assert hear(cs, W + 25) == ["Pause my music."]
-    responder._first["omi-phone"]["at"] = W + 20
-    assert hear(cs, W + 25) == ["Pause my music.", "tell me what time it is."]
 
 
 # --- "resume" and "play music" on a speaker with its own receiver
@@ -305,3 +396,16 @@ def test_play_music_fetches_spotify_but_resume_goes_on_where_it_was(house, loft_
     assert loft_speaker("Resume my music.") == "Playing." and house.calls == [(SP, "media_play", {})]
     house.s[SP]["state"] = "paused"; house.s[RX]["attributes"]["volume_level"] = 0.4; house.calls.clear()
     assert "loft" in loft_speaker("Play some music.").lower() and house.did("select_source") and house.s[RX]["attributes"]["volume_level"] == 0.4
+
+
+def test_the_agents_tool_waits_long_enough(monkeypatch):
+    import importlib.machinery
+    import importlib.util
+    from pathlib import Path
+    p = str(Path(__file__).parent.parent / "mcp" / "omi-speak-mcp")
+    ld = importlib.machinery.SourceFileLoader("omi_speak_mcp_t", p)
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m)
+    seen = []
+    monkeypatch.setattr(m, "_ingest", lambda *a, timeout=15: seen.append(timeout) or {"ok": True})
+    m.ha_tool("music_move", {"target": "downstairs"})
+    assert seen == [120]

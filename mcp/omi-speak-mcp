@@ -226,7 +226,7 @@ def _ingest(method, path, body=None, timeout=15):
 def ha_tool(name, a):
     if name == "music_move":
         r = _ingest("POST", "/v1/ha/music_move", {k: a.get(k) for k in ("target", "turn_id", "device", "transcript", "dry")
-                                                 if a.get(k) is not None})
+                                                 if a.get(k) is not None}, timeout=120)  # a start that fails takes its time
         return json.dumps(r), not (r.get("ok") or r.get("dry"))
     if name == "ha_call":
         if VOICE:
