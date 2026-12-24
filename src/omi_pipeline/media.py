@@ -146,10 +146,34 @@ def _ha(method: str, path: str, body: dict | None = None):
     return json.loads(raw) if raw else None
 
 
+def is_feed(state: dict | None) -> bool:
+    """Spotify that Music Assistant only uses to fetch its own music (OMI_MUSIC_FEED: the source it shows then). It is no player: pausing
+    it stops Music Assistant's queue, and its volume is not what the room hears."""
+    src = str(((state or {}).get("attributes") or {}).get("source") or "")
+    return bool(src) and src == os.environ.get("OMI_MUSIC_FEED", "Music Assistant Playback")
+
+
+def _fed(players: list[dict], cmd: str) -> tuple[bool, dict | None]:
+    """While Spotify only feeds Music Assistant: -> (decided, the Music Assistant player that is meant). It goes by what really plays,
+    not by who asked. Not decided when two of them play (or none is known): then it is as if there were no feed."""
+    if not any(is_feed(p) and p.get("state") in ("playing", "paused") for p in players):
+        return False, None
+    ma = [p for p in players if (p.get("attributes") or {}).get("app_id") == "music_assistant"]
+    on, held = ([p for p in ma if p.get("state") == st] for st in ("playing", "paused"))
+    if on:
+        return len(on) == 1, on[0]
+    if held and cmd == "pause":
+        return True, None  # paused already; Spotify can say "playing" a little longer
+    return len(held) == 1, held[0] if held else None
+
+
 def resolve(states: list[dict], cmd: str) -> dict | None:
     """Active media_player: 'playing' first (fallback 'paused' for play/resume and also for
-    previous/stop/volume/mute); several -> spotify_damon, then most recently changed."""
+    previous/stop/volume/mute); several -> spotify_damon, then most recently changed. See _fed for Music Assistant."""
     players = [s for s in states if s.get("entity_id", "").startswith("media_player.")]
+    decided, player = _fed(players, cmd)
+    if decided:
+        return player
     order = ["playing"] + (["paused"] if cmd != "pause" else [])
     for st in order:
         cands = [p for p in players if p.get("state") == st]
@@ -177,16 +201,6 @@ def plan(cmd: dict, player: dict) -> tuple[str, dict, str]:
         lvl = cur + (0.1 if c == "volume_up" else -0.1)
     lvl = round(min(1.0, max(0.0, lvl)), 2)
     return "volume_set", {"entity_id": eid, "volume_level": lvl}, f"Volume {round(lvl * 100)}."
-
-
-def provisional(cmd: dict) -> str | None:
-    """Ack spoken while the HA call is still running (exact volume unknown until it resolves)."""
-    c = cmd.get("cmd")
-    if c in SPOKEN:
-        return SPOKEN[c]
-    if c == "volume_set" and cmd.get("level") is not None:
-        return f"Volume {int(cmd['level'])}."
-    return None  # up/down: the spoken level needs the player state; wait for the result
 
 
 def track(state: dict | None) -> str | None:

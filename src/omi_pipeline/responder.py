@@ -484,14 +484,15 @@ def _handle(device: str, wake: dict, be=None) -> dict:
                 duck.release_for_volume(device)
             return media.execute(mc, device=device, turn_id=tid, transcript=q,
                                  room_player=own, volume_player=here["volume"][0] if here and here.get("volume") else None)
-        r = _act_and_say(_media_run, media.provisional(mc), device, "voice-media")
+        r = _act_and_say(_media_run, None, device, "voice-media")  # "Skipped." only once Home Assistant has done it
         if r.get("already"):
             ledger.already_done(wake.get("ledger"), r["already"])
-        tg = _tg(device, f"🎙️ {q} -> {r.get('service') or 'media'} "
-                                      f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}", done=r['ok'])
         rec.update(kind="media", media_cmd=mc, ok=r["ok"], service=r.get("service"), entity=r.get("entity"),
-                   data=r.get("data"), track_before=r.get("track_before"), error=r.get("error"), spoken=r["spoken"], telegram=tg,
-                   answer_latency_s=round(time.time() - t0, 2))
+                   data=r.get("data"), track_before=r.get("track_before"), error=r.get("error"), spoken=r["spoken"])
+        turns.annotate(device, rec)  # before Telegram: the turn closes as soon as the answer was heard, and then lost its result
+        rec["telegram"] = _tg(device, f"🎙️ {q} -> {r.get('service') or 'media'} "
+                                      f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}", done=r['ok'])
+        rec["answer_latency_s"] = round(time.time() - t0, 2)
         _stats["media"] = _stats.get("media", 0) + 1
         _log(rec)
         _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}

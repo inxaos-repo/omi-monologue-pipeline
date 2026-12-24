@@ -147,7 +147,7 @@ def _playing(player: str | None = None) -> dict | None:
             fresh = _get(p["entity_id"])  # confirm + current volume (single entity, cheap)
             return fresh if fresh and fresh.get("state") == "playing" else None
     s = _get(media.PREFERRED)
-    return s if s and s.get("state") == "playing" else None
+    return s if s and s.get("state") == "playing" and not media.is_feed(s) else None
 
 
 def _set(entity: str, lvl: float, device: str | None, why: str) -> bool:

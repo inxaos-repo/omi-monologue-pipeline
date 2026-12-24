@@ -179,6 +179,128 @@ def test_phone_dips_the_receiver_when_the_loft_player_plays(loft, monkeypatch):
     assert calls == [(RX, "volume_set", 0.12)] and duck.restore("omi-phone") and st[RX][1] == 0.6
 
 
+FEED = "Music Assistant Playback"
+
+
+@pytest.fixture
+def fed(loft, monkeypatch):
+    """2026-12-24 14:13: Music Assistant plays on the Loft player and Spotify only feeds it. fed(entity, state, **attributes) changes one."""
+    from omi_pipeline import duck, ledger
+    st, calls = loft
+    more = {SP: {"source": FEED, "media_title": "Song A"}, MA: {"app_id": "music_assistant", "media_title": "Song A"}}
+    changed = {}
+    one = lambda e: {"entity_id": e, "state": st[e][0], "last_changed": changed.get(e, ""), "attributes": {"volume_level": st[e][1], **more.get(e, {})}}  # noqa: E731
+    duck._getter = one
+    monkeypatch.setattr(haact, "states", lambda **k: [one(e) for e in st]); monkeypatch.setattr(haact, "state_of", one)
+
+    def put(e=None, state=None, at="", **a):
+        if e:
+            st[e] = (state or st.get(e, ("", 0))[0], st.get(e, ("", 0.5))[1]); more[e] = {**more.get(e, {}), **a}; changed[e] = at
+        calls.clear(); ledger.reset(); duck._known.clear()
+        monkeypatch.setitem(haact._states_cache, "states", haact.states()); monkeypatch.setitem(haact._states_cache, "t", 9e12)
+    put()
+    return put, st, calls
+
+
+@pytest.mark.parametrize("q,svc,said", [("Next track", "media_next_track", "Skipped."), ("Go back.", "media_previous_track", "Going back."), ("Pause my music.", "media_pause", "Paused.")])
+@pytest.mark.parametrize("dev", [LOFT, PE])
+def test_music_assistant_gets_the_commands_while_spotify_feeds_it(fed, dev, q, svc, said):
+    put, _, calls = fed
+    assert room.run(dev, q)["text"] == said and calls == [(MA, svc, None)]
+
+
+@pytest.mark.parametrize("dev", [LOFT, PE])
+def test_resume_and_volume_go_there_too(fed, dev):
+    put, st, calls = fed
+    assert room.run(dev, "Turn it up.")["text"] == "Volume 70." and calls == [(RX, "volume_set", 0.7)]
+    put(SP, "paused"); put(MA, "paused")
+    assert room.run(dev, "Resume the music.")["text"] == "Playing." and calls == [(MA, "media_play", None)]
+
+
+@pytest.mark.parametrize("q,spoken,want", [
+    ("Next Track.", "Skipped.", (MA, "media_next_track", None)), ("Skip.", "Skipped.", (MA, "media_next_track", None)), ("Previous song.", "Going back.", (MA, "media_previous_track", None)),
+    ("Pause my music.", "Paused.", (MA, "media_pause", None)), ("Resume my music.", "Playing.", (MA, "media_play", None)), ("Volume 40 percent.", "Volume 40.", (RX, "volume_set", 0.4))])
+def test_the_phone_goes_straight_to_music_assistant_and_its_turn_has_a_result(fed, q, spoken, want, monkeypatch, tmp_path):
+    import time
+    from omi_pipeline import speak, turns
+    put, _, calls = fed
+    monkeypatch.setenv("OMI_TELEMETRY_DIR", str(tmp_path / "tel")); monkeypatch.setenv("OMI_ONE_BRAIN", ""); turns.reset()
+    if q.startswith("Resume"):
+        put(SP, "paused"); put(MA, "paused")
+    items = []
+    monkeypatch.setattr("omi_pipeline.mode.speech_allowed", lambda: True); monkeypatch.setattr(speak, "prerender", lambda i: items.append(i))
+    # 14:20: the answer had been heard, which closes the turn, while the Telegram copy was still on its way
+    monkeypatch.setattr(responder, "_tg", lambda *a, **k: turns.on_played(items[-1]["id"], time.time(), time.time()) and True)
+    responder.handle("omi-phone", {"question": q, "chunk": None, "detected_at": time.time(), "context": "", "endpoint_reason": "fast_intent"}, None)
+    assert calls == [want] and [i["text"] for i in items] == [spoken]
+    (r,) = [json.loads(x) for f in (tmp_path / "tel").glob("turns-*.jsonl") for x in f.read_text().splitlines()]
+    assert r["closed"] == "played" and r["kind"] == "media" and r["result"]["ok"] and r["result"]["entity"] == want[0]
+    turns.reset()
+
+
+@pytest.mark.parametrize("dev", [LOFT, PE])
+def test_direct_spotify_still_gets_them(fed, dev):
+    put, _, calls = fed
+    put(MA, "idle"); put(SP, "playing", source="Loft receiver")
+    assert room.run(dev, "Next track")["text"] == "Skipped." and calls == [(SP, "media_next_track", None)]
+
+
+def test_it_goes_by_what_plays_and_two_rooms_stay_as_before(fed):
+    from omi_pipeline import media
+    put, st, calls = fed
+    go = lambda c, **k: media.execute({"cmd": c}, device=PE, **k)  # noqa: E731
+    put("media_player.tv", "playing", at="9", app_id="youtube")
+    assert go("next")["entity"] == MA
+    put("media_player.kitchen_ma", "playing", at="8", app_id="music_assistant")  # two rooms
+    assert go("next")["entity"] == SP
+    put("media_player.kitchen_ma", "idle"); put("media_player.tv", "off"); put(MA, "paused")  # paused, and Spotify still says "playing"
+    r = go("pause")
+    assert not r["ok"] and r["spoken"] == "Nothing's playing." and calls == []
+
+
+def test_the_loft_speaker_under_the_other_ones_name(fed, monkeypatch):
+    """No speaker settings at all, as live today: it reports as voice-pe, and no player belongs to it."""
+    put, st, calls = fed
+    for k in ("OMI_ROOM_SPEAKERS", "OMI_ONE_BRAIN", "OMI_VOLUME_OF"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(responder, "_tg", lambda *a, **k: False)
+    for q, svc, v in (("Next track", "media_next_track", None), ("Go back.", "media_previous_track", None), ("Set the volume to 40 percent.", "volume_set", 0.4), ("Pause my music.", "media_pause", None)):
+        put(); room.run(PE, q)
+        assert calls == [(MA, svc, v)], q
+    put(SP, "paused"); put(MA, "paused"); room.run(PE, "Resume my music.")
+    assert calls == [(MA, "media_play", None)]
+
+
+def test_phone_dips_the_receiver_not_the_feed(fed, monkeypatch):
+    from omi_pipeline import duck
+    put, st, calls = fed
+    duck.on_wake("omi-phone", 1).join(2)
+    assert calls == [(RX, "volume_set", 0.12)] and duck.restore("omi-phone") and st[RX][1] == 0.6
+    put(MA, "idle"); monkeypatch.setitem(haact._states_cache, "t", 0)
+    duck.on_wake("omi-phone", 2).join(2)
+    assert calls == []
+
+
+@pytest.mark.parametrize("dev", [LOFT, "omi-phone"])
+def test_skipped_is_said_only_when_the_call_worked(fed, dev, monkeypatch):
+    import time
+    said = []
+    monkeypatch.setattr(responder, "_say", lambda d, t, s: said.append(t)); monkeypatch.setattr(responder, "_tg", lambda *a, **k: False)
+
+    def slow(ok):
+        def call(*a):
+            time.sleep(0.5)  # longer than the 0.3 s after which "Skipped." used to be said
+            assert said == []
+            if not ok:
+                raise OSError("HTTP 500")
+            return {}
+        return call
+    for ok, text in ((False, "Couldn't reach the player."), (True, "Skipped.")):
+        fed[0](); said.clear(); monkeypatch.setattr(haact, "_default_call", slow(ok))
+        responder.handle(dev, {"question": "Next track", "chunk": None, "detected_at": time.time(), "context": "", "endpoint_reason": "eou"}, None)
+        assert said == [text]
+
+
 def test_loft_controls_its_own_player_first(loft):
     from omi_pipeline import media
     st, calls = loft

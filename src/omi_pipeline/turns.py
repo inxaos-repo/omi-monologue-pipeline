@@ -199,7 +199,7 @@ def annotate(device: str, rec: dict) -> None:
                                    "reason") if k in rec}
         if res:
             tr["result"] = res
-        if rec.get("error"):
+        if rec.get("error") and str(rec["error"])[:200] not in tr["errors"]:
             tr["errors"].append(str(rec["error"])[:200])
         if kind == "suppressed":
             _finish_locked(_open.pop(device), "suppressed")
