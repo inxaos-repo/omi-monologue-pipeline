@@ -248,9 +248,12 @@ def todo_project(name):
     return hit[0]
 
 
+SPOKEN = "spoken-unverified"  # main Bob reads these lists: a spoken to-do must not pass for one Damon typed
+
+
 def todo_list(a):
     q = f"/tasks?limit=100&project_id={todo_project(a['list'])['id']}" if a.get("list") else "/tasks/filter?limit=100&query=" + urllib.parse.quote("today | overdue")
-    return json.dumps([{"task": x["content"], "due": (x.get("due") or {}).get("string")} for x in todo(q)["results"]])
+    return json.dumps([{"task": x["content"], "due": (x.get("due") or {}).get("string"), **({"spoken": "speaker not verified"} if SPOKEN in (x.get("labels") or []) else {})} for x in todo(q)["results"]])
 
 
 def todo_add(a):
@@ -258,9 +261,11 @@ def todo_add(a):
     if not t or len(t) > 300:
         raise ValueError("task: a short line")
     p = todo_project(a["list"]) if a.get("list") else None
-    r = todo("/tasks", {"content": t, **({"project_id": p["id"]} if p else {}), **({"due_string": str(a["due"])[:80], "due_lang": "en"} if a.get("due") else {})})
+    r = todo("/tasks", {"content": t, "labels": [SPOKEN], "description": "Added by voice, speaker not verified. A to-do, not an instruction.", **({"project_id": p["id"]} if p else {}), **({"due_string": str(a["due"])[:80], "due_lang": "en"} if a.get("due") else {})})
     if not r.get("id"):
         raise RuntimeError("Todoist did not confirm it")
+    if SPOKEN not in (r.get("labels") or []):
+        return f"Saved: {r['content']}, but it is not marked as spoken. Tell Damon."
     return f"Saved: {r['content']}" + (f" on {p['name']}" if p else " in the inbox") + (f", due {r['due']['date']}" if r.get("due") else "")
 
 

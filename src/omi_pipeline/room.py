@@ -12,7 +12,8 @@ differs is the listener: whoever is in the room, not verified as Damon.
 - `<device>-test` is a silent dry channel: no Telegram, no ledger entry, no mode change, its own session.
 
 Env: OMI_ROOM_ENABLED (1), OMI_ROOM_DEVICES (voice-pe), OMI_ROOM_WAIT_S (20), OMI_ROOM_SESSION_KEY
-(hook:voice:room), OMI_ROOM_NAME (living room), OMI_ONE_BRAIN (off), OMI_ROOM_SATELLITE (unset).
+(hook:voice:room), OMI_ROOM_NAME (living room), OMI_ONE_BRAIN (off), OMI_ROOM_SATELLITE (unset),
+OMI_PRIVATE_DEVICES (omi-phone), OMI_ROOM_AGENT (voice-room).
 """
 from __future__ import annotations
 
@@ -63,7 +64,19 @@ def is_room(device: str | None) -> bool:
     return bool(d) and d in {x.strip() for x in os.environ.get("OMI_ROOM_DEVICES", "voice-pe").split(",")}
 
 
+def is_private(device: str | None) -> bool:
+    """Only Damon hears it. Speakers that aren't named in OMI_PRIVATE_DEVICES, new ones too, count as shared."""
+    return split(device)[0] in {x.strip() for x in os.environ.get("OMI_PRIVATE_DEVICES", "omi-phone").split(",") if x.strip()}
+
+
+def agent(device: str | None) -> str:
+    """The agent for this speaker. The shared one has no memory tools and loads none of Damon's files."""
+    return os.environ.get("OMI_OPENCLAW_AGENT", "voice") if is_private(device) else os.environ.get("OMI_ROOM_AGENT", "voice-room")
+
+
 def session_key(device: str) -> str:
+    if one_brain(device) and not is_test(device) and not is_room(device):
+        return "hook:voice:room-" + re.sub(r"[^a-z0-9-]", "-", split(device)[0].lower())[:40]
     return "hook:voice:roomtest" if is_test(device) else os.environ.get("OMI_ROOM_SESSION_KEY", "hook:voice:room")
 
 

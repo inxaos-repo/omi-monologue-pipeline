@@ -4,8 +4,8 @@ import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 export const DEFAULTS = {
-  laneAgents: ["voice"], jobAgents: ["voice-job"], freeServers: ["omi", "monitor"],
-  sharedRooms: ["voice-pe"], scratch: "/tmp/voice-job/",
+  laneAgents: ["voice", "voice-room"], sharedAgents: ["voice-room"], jobAgents: ["voice-job"], freeServers: ["omi", "monitor"],
+  privateDevices: ["omi-phone"], scratch: "/tmp/voice-job/",
   noShell: false,
   shellHost: "", // "node": the helper's shell runs as its own Unix user on a paired node, never as the gateway's user
 };
@@ -17,9 +17,10 @@ const JOB_CORE = new Set(["exec", "process"]); // the gateway's own exec policy 
 const FILES = new Set(["write", "edit", "apply_patch"]);
 // noShell mode: the whole list. No shell, files, chat history, other sessions or automations; the rest is one card (ask_ok).
 export const NO_SHELL = {
-  both: ["web_search", "web_fetch", "memory_search", "memory_get", "sessions_yield", "tool_search", "tool_describe", "actions__*", "calendar__*",
+  both: ["web_search", "web_fetch", "sessions_yield", "tool_search", "tool_describe", "actions__*", "calendar__*",
     "monitor__status", "monitor__prom_query", "monitor__recent_changes", "monitor__suppressed", "monitor__kube_list"],
   lane: ["house__*", "sessions_spawn"],
+  privateLane: ["memory_search", "memory_get", "sessions_list", "sessions_history", "sessions_search"], // Damon's notes and chats: only where he alone listens, never in a helper
 };
 const listed = (tool, list) => list.some((x) => (x.endsWith("*") ? tool.startsWith(x.slice(0, -1)) : tool === x));
 export const PRIVATE_LINE = "I've put that in Telegram.";
@@ -66,11 +67,14 @@ export class Policy {
     const run = this.run(runId || sessionKey || agentId);
     if (tool === "dispatch_action") return { block: "Nested dispatch is not allowed." };
 
-    if (this.c.noShell && !listed(tool, [...NO_SHELL.both, ...(lane ? NO_SHELL.lane : [])]))
+    const shared = this.c.sharedAgents.includes(agentId);
+    if (shared && (/^memory_|^sessions_(list|history|search)$/.test(tool) || ["read", "ls", "view_image"].includes(tool)))
+      return { block: "Damon's notes and chats are not available on a shared speaker. Offer to send the answer to his Telegram (actions__ask_ok)." };
+    if (this.c.noShell && !listed(tool, [...NO_SHELL.both, ...(lane ? NO_SHELL.lane : []), ...(lane && !shared ? NO_SHELL.privateLane : [])]))
       return { block: "Not available to spoken requests. If it has to be done, send one card with actions__ask_ok." };
     if (tool === "omi__speak" || tool === "house__speak") {
       if (job) return { block: "A job does not speak. Return the result; the voice lane says it." };
-      return this.speech(run, params);
+      return this.speech(run, params, shared);
     }
     if (PRIVATE.has(tool)) run.private = true;
     if (this.c.noShell && tool !== "sessions_spawn") return;
@@ -113,8 +117,8 @@ export class Policy {
     return { ask: { title: title.slice(0, 80), description: detail.slice(0, 480), reusable, grant: () => run.granted.add(key) } };
   }
 
-  speech(run, { text = "", device = "" }) {
-    const shared = !device || device === "voice" || this.c.sharedRooms.some((r) => String(device).startsWith(r));
+  speech(run, { text = "", device = "" }, sharedAgent = false) {
+    const shared = sharedAgent || !this.c.privateDevices.includes(String(device));
     if (!shared || String(text).trim() === PRIVATE_LINE) return;
     if (run.private || PRIVATE_TEXT.some((re) => re.test(text)))
       return { block: `Not spoken: others in the room can hear it. Say exactly "${PRIVATE_LINE}" and put the answer in your text reply.` };

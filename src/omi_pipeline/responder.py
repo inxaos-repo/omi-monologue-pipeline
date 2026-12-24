@@ -137,8 +137,8 @@ class OpenClawAnswer:
 
     def one_prompt(self, question: str, context: str, device: str) -> str:
         """Every speaker, one prompt: only the facts of this turn. What Bob may do and say is in the voice AGENTS.md."""
-        shared = room.is_room(device)
-        where = f"the {room.name()} speaker" if shared else "his phone or pendant"
+        shared = not room.is_private(device)
+        where = "his phone or pendant" if not shared else f"the {room.name()} speaker" if room.is_room(device) else f"the shared speaker {device}"
         cal = roomcal.note(question) if shared else ""
         return (f"[SPOKEN REQUEST]\n"
                 f"From: {where}. Heard by: {'everyone in the room' if shared else 'Damon'}. Speaker verified: no.\n"
@@ -193,6 +193,9 @@ class OpenClawAnswer:
             body.update(name="Room speaker", sessionKey=room.session_key(device), deliver=not room.is_test(device))
         if room.one_brain(device):  # deliver=True also holds a helper's result back for minutes; Telegram goes through tell_damon
             body["deliver"] = False
+            body["agentId"] = room.agent(device)
+            if not room.is_private(device):
+                body["sessionKey"] = room.session_key(device)  # never Damon's own conversation
             body.pop("channel"), body.pop("to")
         req = urllib.request.Request(url, json.dumps(body).encode(), {
             "Authorization": f"Bearer {os.environ['OMI_OPENCLAW_HOOK_TOKEN']}",

@@ -25,8 +25,8 @@ def test_off_unless_named(monkeypatch):
 def test_every_speaker_gets_the_same_prompt_but_for_the_facts():
     b = responder.OpenClawAnswer()
     phone, kitchen = b.prompt("Restart Jellyfin", "", "omi-phone"), b.prompt("Restart Jellyfin", "", "kitchen-pi")
-    assert phone.replace("omi-phone", "X") == kitchen.replace("kitchen-pi", "X")  # a new speaker needs nothing
     pe = b.prompt("Restart Jellyfin", "", PE)
+    assert kitchen.replace("shared speaker kitchen-pi", "living room speaker").replace("kitchen-pi", PE) == pe  # a new speaker needs nothing
     assert "everyone in the room" in pe and "Heard by: Damon" in phone
     assert all(p.startswith("[SPOKEN REQUEST]") and "verified: no" in p for p in (phone, pe))
 
@@ -87,3 +87,31 @@ def test_nothing_reaches_telegram_by_itself(monkeypatch):
     gw = Gateway(monkeypatch, "Lima.")
     room.run(PE, "What is the capital of Peru?", be=gw)
     assert gw.bodies and all(b["deliver"] is False and "to" not in b for b in gw.bodies)
+
+
+@pytest.mark.parametrize("dev,agent,key", [("omi-phone", "voice", "hook:voice:damon"), (PE, "voice-room", "hook:voice:room"), ("voice-pe-test", "voice-room", "hook:voice:roomtest"),
+                                           ("kitchen-pi", "voice-room", "hook:voice:room-kitchen-pi"), ("", "voice-room", "hook:voice:room-")])
+def test_only_named_private_speakers_reach_the_agent_with_memory(monkeypatch, dev, agent, key):
+    gw = Gateway(monkeypatch, say=None)
+    monkeypatch.setenv("OMI_ROOM_WAIT_S", "0.1")
+    gw.answer("What did I note about the ring?", "", dev)
+    assert (gw.bodies[-1]["agentId"], gw.bodies[-1]["sessionKey"]) == (agent, key)
+    assert ("everyone in the room" in gw.bodies[-1]["message"]) is (agent == "voice-room")
+
+
+def test_agents_stay_as_they_are_when_off(monkeypatch):
+    monkeypatch.setenv("OMI_ONE_BRAIN", "")
+    gw = Gateway(monkeypatch, say=None)
+    for dev, key in ((PE, "hook:voice:room"), ("omi-phone", "hook:voice:damon")):
+        gw.answer("Hi", "", dev)
+        assert (gw.bodies[-1]["agentId"], gw.bodies[-1]["sessionKey"]) == ("voice", key)
+
+
+def test_an_outreach_answer_in_the_room_goes_to_the_shared_agent(monkeypatch):
+    gw = Gateway(monkeypatch, say=None)
+    for dev, agent in ((PE, "voice-room"), ("omi-phone", "voice")):
+        try:
+            outreach._hook({"id": "1", "turn_id": "t", "text": "q", "answer": "a", "reply_to": "hook:voice:x", "device": "omi-phone", "answer_device": dev})
+        except IndexError:  # the fake looks for a speaker address; the body is recorded before that
+            pass
+        assert gw.bodies[-1]["agentId"] == agent

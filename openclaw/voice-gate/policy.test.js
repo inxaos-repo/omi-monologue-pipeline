@@ -83,14 +83,31 @@ test("room speech: private text and anything after reading history is held; phon
 test("no shell: only the list, in lane and helper, direct or dispatched", () => {
   const p = () => new Policy({ noShell: true });
   for (const f of [lane, job]) {
-    for (const t of ["exec", "process", "read", "write", "edit", "apply_patch", "ls", "view_image", "message", "sessions_send", "sessions_history", "sessions_search", "sessions",
+    for (const t of ["exec", "process", "read", "write", "edit", "apply_patch", "ls", "view_image", "message", "sessions_send", "sessions",
       "automations", "gateway", "terminal", "nodes", "omi__ha_call", "monitor__loki_query", "monitor__maintenance", "gridcraft__save", "session_project", "new_tool", "actions"]) {
       assert.ok(f(t, {}, p()).block, t); assert.ok(f("dispatch_action", { id: t, args: {} }, p()).block, t);
     }
-    for (const t of ["actions__ask_ok", "calendar__calendar_add", "web_search", "memory_search", "monitor__status"]) assert.equal(f(t, {}, p()), undefined, t);
+    for (const t of ["actions__ask_ok", "actions__wiki_read", "calendar__calendar_add", "web_search", "monitor__status"]) assert.equal(f(t, {}, p()), undefined, t);
   }
   assert.equal(lane("house__ha_call", {}, p()), undefined); assert.ok(job("house__ha_call", {}, p()).block); assert.ok(job("house__speak", { text: "x" }, p()).block);
   assert.equal(lane("sessions_spawn", { agentId: "voice-job" }, p()), undefined);
   for (const a of [{ agentId: "main" }, {}, { agentId: "voice-job", runtime: "acp" }]) assert.ok(lane("sessions_spawn", a, p()).block);
   assert.ok(lane("house__speak", { text: "Your code is 482913.", device: "voice-pe" }, p()).block);
+});
+
+test("a shared speaker never gets Damon's notes or chats; his phone keeps them; helpers have none", () => {
+  const as = (agentId, cfg) => (tool, params = {}) => new Policy(cfg).decide({ agentId, runId: "r", tool, params });
+  for (const cfg of [{}, { noShell: true }]) {
+    const room = as("voice-room", cfg), phone = as("voice", cfg);
+    for (const t of ["memory_search", "memory_get", "sessions_history", "sessions_search", "sessions_list", "read"]) {
+      assert.match(room(t).block, /shared speaker/, t); assert.match(room("dispatch_action", { id: t, args: {} }).block, /shared speaker/, t);
+    }
+    for (const t of ["memory_search", "memory_get", "sessions_list", "sessions_history", "sessions_search"]) assert.equal(phone(t), undefined, t);
+  }
+  for (const t of ["memory_search", "sessions_history"]) assert.ok(as("voice-job", { noShell: true })(t).block);
+  assert.equal(as("voice-room", { noShell: true })("actions__wiki_read", { words: "ring" }), undefined);
+});
+test("an unknown speaker, or the shared agent naming the phone, counts as shared for speech", () => {
+  const p = new Policy({ noShell: true }), say = (agentId, device) => p.decide({ agentId, runId: "r", tool: "house__speak", params: { text: "Your code is 482913.", device } });
+  assert.ok(say("voice", "kitchen-pi").block); assert.ok(say("voice-room", "omi-phone").block); assert.equal(say("voice", "omi-phone"), undefined);
 });
