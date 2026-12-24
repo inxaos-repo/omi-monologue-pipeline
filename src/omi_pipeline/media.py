@@ -269,24 +269,45 @@ def _loud() -> tuple[set, set]:
 
 
 def on_receiver(entity: str) -> bool:
-    return any(entity in x for x in _loud())
+    """Spotify counts wherever it plays: played directly on a receiver, its volume is the receiver's (2026-12-24)."""
+    return entity == PREFERRED or any(entity in x for x in _loud())
 
 
-def too_loud(entities: list[str], data: dict) -> str | None:
-    """For the voice agent's own calls: why this volume_set is too big a jump, or None."""
+def _volume_keys(v) -> bool:
+    if isinstance(v, dict):
+        return any("volume" in str(k).lower() and str(k).lower() != "is_volume_muted" or _volume_keys(x) for k, x in v.items())
+    return isinstance(v, (list, tuple)) and any(map(_volume_keys, v))
+
+
+def agent_volume(domain: str, service: str, entities: list[str], data: dict, device: str | None = None) -> str | None:
+    """For the voice agent's own calls: why this one may not run, or None. The only way it can set a volume is media_player.volume_set
+    with a number, on single players named by their entity id; at most 10 % louder than now where a receiver may be behind it."""
+    if (domain, service) != ("media_player", "volume_set"):
+        return ("NOT DONE: a volume can only be set with media_player.volume_set. Leave it out of this call."
+                if domain != "siren" and _volume_keys(data) else None)
     from . import duck, haact
-    for e in filter(on_receiver, entities):
+    plain = "NOT DONE: name each player by its media_player entity id (no area, device, group or 'all'), with volume_level from 0 to 1 and nothing else."
+    try:
+        want = float(data["volume_level"]) if set(data) == {"volume_level"} and not isinstance(data["volume_level"], bool) else -1
+    except (TypeError, ValueError):
+        want = -1
+    if not entities or not 0 <= want <= 1 or not all(re.fullmatch(r"media_player\.[a-z0-9_]+", e) for e in entities):  # NaN fails too
+        return plain
+    duck.release_for_volume(device)  # compare with the real level, not with the dip
+    for e in entities:
         try:
-            want = float(data.get("volume_level"))
-        except (TypeError, ValueError):
-            continue  # HA refuses it
-        try:
-            cur = duck.level(haact.state_of(e))
+            st = haact.state_of(e)
+            real = haact.state_of(duck.volume_of(e)) if on_receiver(e) else None
         except Exception:  # noqa: BLE001
-            cur = None
-        if cur is None or want > cur + JUMP + 0.001:
-            top = "its level now is unknown" if cur is None else f"it is at {cur * 100:.0f}, so at most {(cur + JUMP) * 100:.0f} in one go"
-            return f"NOT DONE: too big a jump for the receiver, {top}. Tell him the level it is at; go higher only when he asks again."
+            st = real = None
+        a = (st or {}).get("attributes") or {}
+        if not st or a.get("entity_id") or a.get("mass_player_type") == "group" or set(a.get("group_members") or []) - {e}:
+            return plain
+        if on_receiver(e):
+            cur = duck.level(real)
+            if cur is None or want > cur + JUMP + 0.001:
+                top = "its level now is unknown" if cur is None else f"it is at {cur * 100:.0f}, so at most {(cur + JUMP) * 100:.0f} in one go"
+                return f"NOT DONE: too big a jump, {top}. Tell him the level it is at; go higher only when he asks again."
     return None
 
 
@@ -310,7 +331,7 @@ def resolve(states: list[dict], cmd: str) -> dict | None:
 
 
 def plan(cmd: dict, player: dict) -> tuple[str, dict, str]:
-    """-> (service, data, spoken confirmation). Volume: 0-100 -> 0-1; up/down nudge 10 %. On a receiver: up 5 %, and never more than
+    """-> (service, data, spoken confirmation). Volume: 0-100 -> 0-1; up/down nudge 10 %. On a receiver or Spotify: up 5 %, and never more than
     10 % louder in one go."""
     eid = player["entity_id"]
     c = cmd["cmd"]
@@ -380,7 +401,7 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
                     "spoken": "It's already playing.", "track_before": track(player)}
         if cmd["cmd"] in ("volume_up", "volume_down", "volume_set") and on_receiver(player["entity_id"]) and (
                 (player.get("attributes") or {}).get("volume_level") is None):
-            return {"ok": False, "error": "receiver level unknown", "entity": player["entity_id"], "spoken": "I can't see how loud the receiver is, so I left it."}
+            return {"ok": False, "error": "receiver level unknown", "entity": player["entity_id"], "spoken": "I can't see how loud it is now, so I left it."}
         svc, data, spoken = plan(cmd, player)
         from . import haact  # logged + context-attributed as bob_voice_fast
         d = {k: v for k, v in data.items() if k != "entity_id"}

@@ -47,7 +47,7 @@ P = {"entity_id": "media_player.spotify_damon", "state": "playing", "attributes"
     ({"cmd": "stop"}, "media_stop", {}), ({"cmd": "mute"}, "volume_mute", {"is_volume_muted": True}),
     ({"cmd": "unmute"}, "volume_mute", {"is_volume_muted": False}),
     ({"cmd": "volume_set", "level": 40}, "volume_set", {"volume_level": 0.4}),
-    ({"cmd": "volume_up"}, "volume_set", {"volume_level": 0.45}),
+    ({"cmd": "volume_up"}, "volume_set", {"volume_level": 0.4}),
     ({"cmd": "volume_down"}, "volume_set", {"volume_level": 0.25}),
 ])
 def test_plan(cmd, svc, data):

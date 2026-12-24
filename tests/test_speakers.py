@@ -384,9 +384,83 @@ def test_the_voice_agent_cannot_jump_either_but_main_and_a_move_can(fed):
     assert not r["ok"] and "it is at 60, so at most 70" in r["error"] and calls == []
     st[MA] = ("playing", 0.5); put()
     assert not go(MA, "1.0")["ok"] and calls == []  # the player on it counts too
-    assert go(RX, 0.7)["ok"] and go(RX, 0.2)["ok"] and go(TV if TV in st else SP, 1.0)["ok"]
+    assert go(RX, 0.7)["ok"] and go(RX, 0.2)["ok"] and not go(SP, 1.0)["ok"]
     assert go(RX, 0.9, agent="main")["ok"] and go(RX, 0.2)["ok"] and go(RX, 0.7125, path="fast")["ok"]
     assert [c[2] for c in calls if c[0] == RX] == [0.7, 0.2, 0.9, 0.2, 0.7125]
+
+
+@pytest.mark.parametrize("src", ["Loft receiver", "Pixel", None])
+@pytest.mark.parametrize("dev", [LOFT, PE, "omi-phone"])
+def test_direct_spotify_has_the_same_limits(fed, src, dev):
+    """09:58:48: Spotify, played directly on the receiver, dipped to 14 % and the receiver went to 13.75 %."""
+    from omi_pipeline import media
+    put, st, calls = fed
+    st[SP] = ("playing", 0.4); put(MA, "idle"); put(SP, source=src)
+    r = media.execute({"cmd": "volume_set", "level": 100}, device=dev)
+    assert calls == [(SP, "volume_set", 0.5)] and r["spoken"] == "I stopped at 50. Say it again to go higher."
+    assert media.execute({"cmd": "volume_up"}, device=dev)["data"]["volume_level"] == 0.55
+    st[SP] = ("playing", None); put()
+    assert not media.execute({"cmd": "volume_up"}, device=dev)["ok"] and calls == []
+
+
+def agent(service, ents=(), data=None, **k):
+    return haact.call(*service.split("."), data or {}, entities=list(ents), **{"device": "omi-phone", **k})
+
+
+FULL = {"volume_level": 1.0}
+
+
+@pytest.mark.parametrize("svc,ents,data", [
+    ("media_player.volume_set", [], {"area_id": "loft", **FULL}), ("media_player.volume_set", [], {"device_id": "d", **FULL}), ("media_player.volume_set", [RX], {"area_id": "loft", "volume_level": 0.6}),
+    ("media_player.volume_set", [], {"floor_id": "f", **FULL}), ("media_player.volume_set", [], {"label_id": "l", **FULL}), ("media_player.volume_set", [], {"target": {"entity_id": RX}, **FULL}),
+    ("media_player.volume_set", ["all"], FULL), ("media_player.volume_set", [], {"entity_id": "all", **FULL}), ("media_player.volume_set", ["0123456789abcdef0123456789abcdef"], FULL), ("media_player.volume_set", [], FULL),
+    ("media_player.volume_set", ["media_player.not_there"], {"volume_level": 0.1}), ("media_player.volume_set", ["group.all_players"], {"volume_level": 0.1}), ("media_player.volume_set", ["{{ x }}"], {"volume_level": 0.1}),
+    ("media_player.volume_set", ["media_player.g1"], {"volume_level": 0.1}), ("media_player.volume_set", ["media_player.g2"], {"volume_level": 0.1}), ("media_player.volume_set", ["media_player.g3"], {"volume_level": 0.1}),
+    *[("media_player.volume_set", [RX], {"volume_level": v}) for v in ("nan", float("nan"), "inf", float("inf"), -1, 5, None, True, "loud", [0.1])], ("media_player.volume_set", [RX], {}),
+    ("media_player.volume_set", [TV, RX], FULL), ("media_player.volume_set", [SP], FULL), ("Media_Player.Volume_Set", [f"{TV}, {RX}"], FULL),
+    ("scene.apply", [], {"entities": {RX: {"state": "on", "volume_level": 1.0}}}), ("scene.apply", [], {"entities": {SP: {"state": "playing", "VOLUME_LEVEL": 1.0}}}), ("scene.create", [], {"scene_id": "x", "entities": {RX: FULL}}),
+    ("music_assistant.play_announcement", [MA], {"url": "http://x/a.mp3", "announce_volume": 100}), ("music_assistant.play_announcement", [TV], {"url": "http://x/a.mp3", "announce_volume": 5}),
+])
+def test_the_voice_agent_has_one_way_to_set_a_volume(fed, svc, ents, data):
+    put, st, calls = fed
+    put(TV, "playing"); put("media_player.g1", "off", group_members=[MA, TV]); put("media_player.g2", "on", entity_id=[RX]); put("media_player.g3", "on", mass_player_type="group")
+    r = agent(svc, ents, data)
+    assert not r["ok"] and calls == [] and (r.get("gated") or r["error"].startswith("NOT DONE"))
+
+
+def test_what_the_voice_agent_may_still_do(fed):
+    put, st, calls = fed
+    put(TV, "playing", group_members=[TV]); put(MA, "playing", group_members=[])
+    for ents, v in (([TV], 1.0), ([RX], 0.7), ([RX], 0.2), ([TV, RX], 0.25), ([SP], 0.8), ([TV], "0.3")):
+        assert agent("media_player.volume_set", ents, {"volume_level": v})["ok"], ents
+    for svc, d in (("media_player.volume_mute", {"is_volume_muted": True}), ("media_player.volume_down", {}), ("media_player.media_pause", {})):
+        assert agent(svc, [RX], d)["ok"]
+
+
+def test_a_player_is_compared_with_its_receiver(fed):
+    put, st, calls = fed
+    st[MA] = ("playing", 0.75); st[RX] = ("on", 0.35); put()
+    assert "it is at 35, so at most 45" in agent("media_player.volume_set", [MA], {"volume_level": 0.85})["error"] and calls == []
+    assert agent("media_player.volume_set", [MA], {"volume_level": 0.45})["ok"]
+    st[RX] = ("unavailable", None); put()
+    assert "unknown" in agent("media_player.volume_set", [MA], {"volume_level": 0.2})["error"] and calls == []
+
+
+def test_main_is_not_limited(fed, monkeypatch):
+    put, st, calls = fed
+    for svc, ents, d in (("media_player.volume_set", [RX], FULL), ("media_player.volume_set", [], {"area_id": "loft", **FULL}), ("music_assistant.play_announcement", [MA], {"url": "u", "announce_volume": 100})):
+        n = []
+        assert agent(svc, ents, d, agent="main", device=None, caller=lambda *a: n.append(a) or {})["ok"] and n
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_guest_mode_forgets_what_was_paused(fed, on, monkeypatch):
+    from omi_pipeline import guests, media
+    put, _, calls = fed
+    pause_and_wait(put, "idle", source=None)
+    assert media.recall()
+    guests.set_on(on, "telegram"); monkeypatch.setattr(media, "_paused", None)  # not in the file either
+    assert media.recall() is None and not media.execute({"cmd": "play"}, device=PE)["ok"] and calls == []
 
 
 def test_phone_dips_the_receiver_not_the_feed(fed, monkeypatch):
