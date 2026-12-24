@@ -415,11 +415,15 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
     def send():
         if domain != "media_player":
             return _send(base, domain, service, data, ents, caller, src)
-        from . import duck
+        from . import duck, media
         duck.on_volume_call(ents, service, data, before=True, device=device)
+        if service == "volume_set" and path != "fast" and agent != "main" and (why := media.too_loud(ents, data)):
+            write({**base, "result": "refused: volume jump"})
+            return {"ok": False, "error": why}
         r = _send(base, domain, service, data, ents, caller, src)
         if r.get("ok"):
             duck.on_volume_call(ents, service, data, before=False)
+            media.on_call(ents, service)
         return r
 
     if door:
