@@ -114,6 +114,13 @@ def _expire(now: float) -> None:
         _items.pop(k, None)
 
 
+# Sent back with every queued line: it is the last thing the model reads before its final reply, and old sessions full of recaps
+# copy those otherwise. Worded for voice requests only, because main Bob speaks too and must still answer in his own chat.
+NEXT = ("If you are answering a [ROOM SPEAKER REQUEST] or [VOICE REQUEST]: it was heard, no copy is wanted. Unless you still have to do something, "
+        "output exactly NO_REPLY now and nothing else, even if earlier replies here were recaps. Only if something needs an OK, failed, was not "
+        "found, or could not be said aloud: write that instead.")
+
+
 def enqueue(device: str, text: str, voice: str | None = None, source: str = "api") -> dict:
     text = " ".join((text or "").split())
     if not text:

@@ -93,10 +93,20 @@ class AnthropicAnswer:
         return "".join(b.get("text", "") for b in d.get("content", [])).strip() or None
 
 
+# The gateway sends the final reply to Telegram unless it is exactly NO_REPLY.
+FINAL = ("After your tool calls, answer with these 8 characters and nothing else: NO_REPLY\n"
+         "   Everything else you write is sent to Damon's Telegram, and he does NOT want a copy of what was just said or done. So write no "
+         "thoughts, plans, explanations or recaps, before, between or after tool calls; a sentence followed by NO_REPLY is sent too.\n"
+         "   Write a real final reply INSTEAD of NO_REPLY only for: something that needs his OK (it ends with the APPROVAL NEEDED line), "
+         "something that failed or wasn't done, an answer you may not say aloud, an answer too long to say, or when nothing could be "
+         "spoken. Never use NO_REPLY to hide a failure.")
+FINAL_SILENT = "Nothing is spoken now, so your final reply is the answer: it is sent to Damon's Telegram. Write it in full."
+
+
 class OpenClawAnswer:
     """One Bob voice path: POST /hooks/agent to Bob's gateway as the read-only "voice" agent.
 
-    The agent speaks by calling its omi__speak MCP tool and its normal reply (the full answer) is
+    The agent speaks by calling its omi__speak MCP tool; its final reply (NO_REPLY when all was said or done) is
     delivered to Damon in Telegram. The hook only returns {ok, runId}, so answer() returns None
     ("delegated"). On any hook HTTP/transport error it falls back to AnthropicAnswer."""
 
@@ -108,7 +118,8 @@ class OpenClawAnswer:
         speak_step = ("SILENT MODE is on: do NOT call omi__speak; answer in text only." if not mode.speech_allowed() else
                       f"Say the answer with ONE omi__speak call: text = 1-2 short plain sentences, device = \"{to}\". Copy "
                       f"that device exactly (it changes every time) and never use omi-phone. Speak first when you already "
-                      f"know the answer: they are waiting and stop listening after about 20 seconds.")
+                      f"know the answer: they are waiting and stop listening after about 20 seconds. Always say something, also to a remark or small talk "
+                      f"(\"Glad to hear it.\"): without a line the speaker keeps waiting.")
         cal = roomcal.note(question)
         handoff = ("6. This is a test turn: never use sessions_send." if room.is_test(device) else
                    f"6. Only for a lookup you can't do yourself (never the calendar), hand off with sessions_send (sessionKey {MAIN_SESSION}), message = "
@@ -122,16 +133,22 @@ class OpenClawAnswer:
                 f"They said (speech-to-text, may be garbled; take the most likely reading): {question}\n\n"
                 f"How to answer (these steps win over your AGENTS.md for this request):\n"
                 f"1. {speak_step} No 'on it' lines.\n"
-                f"2. Your normal reply is sent to Damon in Telegram: the full answer, plus who asked "
-                f"(\"{room.name(device)} speaker\").\n"
+                f"2. {FINAL if mode.speech_allowed() else FINAL_SILENT} A real reply starts with who asked (\"{room.name(device)} speaker\").\n"
+                f"   An answer you may not say aloud: FIRST call memory_search for it (then sessions_history if needed), always, before you speak. "
+                f"Found: say \"I've put that in Telegram\" and write the answer itself in the final reply. You have no mailbox, only notes about some emails, so what "
+                + ("you can't find there stays unanswered: say \"I couldn't look that up\" and write in the final reply what was asked and "
+                   f"that you did not find it.\n" if room.is_test(device) else
+                   f"you can't find there goes to main Bob (step 6): say \"I've asked for that, it will come in Telegram\", {'final reply NO_REPLY' if mode.speech_allowed() else 'and write that in the final reply'}. "
+                   f"If the hand-off fails, say so and write in the final reply that you did not find it.\n") +
+                f"   Never say something is in Telegram unless it is in your final reply.\n"
                 f"3. If it depends on earlier conversation you may read the main Telegram session with sessions_history "
                 f"(sessionKey {MAIN_SESSION}), but follow the never-say-aloud list.\n"
                 f"4. Home control: use omi__ha_call with agent=\"voice\", device=\"{room.split(device)[0]}\" and the turn_id from a "
                 f"[Home control: ...] note if there is one. APPROVAL NEEDED means stop: say it needs Damon's OK and end "
-                f"your text reply with that line. To show something on the screen (Wallach): omi__wallach_show, then say "
-                f"what its result says, with a one-line text reply. A camera entity's state is only its video stream; whether a "
+                f"your final reply with that line. To show something on the screen (Wallach): omi__wallach_show, then say "
+                f"what its result says. A camera entity's state is only its video stream; whether a "
                 f"printer is printing is in its print sensors (omi__ha_search \"k2 pro print\").\n"
-                f"5. Needs Damon's OK: say \"That needs Damon's OK, I've put it in Telegram\" and end your text reply with "
+                f"5. Needs Damon's OK: say \"That needs Damon's OK, I've put it in Telegram\" and end your final reply with "
                 f"'APPROVAL NEEDED: <exact action>'. Don't hand it to main Bob.\n"
                 + handoff)
 
@@ -172,11 +189,12 @@ class OpenClawAnswer:
                 + (f"2. SILENT MODE is on: do NOT call omi__speak and never speak; answer in text only.\n"
                    if not mode.speech_allowed() else
                    f"2. Speak the answer by calling the omi__speak tool once with text = 1-2 short plain "
-                   f"sentences (no markdown) and device = \"{device}\". Use the tool, never curl or HTTP.\n") +
-                f"3. Your normal reply is sent to Damon in Telegram: put the full answer there.\n"
+                   f"sentences (no markdown; also for a remark: \"Glad to hear it.\") and device = \"{device}\". Use the tool, never curl or HTTP.\n") +
+                f"3. {FINAL if mode.speech_allowed() else FINAL_SILENT}\n"
                 f"4. If he asked for something, do it: use your own tools, or hand it off to main Bob with "
                 f"sessions_send (sessionKey {MAIN_SESSION}) including his words. A short 'On it' was already spoken for you, so "
-                f"don't repeat it: speak only the answer or a one-line result. Never "
+                f"don't repeat it: speak only the answer or a one-line result. You have no mailbox: for email, hand off, and say it was passed on, "
+                f"not that it was answered. Never "
                 f"answer 'main Bob can do that from Telegram'. Only messaging/emailing other people, spending, "
                 f"deleting/overwriting data and unlock/garage/alarm need his OK: end with 'APPROVAL NEEDED: <action>'.\n"
                 f"5. Home control: if the text above has a [Home control: ...] note, do that one Home "

@@ -439,7 +439,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 log(f"speak silenced for {device} ({item['source']}, mode {item['mode']})")
                 return self._reply(200, {"id": None, "suppressed": True, "mode": item["mode"],
                                          "routed": item.get("routed"),
-                                         "message": "Silent mode: not spoken. Put the answer in your text reply."})
+                                         "message": "Silent mode: not spoken. Write the answer in your final reply (not NO_REPLY)."})
             if item.get("late_to"):
                 log(f"speak after the turn closed for {item['device']}: {item['late_to']}")
                 said = {"speaker": "Said on the speaker.", "telegram": "The speaker stopped listening: sent to Damon's Telegram instead."}
@@ -448,11 +448,11 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             if item.get("room") == "late":
                 log(f"speak too late for {item['device']}: dropped (Telegram has the reply)")
                 return self._reply(200, {"id": None, "dropped": "late", "message": "The room speaker stopped waiting: "
-                                         "not spoken. Don't retry; your text reply goes to Telegram."})
+                                         "not spoken. Don't retry; write the answer in your final reply (not NO_REPLY): it goes to Telegram."})
             device = item["device"]
             metrics.inc("omi_speak_queued_total", device=device)
             log(f"speak queued {item['id']} for {device} ({len(item['text'])} chars, {item['source']})")
-            return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"])})
+            return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"]), "next": speak.NEXT})
 
         def _text_turn(self, body: bytes):
             """POST /v1/voice/text-turn {device, text, ha_conversation_id?, satellite?}: a room speaker turn (room.py).
