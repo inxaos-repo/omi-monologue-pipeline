@@ -14,6 +14,7 @@ WALLACH_URL win. Tokens: ~/.config/omi/ingest-token and ~/.config/wallach/token 
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -245,7 +246,11 @@ def reply(id_, result=None, error=None):
     sys.stdout.flush()
 
 
+SAME_STEP_S = 0.3  # a model needs longer than this to read a result and answer
+
+
 def main():
+    unread = None  # (when, text) of a wallach_show result the next spoken line has to match
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -278,6 +283,7 @@ def main():
                 except Exception as e:  # noqa: BLE001
                     text, err = f"Failed: {type(e).__name__}: {e}", True
                 reply(id_, {"content": [{"type": "text", "text": text}], **({"isError": True} if err else {})})
+                unread = (time.monotonic(), text) if err or '"screen": "' in text and '"screen": "on' not in text else None
                 continue
             if p.get("name") == "ask":
                 a = p.get("arguments") or {}
@@ -316,6 +322,12 @@ def main():
             if not text:
                 reply(id_, {"content": [{"type": "text", "text": "error: empty text"}], "isError": True})
                 continue
+            if unread and time.monotonic() - unread[0] < SAME_STEP_S:  # written before the result was known
+                reply(id_, {"content": [{"type": "text", "text": f"NOT SPOKEN: wallach_show answered: {unread[1]} Call "
+                                         "speak again with what really happened."}], "isError": True})
+                unread = None
+                continue
+            unread = None
             try:
                 status, body = speak(text, a.get("device") or "omi-phone")
                 if '"suppressed": true' in body:

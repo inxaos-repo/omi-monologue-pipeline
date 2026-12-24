@@ -14,7 +14,7 @@ LIGHTS = ["light.living_room_lights", "light.desk"]
 
 @pytest.fixture
 def show(tmp_path):
-    st = {"showing": None, "calls": [], "lights": dict.fromkeys(LIGHTS, "on"), "fail": None, "stuck": False}
+    st = {"showing": None, "calls": [], "lights": dict.fromkeys(LIGHTS, "on"), "fail": None, "stuck": False, "said": []}
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
@@ -31,6 +31,9 @@ def show(tmp_path):
 
         def do_POST(self):
             b = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            if self.path.startswith("/v1/speak"):
+                st["said"].append(b["text"])
+                return self.out(202, {"id": "x"})
             st["calls"].append((self.path, b, self.headers["authorization"]))
             if st["fail"]:
                 return self.out(*st["fail"])
@@ -56,7 +59,7 @@ def show(tmp_path):
                                 "OMI_INGEST_TOKEN_FILE": str(tmp_path / "tok")})
         d = json.loads(r.stdout)["result"]
         return d if method != "tools/call" else (d["content"][0]["text"], d.get("isError", False))
-    call.st = st
+    call.st, call.env = st, tmp_path
     yield call
     srv.shutdown()
 
@@ -118,3 +121,44 @@ def test_screen_asleep_is_said(show):
     assert "asleep" in json.loads(show(what="k2-camera")[0])["screen"]
     show.st["lights"] = {LIGHTS[0]: "off", LIGHTS[1]: "unavailable"}
     assert json.loads(show(what="k2-camera")[0])["screen"].startswith("unknown")
+
+
+def session(show, *calls):
+    """Several calls in one server process; a number is a pause in seconds. -> the texts returned."""
+    import time
+    p = subprocess.Popen([sys.executable, str(SCRIPT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                         env={"OMI_MCP_CONFIG": str(show.env / "c.json"), "WALLACH_TOKEN_FILE": str(show.env / "tok"),
+                              "OMI_INGEST_TOKEN_FILE": str(show.env / "tok")})
+    n = 0
+    for c in calls:
+        if isinstance(c, (int, float)):
+            for _ in range(n): p.stdout.readline()
+            n = 0; time.sleep(c); continue
+        n += 1
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": "tools/call",
+                                  "params": {"name": c[0], "arguments": c[1]}}) + "\n"); p.stdin.flush()
+    out = [json.loads(p.stdout.readline())["result"]["content"][0]["text"] for _ in range(n)]
+    p.stdin.close(); p.wait(5)
+    return out
+
+
+SAY = ("speak", {"text": "Showing it now.", "device": "voice-pe-test"})
+K2 = ("wallach_show", {"what": "k2-camera"})
+
+
+def test_a_line_written_before_a_failed_result_is_not_spoken(show):
+    out = session(show, ("wallach_show", {"what": "k2-camera", "minutes": 45}), SAY)
+    assert out[1].startswith("NOT SPOKEN") and "at most 30" in out[1] and show.st["said"] == []
+
+
+def test_same_step_line_is_held_when_the_screen_is_asleep_but_not_when_it_shows(show):
+    session(show, K2, SAY)
+    assert show.st["said"] == ["Showing it now."]
+    show.st["lights"] = dict.fromkeys(LIGHTS, "off")
+    assert "asleep" in session(show, K2, SAY)[1] and len(show.st["said"]) == 1
+
+
+def test_after_reading_the_failure_it_may_speak(show):
+    show.st["fail"] = (400, {"problem": "no"})
+    session(show, K2, 0.5, ("speak", {"text": "That did not work.", "device": "voice-pe-test"}))
+    assert show.st["said"] == ["That did not work."]
