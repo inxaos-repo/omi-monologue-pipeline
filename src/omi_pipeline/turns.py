@@ -105,6 +105,12 @@ def open_turn(device: str | None = None) -> dict | None:
         return {k: v for k, v in tr.items() if k != "_t"} if tr else None
 
 
+def others_open(device: str) -> bool:
+    """True while any device other than `device` has a turn open."""
+    with _lock:
+        return any(d != device for d in _open)
+
+
 def start(device: str, wake: dict, t0: float) -> dict:
     flush()
     with _lock:

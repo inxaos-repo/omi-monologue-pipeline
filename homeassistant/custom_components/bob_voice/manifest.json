@@ -1,0 +1,13 @@
+{
+  "domain": "bob_voice",
+  "name": "Bob voice",
+  "after_dependencies": ["assist_pipeline", "intent"],
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["conversation"],
+  "documentation": "https://github.com/inxaos-repo/omi-monologue-pipeline/blob/main/homeassistant/README.md",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "requirements": [],
+  "version": "1.0.0"
+}

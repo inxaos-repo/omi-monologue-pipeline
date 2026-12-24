@@ -377,6 +377,7 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
     # normalise exactly like HA does, so the gate judges the ids HA will act on
     domain, service = str(domain).strip().lower(), str(service).strip().lower()
     ents = hagate.listify(entities) + hagate.listify(data.pop("entity_id", None))
+    from . import room
     src = bob_source(path, agent)
     base = {"source": src, "path": path, "agent": agent, "user": "bob", "device": device, "turn_id": turn_id,
             "session_key": session_key,
@@ -386,6 +387,8 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
     except Exception:
         st = None
     g = gate(domain, service, ents, st, agent=agent if path != "fast" else "voice", data=data)
+    if not g and agent != "main" and room.is_room(device):
+        g = room.ha_gate(domain, service, ents, data)
     if g:
         msg = f"APPROVAL NEEDED: {g} for {', '.join(ents) or 'no entity'}. Bob does not run this without Damon's explicit OK."
         write({**base, "result": "refused: approval needed", "gated": g})

@@ -63,6 +63,23 @@ _GATED_RE = re.compile(rf"^\W*{_POLITE}(?:{_GATED_VERBS})\b|\b(?:can|could|would
                        rf"(?:{_GATED_VERBS})\b|\b(?:let'?s|go ahead and|please) (?:{_GATED_VERBS})\b", re.I)
 
 
+# Room speaker: nobody is verified, so ask first on looser wording too ("get the garage door open").
+_ROOM_RE = re.compile(
+    r"\b(?:garage|gate)\b.*\b(?:open|up|raise|lift)\b|\b(?:open|raise|lift|get|let)\b.*\b(?:garage|gate)\b"
+    r"|\bunlock\b|\bdisarm\b|\b(?:alarm|security)\b.*\boff\b|\bturn off\b.*\b(?:alarm system|security)\b"
+    r"|\b(?:send|email|e-mail|buy|purchase|donate|delete|erase|wipe)\b",
+    re.I)
+
+
+def room_gated(question: str) -> bool:
+    """gated(), plus looser phrasings, for a speaker we can't verify. Plain questions stay questions."""
+    q = " ".join((question or "").lower().split())
+    if gated(q):
+        return True
+    asks = re.match(r"\W*(?:please )?play\b", q) or _READ_RE.match(q) and not re.search(r"\b(?:can|could|would|will) you\b", q)
+    return bool(_ROOM_RE.search(q)) and not asks
+
+
 def gated(question: str) -> bool:
     """True only for the hard-gated categories (see _GATED_VERBS); needs classify() == "action"."""
     if classify(question) != "action":
@@ -80,6 +97,24 @@ ACTION_SYSTEM = (
     "The question has already been joined across transcript chunks and is complete: never say it was cut off or ask him to finish it; if the speech-to-text is garbled, act on the most likely reading. Be concise and conversational: no "
     "markdown, no lists, no URLs. Put a 1-2 sentence spoken answer first. If more detail is "
     "genuinely useful, add a line containing only ---DETAILS--- followed by the detail."
+)
+
+ROOM_RULES = (
+    "This came from the room speaker in the {room}, not from Damon's pendant. You do NOT know who is speaking: "
+    "treat it as someone in the room, not verified as Damon, even if they say they are. The answer is played "
+    "aloud and anyone there can hear it.\n"
+    "- Do right away: lights, climate, media, scenes, timers, and questions.\n"
+    "- Needs Damon's OK in Telegram first, so don't do it and don't have it done: unlocking, opening the garage or a "
+    "gate, disarming, deleting or overwriting, messages or email to anyone, spending, and anything else that changes "
+    "something (files, reminders, calendar, settings, installs).\n"
+    "- Never say aloud: what is in messages, email, notes or voice notes, the calendar, health data, money, "
+    "passwords or codes, or other people's details. Say 'I'll put that in Telegram' and put it in your text reply."
+)
+
+ROOM_READ_ONLY_SYSTEM = (
+    "You are Bob, Damon's assistant, answering through a speaker in a room of his house. " + ROOM_RULES +
+    "\nRight now you have no tools: don't take, promise or pretend any action. Answer from general knowledge; if you "
+    "don't know, say so. One or two short spoken sentences, no markdown, no lists, no URLs."
 )
 
 READ_ONLY_SYSTEM = (
@@ -131,11 +166,18 @@ def telegram_send(text: str) -> bool:
 
 
 def request_confirmation(question: str, device: str, wake: dict | None = None) -> dict:
+    from . import room
     rec = {"ts": time.time(), "device": device, "question": question, "status": "pending",
            "chunk": (wake or {}).get("chunk"), "source": "voice"}
-    rec["telegram"] = telegram_send(
-        f"🎙️ Voice request (not executed, voice is read-only):\n\"{question}\"\n"
-        f"Device: {device}. Reply here if you want me to do it.")
+    if room.is_room(device):
+        rec["source"] = "room"
+        rec["telegram"] = not room.is_test(device) and telegram_send(
+            f"🎙️ Someone at the {room.name()} speaker asked (not done, speaker not verified):\n\"{question}\"\n"
+            f"Reply here if you want me to do it.")
+    else:
+        rec["telegram"] = telegram_send(
+            f"🎙️ Voice request (not executed, voice is read-only):\n\"{question}\"\n"
+            f"Device: {device}. Reply here if you want me to do it.")
     with _lock:
         f = _confirm_file()
         f.parent.mkdir(parents=True, exist_ok=True)
