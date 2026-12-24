@@ -1,0 +1,209 @@
+"""Several room speakers: who is asking, where the late answer goes, which receiver is meant."""
+import json
+import threading
+import uuid
+
+import pytest
+
+from omi_pipeline import haact, halisten, ledger, musicmove, outreach, responder, room
+from test_room import Gateway, env, post, srv  # noqa: F401
+
+PE, LOFT = "voice-pe", "pinevoice"
+S_PE, S_LOFT = "assist_satellite.pe", "assist_satellite.pinevoice"
+QUIET = next(n for n in dir(outreach) if "quiet" in n.lower() and callable(getattr(outreach, n)))
+
+
+@pytest.fixture(autouse=True)
+def two(monkeypatch, env):  # noqa: F811
+    monkeypatch.setenv("OMI_ROOM_SATELLITE", S_PE)
+    monkeypatch.setenv("OMI_ROOM_SPEAKERS", json.dumps({LOFT: {"satellite": S_LOFT, "name": "Loft", "music": "loft"}}))
+    monkeypatch.setenv("OMI_PRIVATE_DEVICES", "omi-phone,voice-pe,pinevoice")
+    monkeypatch.setenv("OMI_ONE_BRAIN", "*")
+    monkeypatch.setenv("OMI_ROOM_WAIT_S", "0.1")
+    monkeypatch.setattr(outreach, QUIET, lambda *a, **k: False)
+    haact.reset()
+    yield
+    haact.reset()
+
+
+def live(monkeypatch, **st):
+    monkeypatch.setitem(haact._states_cache, "live", True)
+    monkeypatch.setitem(haact._states_cache, "states", [{"entity_id": f"assist_satellite.{k}", "state": v} for k, v in st.items()])
+
+
+def test_named_satellite(monkeypatch):
+    assert room.from_satellite(PE, S_LOFT) == LOFT and room.from_satellite(PE, S_PE) == PE
+    new = room.from_satellite(PE, "assist_satellite.Guest_Room!")
+    assert new == "satellite-guest-room" and room.is_room(new) and not room.is_private(new) and room.agent(new) == "voice-room" and room.name(new) == "guest room"
+    assert room.from_satellite("voice-pe-test", S_LOFT) == "voice-pe-test"
+
+
+def test_without_a_name_the_one_that_listens(monkeypatch):
+    assert room.from_satellite(PE, None) == PE  # no live view of HA
+    for st, dev in (({"pe": "idle", "pinevoice": "processing"}, LOFT), ({"pe": "listening", "pinevoice": "idle"}, PE), ({"pe": "processing", "pinevoice": "listening"}, PE),
+                    ({"pe": "idle", "pinevoice": "idle"}, PE), ({"other": "processing"}, PE)):
+        live(monkeypatch, **st)
+        assert room.from_satellite(PE, None) == dev, st
+
+
+def test_nothing_changes_while_no_satellite_is_set(monkeypatch):
+    monkeypatch.setenv("OMI_ROOM_SATELLITE", ""); monkeypatch.setenv("OMI_ROOM_SPEAKERS", "")
+    assert room.from_satellite(PE, S_LOFT) == PE
+    monkeypatch.setenv("OMI_ROOM_SPEAKERS", "[broken")
+    assert room.from_satellite(PE, S_LOFT) == PE and room.is_room(PE) and not room.is_room(LOFT)
+
+
+def test_turn_over_http_goes_to_its_own_lane(srv, monkeypatch):  # noqa: F811
+    seen = []
+    monkeypatch.setattr(room, "run", lambda d, t, c=None, **k: seen.append(d) or {"text": "ok", "kind": "x", "turn_id": "1", "late": False})
+    for s in (S_LOFT, S_PE, None):
+        post(f"{srv}/v1/voice/text-turn", {"device": PE, "text": "hi", "satellite": s})
+    assert seen == [LOFT, PE, PE]
+
+
+def test_prompt_session_and_music_of_each(monkeypatch):
+    for dev, name, key, q in ((LOFT, "Loft", "hook:voice:room-pinevoice", "What is a good jazz record?"), (PE, "living room", "hook:voice:room", "Who painted the Mona Lisa?")):
+        gw = Gateway(monkeypatch, "Okay.")
+        room.run(dev, q, be=gw)
+        b = gw.bodies[-1]
+        assert b["sessionKey"] == key and b["agentId"] == "voice" and f"the {name} speaker. Heard by: Damon" in b["message"]
+        assert ("without a room means the loft" in b["message"]) is (dev == LOFT)
+
+
+def test_late_answer_on_the_speaker_that_asked(monkeypatch, env):  # noqa: F811
+    said = []
+    monkeypatch.setattr(haact, "_default_call", lambda *a: said.append(a[3]["entity_id"]) or {"ok": True})
+    room._turns[PE] = {"id": "f" * 8, "device": PE, "at": 0, "open": True, "lines": []}  # the other room is talking
+    assert room.late(LOFT + "-t1a2b3c4d", "Done.") == "speaker" and said == [S_LOFT]
+    assert room.late(PE, "Done.") == "telegram" and "living room speaker" in env[-1]
+    room._turns.clear()
+    assert room.late(PE, "Done.") == "speaker" and said[-1] == S_PE
+
+
+def test_line_without_an_address_is_not_guessed_between_two(monkeypatch):
+    for d in (PE, LOFT):
+        room._turns[d] = {"id": "a" * 8, "device": d, "at": 9e12, "open": True, "agent": True, "lines": []}
+    assert room.misdirected("omi-phone") is None
+    room._turns.clear()
+
+
+def test_both_hear_one_sentence_and_one_answers(monkeypatch, env):  # noqa: F811
+    for _ in range(5):
+        ledger.reset()
+        got, go = [], threading.Barrier(2)
+        def hear(d):
+            go.wait(); got.append(ledger.admit("omi-wake-pe", d, "turn off the office lights"))
+        ts = [threading.Thread(target=hear, args=(d,)) for d in (PE, LOFT)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        assert sorted(g["act"] for g in got) == [False, True], got
+
+
+def test_play_and_volume_mean_this_room(monkeypatch, env):  # noqa: F811
+    moved, vol = [], []
+    monkeypatch.setattr(haact, "enabled", lambda: True); monkeypatch.setattr(haact, "configured", lambda: True); monkeypatch.setattr(musicmove, "enabled", lambda: True)
+    monkeypatch.setattr(responder.musicmove, "execute", lambda c, **k: moved.append((k["device"], c["source"])) or {"ok": True, "text": "Playing in the loft."})
+    monkeypatch.setattr(responder.media, "enabled", lambda: True)
+    monkeypatch.setattr(responder.media, "execute", lambda c, **k: vol.append((k["device"], c["cmd"], k.get("volume_player"))) or {"ok": True, "text": "Okay."})
+    monkeypatch.setattr(ledger, "admit", lambda *a, **k: {"act": True, "reason": "new", "event_id": "e", "ref": None})  # same words twice on purpose
+    for d in (LOFT, PE):
+        room.run(d, "Play the music.", be=Gateway(monkeypatch, "Okay.")); room.run(d, "Turn the volume up.", be=Gateway(monkeypatch, "Okay."))
+    rx = musicmove.target("loft")["volume"][0]
+    assert moved == [(LOFT, musicmove.target("loft")["source"])]
+    assert (LOFT, "volume_up", rx) in vol and (PE, "volume_up", None) in vol and any(v[:2] == (PE, "play") for v in vol)
+
+
+def test_volume_uses_the_receiver_only_while_it_is_on(monkeypatch):
+    from omi_pipeline import media
+    monkeypatch.setenv("OMI_HASS_URL", "http://ha"); monkeypatch.setenv("OMI_HASS_TOKEN", "t")
+    st = lambda rx: [{"entity_id": "media_player.spotify_damon", "state": "playing", "attributes": {"volume_level": 0.5}}, {"entity_id": "media_player.rx", "state": rx, "attributes": {"volume_level": 0.6}}]  # noqa: E731
+    for s, e in (("on", "media_player.rx"), ("off", "media_player.spotify_damon"), ("unavailable", "media_player.spotify_damon")):
+        got = []
+        monkeypatch.setattr(haact, "states", lambda **k: st(s)); monkeypatch.setattr(haact, "call", lambda d, sv, data, **k: got.append(k["entities"][0]) or {"ok": True})
+        media.execute({"cmd": "volume_up"}, volume_player="media_player.rx")
+        assert got == [e]
+
+
+MA, RX, SP = "media_player.loft_ma", "media_player.rx", "media_player.spotify_damon"
+
+
+@pytest.fixture
+def loft(monkeypatch, tmp_path):
+    """The Loft as set up after the move: music plays on MA, its loudness is the receiver's."""
+    from omi_pipeline import duck
+    st = {SP: ("playing", 0.7), MA: ("playing", 1.0), RX: ("on", 0.6)}
+    calls = []
+    def call(domain, service, data, target):
+        e = target["entity_id"][0]
+        calls.append((e, service, data.get("volume_level")))
+        if service == "volume_set":
+            st[e] = (st[e][0], data["volume_level"])
+        return {}
+    one = lambda e: {"entity_id": e, "state": st[e][0], "attributes": {"volume_level": st[e][1]}}  # noqa: E731
+    for k, v in {"OMI_DUCK": "1", "OMI_HASS_URL": "http://ha", "OMI_HASS_TOKEN": "t", "OMI_VOLUME_OF": json.dumps({MA: RX}),
+                 "OMI_ROOM_SPEAKERS": json.dumps({LOFT: {"satellite": S_LOFT, "name": "Loft", "music": "loft", "player": MA}})}.items():
+        monkeypatch.setenv(k, v)
+    duck.reset(); duck._getter, duck._caller = one, call
+    monkeypatch.setattr(haact, "_default_call", call); monkeypatch.setattr(haact, "states", lambda **k: [one(e) for e in st]); monkeypatch.setattr(haact, "state_of", one)
+    yield st, calls
+    duck.reset()
+
+
+def sat(state, eid=S_LOFT):
+    halisten.on_state({"entity_id": eid, "new_state": {"entity_id": eid, "state": state, "context": {"id": uuid.uuid4().hex}}})
+
+
+def wait(f):
+    import time
+    end = time.time() + 2
+    while time.time() < end and not f():
+        time.sleep(0.01)
+    return f()
+
+
+def test_loft_dips_the_receiver_and_never_spotify(loft):
+    st, calls = loft
+    sat("listening"); assert wait(lambda: calls == [(RX, "volume_set", 0.12)])
+    sat("processing"); sat("responding"); sat("idle")
+    assert wait(lambda: len(calls) == 2) and calls[1] == (RX, "volume_set", 0.6) and st[SP][1] == 0.7
+    st[RX] = ("off", 0.6)
+    sat("listening"); sat("idle", S_PE); sat("listening", S_PE)
+    assert not wait(lambda: len(calls) > 2)
+
+
+def test_phone_dips_the_receiver_when_the_loft_player_plays(loft, monkeypatch):
+    from omi_pipeline import duck
+    st, calls = loft
+    st[SP] = ("paused", 0.7)
+    monkeypatch.setitem(haact._states_cache, "states", haact.states()); monkeypatch.setitem(haact._states_cache, "t", 9e12)
+    duck.on_wake("omi-phone", 1).join(2)
+    assert calls == [(RX, "volume_set", 0.12)] and duck.restore("omi-phone") and st[RX][1] == 0.6
+
+
+def test_loft_controls_its_own_player_first(loft):
+    from omi_pipeline import media
+    st, calls = loft
+    go = lambda c: media.execute({"cmd": c}, device=LOFT, room_player=MA, volume_player=RX)  # noqa: E731
+    go("pause"); go("volume_up")
+    assert calls == [(MA, "media_pause", None), (RX, "volume_set", 0.7)]
+    st[MA] = ("idle", 1.0); go("pause")
+    assert calls[-1] == (SP, "media_pause", None)
+    st[MA] = ("paused", 1.0); go("play")
+    assert calls[-1] == (MA, "media_play", None)
+
+
+def test_before_the_move_it_is_a_speaker_like_the_other(monkeypatch):
+    monkeypatch.setenv("OMI_ROOM_SPEAKERS", json.dumps({LOFT: {"satellite": S_LOFT, "name": "PineVoice"}}))
+    from omi_pipeline import duck
+    monkeypatch.setattr(duck, "on_wake", lambda *a: pytest.fail("dipped"))
+    sat("listening")
+    gw = Gateway(monkeypatch, "Okay."); room.run(LOFT, "What is a good jazz record?", be=gw)
+    assert "the PineVoice speaker" in gw.bodies[-1]["message"] and "Loft" not in gw.bodies[-1]["message"] and "without a room" not in gw.bodies[-1]["message"]
+
+
+def test_two_pods_dip_once(loft):
+    from omi_pipeline import duck
+    ev = {"entity_id": S_LOFT, "new_state": {"entity_id": S_LOFT, "state": "listening", "context": {"id": "same"}}}
+    halisten.on_state(ev); assert wait(lambda: len(loft[1]) == 1)
+    duck._dips[RX]["timer"].cancel(); duck._dips.clear()  # the other pod knows nothing of this dip
+    halisten.on_state(ev); halisten.on_state({**ev, "new_state": {**ev["new_state"], "state": "processing"}})
+    assert not wait(lambda: len(loft[1]) > 1)

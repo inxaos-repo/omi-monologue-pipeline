@@ -90,10 +90,14 @@ class BobConversationEntity(
             if response is not None:
                 text = response.speech.get("plain", {}).get("speech", "")
                 return self._result(user_input, chat_log, text, False, response)
-        text, more = await self._ask_bob(user_input.text, chat_log.conversation_id)
+        text, more = await self._ask_bob(
+            user_input.text, chat_log.conversation_id, user_input.satellite_id
+        )
         return self._result(user_input, chat_log, text, more)
 
-    async def _ask_bob(self, text: str, conversation_id: str) -> tuple[str, bool]:
+    async def _ask_bob(
+        self, text: str, conversation_id: str, satellite_id: str | None
+    ) -> tuple[str, bool]:
         """Return (what to say, whether Bob asked something)."""
         data = self.entry.data
         try:
@@ -103,6 +107,8 @@ class BobConversationEntity(
                     "device": data[CONF_DEVICE],
                     "text": text[:500],
                     "ha_conversation_id": conversation_id,
+                    # omi-ingest turns this into the speaker's own device name
+                    "satellite": satellite_id,
                 },
                 headers={"Authorization": f"Bearer {data[CONF_TOKEN]}"},
                 timeout=aiohttp.ClientTimeout(total=TIMEOUT_S),

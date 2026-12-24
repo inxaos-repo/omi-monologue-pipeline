@@ -398,7 +398,16 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         return {"ok": False, "gated": True, "approval": msg}
     if not configured():
         return {"ok": False, "error": "no HA config"}
-    send = lambda: _send(base, domain, service, data, ents, caller, src)  # noqa: E731
+    def send():
+        if domain != "media_player":
+            return _send(base, domain, service, data, ents, caller, src)
+        from . import duck
+        duck.on_volume_call(ents, service, data, before=True, device=device)
+        r = _send(base, domain, service, data, ents, caller, src)
+        if r.get("ok"):
+            duck.on_volume_call(ents, service, data, before=False)
+        return r
+
     if door:
         r = garage.move(service, ents[0], send)
         write({**base, "result": "door: " + r["message"], "door": r.get("door")})

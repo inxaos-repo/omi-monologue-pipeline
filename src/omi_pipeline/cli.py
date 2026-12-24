@@ -8,6 +8,7 @@ import os
 import shutil
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -454,6 +455,8 @@ def serve(folder: Path, args) -> None:
     from . import responder  # Hey Bob spoken answers (#49); no-op unless OMI_ANSWER_ENABLED=1
     responder.start_ticker(Path(args.archive_dir).expanduser())
     from . import halisten  # HA action log listener; OMI_HA_LISTEN=0 disables
+    from . import duck  # music a restart left low
+    threading.Thread(target=duck.recover, daemon=True, name="duck-recover").start()
     try:
         halisten.start()
     except Exception as e:  # never block ingest on HA

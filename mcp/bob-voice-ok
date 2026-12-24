@@ -74,7 +74,7 @@ def ask(device, request, action):
             return "Already waiting for Damon's tap in Telegram. Not asked again."
         if sum(r["status"] == "waiting" and now - r["at"] < LIFE for r in d.values()) >= WAITING_MAX:
             raise No("Not sent: too many requests are waiting for a tap already.")
-        i, r = secrets.token_hex(3), {"code": secrets.token_hex(8), "at": now, "device": device, "where": "living room speaker" if base.startswith("voice-pe") else base,
+        i, r = secrets.token_hex(3), {"code": secrets.token_hex(8), "at": now, "device": device, "where": speaker_name(base),
                                       "request": request, "action": action, "status": "waiting"}
         if base.endswith("-test"):
             return "Test turn: nothing was sent."
@@ -125,6 +125,14 @@ def ingest(path, body=None):
     q = urllib.request.Request(c["ingest_url"].rstrip("/") + path, None if body is None else json.dumps(body).encode(),
                                {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
     return json.loads(urllib.request.urlopen(q, timeout=30).read() or b"{}")
+
+
+def speaker_name(device):
+    try:
+        n = ingest("/v1/speaker?" + urllib.parse.urlencode({"device": device})).get("name")
+    except (OSError, ValueError):
+        n = None
+    return f"{n} speaker" if n else device
 
 
 def heard_by(device):

@@ -82,7 +82,7 @@ class AnthropicAnswer:
                 f"speech-to-text):\n{context[-3000:] or '(nothing)'}\n\n"
                 + (f"{mc}\n\n" if (mc := media_context(device)) else "") + f"Question: {question}")
         body = {"model": model, "max_tokens": int(_f("OMI_ANSWER_MAX_TOKENS", "500")),
-                "system": voiceguard.ROOM_READ_ONLY_SYSTEM.format(room=room.name()) if room.is_room(device)
+                "system": voiceguard.ROOM_READ_ONLY_SYSTEM.format(room=room.name(device)) if room.is_room(device)
                 else voiceguard.READ_ONLY_SYSTEM,
                 "messages": [{"role": "user", "content": user}]}  # no "tools": read-only by construction
         req = urllib.request.Request("https://api.anthropic.com/v1/messages", json.dumps(body).encode(),
@@ -112,10 +112,10 @@ class OpenClawAnswer:
         cal = roomcal.note(question)
         handoff = ("6. This is a test turn: never use sessions_send." if room.is_test(device) else
                    f"6. Only for a lookup you can't do yourself (never the calendar), hand off with sessions_send (sessionKey {MAIN_SESSION}), message = "
-                   f"\"[Room speaker handoff, speaker NOT verified as Damon] Someone at the {room.name()} speaker asked: '<their "
+                   f"\"[Room speaker handoff, speaker NOT verified as Damon] Someone at the {room.name(device)} speaker asked: '<their "
                    f"words>'. Look things up only and report in Telegram. Anything that changes, sends, spends or deletes "
                    f"something: don't do it, ask Damon for his OK in Telegram first.\" Never write that Damon said it.")
-        return (f"[ROOM SPEAKER REQUEST]\n{voiceguard.ROOM_RULES.format(room=room.name())}\n\n"
+        return (f"[ROOM SPEAKER REQUEST]\n{voiceguard.ROOM_RULES.format(room=room.name(device))}\n\n"
                 + (f"{context[-3000:]}\n\n" if context.strip() else "")
                 + (f"{mc}\n\n" if (mc := media_context(device)) else "")
                 + (f"{cal}\n\n" if cal else "") +
@@ -123,7 +123,7 @@ class OpenClawAnswer:
                 f"How to answer (these steps win over your AGENTS.md for this request):\n"
                 f"1. {speak_step} No 'on it' lines.\n"
                 f"2. Your normal reply is sent to Damon in Telegram: the full answer, plus who asked "
-                f"(\"{room.name()} speaker\").\n"
+                f"(\"{room.name(device)} speaker\").\n"
                 f"3. If it depends on earlier conversation you may read the main Telegram session with sessions_history "
                 f"(sessionKey {MAIN_SESSION}), but follow the never-say-aloud list.\n"
                 f"4. Home control: use omi__ha_call with agent=\"voice\", device=\"{room.split(device)[0]}\" and the turn_id from a "
@@ -138,11 +138,15 @@ class OpenClawAnswer:
     def one_prompt(self, question: str, context: str, device: str) -> str:
         """Every speaker, one prompt: only the facts of this turn. What Bob may do and say is in the voice AGENTS.md."""
         shared = not room.is_private(device)
-        where = "his phone or pendant" if room.is_personal(device) else f"the {room.name()} speaker" if room.is_room(device) else f"the speaker {device}"
+        where = "his phone or pendant" if room.is_personal(device) else f"the {room.name(device)} speaker" if room.is_room(device) else f"the speaker {device}"
         cal = "" if room.is_personal(device) else roomcal.note(question)
+        music = musicmove.target(room.music(device) or "")
         return (f"[SPOKEN REQUEST]\n"
                 f"From: {where}. Heard by: {'everyone in the room' if shared else 'Damon'}. Speaker verified: no.\n"
                 f"Speak to: {'nobody, SILENT MODE is on: answer in text only' if not mode.speech_allowed() else 'device = ' + chr(34) + (room.reply_device(device) if room.is_room(device) else device) + chr(34)}\n"
+                + (f"Music asked for without a room means {music['name']}: "
+                   + (f"Music Assistant music plays on {room.player(device)}; " if room.player(device) else "")
+                   + f"Spotify goes there with the music_move tool; the volume is {music['volume'][0]}.\n" if music and music.get("volume") else "")
                 + ("Test turn: message nobody, start no helper.\n" if room.is_test(device) else "")
                 + (f"\nJust before (noisy speech-to-text):\n{context[-3000:]}\n" if context.strip() else "")
                 + (f"\n{mc}\n" if (mc := media_context(device)) else "")
@@ -383,6 +387,21 @@ def _confirm_line(device: str, c: dict) -> str:
 
 
 def handle(device: str, wake: dict, be=None) -> dict:
+    """One turn. However it ends, the music comes back: at once when nothing will be said, else when it was said."""
+    rec = None
+    try:
+        rec = _handle(device, wake, be)
+        return rec
+    finally:
+        try:
+            if rec is None or not turns.awaits_voice(device) and (rec.get("kind") != "delegated" or not mode.speech_allowed()):
+                from . import duck
+                duck.on_turn_end(device)
+        except Exception as e:  # noqa: BLE001
+            print(f"[duck] end of turn: {e}", flush=True)
+
+
+def _handle(device: str, wake: dict, be=None) -> dict:
     t0 = time.time()
     q = wake["question"]
     rec = {"ts": t0, "device": device, "question": q, "chunk": wake.get("chunk"),
@@ -417,6 +436,11 @@ def handle(device: str, wake: dict, be=None) -> dict:
         _log(rec)
         return rec
     mm = musicmove.classify(q) if musicmove.enabled() and haact.enabled() else None
+    here = musicmove.target(room.music(device) or "") if musicmove.enabled() and haact.enabled() else None
+    own = room.player(device)
+    if here and not mm and (media.classify(q) or {}).get("cmd") == "play" and (haact.state_of(own) or {} if own else {}).get("state") not in ("playing", "paused"):
+        # "play some music" in a room with its own receiver
+        mm = {"action": "music_move", **here}
     if mm:  # 'play in the media room' / 'move the music to the loft': Spotify source switch, no LLM
         turns.mark(device, "dispatch")
         r = _act_and_say(lambda: musicmove.execute(mm, device=device, turn_id=tid, transcript=q),
@@ -436,7 +460,8 @@ def handle(device: str, wake: dict, be=None) -> dict:
             if mc.get("cmd") in ("volume_up", "volume_down", "volume_set", "mute", "unmute"):
                 from . import duck  # the command owns the volume now: un-duck first, no later restore
                 duck.release_for_volume(device)
-            return media.execute(mc, device=device, turn_id=tid, transcript=q)
+            return media.execute(mc, device=device, turn_id=tid, transcript=q,
+                                 room_player=own, volume_player=here["volume"][0] if here and here.get("volume") else None)
         r = _act_and_say(_media_run, media.provisional(mc), device, "voice-media")
         if r.get("already"):
             ledger.already_done(wake.get("ledger"), r["already"])

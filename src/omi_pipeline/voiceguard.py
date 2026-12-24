@@ -178,7 +178,7 @@ def request_confirmation(question: str, device: str, wake: dict | None = None) -
     if room.is_room(device):
         rec["source"] = "room"
         rec["telegram"] = not room.is_test(device) and telegram_send(
-            f"🎙️ Someone at the {room.name()} speaker asked (not done, speaker not verified):\n\"{question}\"\n"
+            f"🎙️ Someone at the {room.name(device)} speaker asked (not done, speaker not verified):\n\"{question}\"\n"
             f"Reply here if you want me to do it.")
     else:
         rec["telegram"] = telegram_send(

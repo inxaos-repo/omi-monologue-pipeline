@@ -26,9 +26,9 @@ async def flow(hass, omi):
         "bob_voice", context={"source": "user"}, data={"url": omi.url + "/", "token": "tok", "device": "voice-pe"})
 
 
-async def say(hass, text, device_id=None):
+async def say(hass, text, device_id=None, satellite_id=None):
     r = await conversation.async_converse(hass, text, None, Context(), language="en",
-                                          agent_id="conversation.bob_voice", device_id=device_id)
+                                          agent_id="conversation.bob_voice", device_id=device_id, satellite_id=satellite_id)
     return r.response.speech.get("plain", {}).get("speech"), r
 
 
@@ -81,3 +81,9 @@ async def test_config_flow_errors(hass, omi, status, body, err):
         assert await async_setup_component(hass, c, {})
     omi.status, omi.reply = status, body
     assert (await flow(hass, omi))["errors"] == {"base": err}
+
+
+async def test_names_the_satellite(hass, agent, omi):
+    await say(hass, "hello", satellite_id="assist_satellite.pinevoice")
+    await say(hass, "hello")
+    assert [c[0]["satellite"] for c in omi.calls] == ["assist_satellite.pinevoice", None]

@@ -13,10 +13,12 @@ differs is the listener: whoever is in the room, not verified as Damon.
 
 Env: OMI_ROOM_ENABLED (1), OMI_ROOM_DEVICES (voice-pe), OMI_ROOM_WAIT_S (20), OMI_ROOM_SESSION_KEY
 (hook:voice:room), OMI_ROOM_NAME (living room), OMI_ONE_BRAIN (off), OMI_ROOM_SATELLITE (unset),
+OMI_ROOM_SPEAKERS (more speakers, see speakers()),
 OMI_PRIVATE_DEVICES (omi-phone,voice-pe), OMI_PERSONAL_DEVICES (omi-phone), OMI_ROOM_AGENT (voice-room).
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -24,6 +26,7 @@ import time
 import uuid
 
 TEST = "-test"
+UNKNOWN = "satellite-"
 _TAG = re.compile(r"^(.+)-t([0-9a-f]{8})$")
 _cv = threading.Condition()
 _turns: dict[str, dict] = {}    # device -> newest turn
@@ -46,8 +49,74 @@ def enabled() -> bool:
     return os.environ.get("OMI_ROOM_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
 
 
-def name() -> str:
-    return os.environ.get("OMI_ROOM_NAME", "living room")
+def _first() -> list[str]:
+    return [x.strip() for x in os.environ.get("OMI_ROOM_DEVICES", "voice-pe").split(",") if x.strip()]
+
+
+def speakers() -> dict[str, dict]:
+    """Room speakers: device -> {satellite, name, music}. OMI_ROOM_SPEAKERS is JSON:
+    {"loft-speaker": {"satellite": "assist_satellite.x", "name": "Loft", "music": "loft", "player": "media_player.y"}}.
+    music = a musicmove target that is meant when no room is named; player = the room's own player, turned down while it listens. The ones in OMI_ROOM_DEVICES share OMI_ROOM_NAME and OMI_ROOM_SATELLITE."""
+    out = {d: {"name": os.environ.get("OMI_ROOM_NAME", "living room"), "satellite": os.environ.get("OMI_ROOM_SATELLITE", "")} for d in _first()}
+    try:
+        more = json.loads(os.environ.get("OMI_ROOM_SPEAKERS") or "{}")
+        out.update({str(d): {**out.get(d, {}), **c} for d, c in more.items() if isinstance(c, dict)})
+    except (ValueError, AttributeError):
+        print("[room] OMI_ROOM_SPEAKERS is not a JSON object: ignored", flush=True)
+    return out
+
+
+def _conf(device: str | None) -> dict:
+    return speakers().get(split(device)[0].removesuffix(TEST), {})
+
+
+def name(device: str | None = None) -> str:
+    base = split(device)[0].removesuffix(TEST)
+    return _conf(device).get("name") or (base.removeprefix(UNKNOWN).replace("-", " ") if base.startswith(UNKNOWN) else os.environ.get("OMI_ROOM_NAME", "living room"))
+
+
+def music(device: str | None) -> str | None:
+    return _conf(device).get("music")
+
+
+def player(device: str | None) -> str | None:
+    return _conf(device).get("player")
+
+
+def on_satellite(data: dict) -> None:
+    """A state_changed event from HA: turn the room's own player down while its speaker listens and answers."""
+    eid, new = str(data.get("entity_id") or ""), (data.get("new_state") or {}).get("state")
+    if not eid.startswith("assist_satellite."):
+        return
+    dev = next((d for d, c in speakers().items() if c.get("satellite") == eid and c.get("player")), None)
+    if not dev:
+        return
+    from . import duck, ledger
+    now = time.time()
+    if new == "listening" and not duck.ducked(dev) and ledger.claim(f"dip:{eid}:{(data['new_state'].get('context') or {}).get('id') or int(now)}", now):
+        duck.on_wake(dev, int(now * 1000), player(dev))  # claimed: in a rollout both pods see this event
+    elif new in ("listening", "processing", "responding"):
+        if duck.ducked(dev):
+            duck.on_wake(dev, int(now * 1000), player(dev))  # still busy: keep it down
+    else:
+        duck.on_turn_end(dev)
+
+
+def from_satellite(device: str, satellite: str | None) -> str:
+    """Which speaker is this? HA's bob_voice names one fixed device for all of them, plus the satellite it came from. Without
+    that name (bob_voice before 1.1) it is the one satellite that HA shows as listening right now. A satellite that isn't
+    listed becomes a speaker of its own, which counts as shared."""
+    by = {c["satellite"]: d for d, c in speakers().items() if c.get("satellite")}
+    if is_test(device) or not by:
+        return device
+    if satellite:
+        return by.get(satellite) or UNKNOWN + re.sub(r"[^a-z0-9]+", "-", satellite.split(".")[-1].lower()).strip("-")[:40]
+    from . import haact
+    if not haact._states_cache["live"]:
+        return device
+    on = [s["entity_id"] for s in haact._states_cache["states"] or [] if str(s.get("entity_id")).startswith("assist_satellite.")
+          and s.get("state") in ("listening", "processing")]
+    return by.get(on[0], device) if len(on) == 1 else device
 
 
 def split(device: str | None) -> tuple[str, str | None]:
@@ -62,7 +131,7 @@ def is_test(device: str | None) -> bool:
 
 def is_room(device: str | None) -> bool:
     d = split(device)[0].removesuffix(TEST)
-    return bool(d) and d in {x.strip() for x in os.environ.get("OMI_ROOM_DEVICES", "voice-pe").split(",")}
+    return bool(d) and (d in speakers() or d.startswith(UNKNOWN))
 
 
 def _named(device: str | None, var: str, default: str) -> bool:
@@ -86,7 +155,7 @@ def agent(device: str | None) -> str:
 
 
 def session_key(device: str) -> str:
-    if one_brain(device) and not is_test(device) and not is_room(device):
+    if not is_test(device) and split(device)[0] not in _first():
         return "hook:voice:room-" + re.sub(r"[^a-z0-9-]", "-", split(device)[0].lower())[:40]
     return "hook:voice:roomtest" if is_test(device) else os.environ.get("OMI_ROOM_SESSION_KEY", "hook:voice:room")
 
@@ -112,7 +181,7 @@ def offer(item: dict) -> bool:
         item["late_to"] = late(dev, item["text"])
     elif not ok and not is_test(dev) and item.get("source") not in ("api", "voice-ack"):
         from . import voiceguard  # made here, not by the agent: Telegram doesn't have it yet
-        voiceguard.telegram_send(f"🎙️ (room speaker, too late to say aloud) {item['text']}")
+        voiceguard.telegram_send(f"🎙️ ({name(dev)} speaker, too late to say aloud) {item['text']}")
     return ok
 
 
@@ -124,19 +193,19 @@ def one_brain(device: str | None) -> bool:
 
 def late(device: str, text: str) -> str:
     """A result that comes after the turn closed: said on the speaker that asked, else Telegram. -> speaker | telegram | lost.
-    OMI_ROOM_SATELLITE = the speaker's assist_satellite entity (unset = Telegram only).
+    Needs the speaker's assist_satellite entity (none = Telegram only).
     Not said on a shared speaker: the job may have started before guest mode, with Damon's notes."""
     from . import haact, mode, outreach, voiceguard
-    sat = os.environ.get("OMI_ROOM_SATELLITE", "")
+    sat = _conf(device).get("satellite")
     with _cv:
-        busy = any(t["open"] for t in _turns.values())  # don't talk over the next question
+        busy = bool((_turns.get(split(device)[0]) or {}).get("open"))  # don't talk over the next question
     if sat and is_private(device) and not busy and mode.speech_allowed() and not outreach.quiet_hours():
         try:
             if haact._default_call("assist_satellite", "announce", {"message": text}, {"entity_id": sat}).get("ok"):
                 return "speaker"
         except Exception:  # noqa: BLE001
             pass
-    return "telegram" if voiceguard.telegram_send(f"🎙️ ({name()} speaker) {text}") else "lost"
+    return "telegram" if voiceguard.telegram_send(f"🎙️ ({name(device)} speaker) {text}") else "lost"
 
 
 def misdirected(device: str) -> str | None:
@@ -146,7 +215,8 @@ def misdirected(device: str) -> str | None:
         return None
     from . import turns
     with _cv:
-        t = next((t for t in _turns.values() if t["open"] and t.get("agent") and not _text(t["lines"])), None)
+        ts = [t for t in _turns.values() if t["open"] and t.get("agent") and not _text(t["lines"])]
+        t = ts[0] if len(ts) == 1 else None  # two speakers waiting: don't guess which
     if not t or turns.others_open(t["device"]):
         return None
     return f"{t['device']}-t{t['id']}"

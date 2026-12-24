@@ -307,7 +307,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(401, {"error": "unauthorized"})
                 from . import room
                 dev = parse_qs(urlparse(self.path).query).get("device", [""])[0]
-                return self._reply(200, {"private": room.is_private(dev)})
+                return self._reply(200, {"private": room.is_private(dev), "name": room.name(dev) if room.is_room(dev) else None})
             if urlparse(self.path).path.startswith("/v1/speak"):
                 return self._speak_get()
             self._reply(404, {"error": "not found"})
@@ -455,7 +455,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"])})
 
         def _text_turn(self, body: bytes):
-            """POST /v1/voice/text-turn {device, text, ha_conversation_id?}: a room speaker turn (room.py).
+            """POST /v1/voice/text-turn {device, text, ha_conversation_id?, satellite?}: a room speaker turn (room.py).
             Waits for Bob's answer -> {text, continue, kind, turn_id, late}; empty text = say nothing."""
             from . import responder, room
             try:
@@ -465,6 +465,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     raise ValueError("not a room device")
                 if not (room.enabled() and responder.enabled()):
                     return self._reply(503, {"error": "room turns are off"})
+                device = room.from_satellite(device, str(data.get("satellite") or "")[:120] or None)
                 conv = data.get("ha_conversation_id")
                 r = room.run(device, str(data.get("text") or ""), str(conv)[:64] if conv else None)
             except (ValueError, AttributeError) as e:

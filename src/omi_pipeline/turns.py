@@ -105,6 +105,13 @@ def open_turn(device: str | None = None) -> dict | None:
         return {k: v for k, v in tr.items() if k != "_t"} if tr else None
 
 
+def awaits_voice(device: str) -> bool:
+    """A line for this device's open turn is on its way to being played; playing it ends the turn."""
+    with _lock:
+        tr = _open.get(device)
+        return bool(tr and (tr["_t"].get("speak_queued") or tr["_t"].get("ack_queued")))
+
+
 def others_open(device: str) -> bool:
     """True while any device other than `device` has a turn open."""
     with _lock:

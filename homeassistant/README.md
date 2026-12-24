@@ -5,6 +5,8 @@ component posts the words to omi-ingest `POST /v1/voice/text-turn` and returns B
 
 - Timer sentences ("set a timer for 5 minutes") go to HA's own timer intents, because the timer rings on the speaker.
   Nothing else runs in HA; a timer that carries a command ("open the garage in 5 minutes") goes to Bob and his approval gate.
+- Several speakers: the satellite that heard it is sent along, and omi-ingest gives each one its own device name
+  (`OMI_ROOM_SPEAKERS`). The speaker id in the settings only counts when there is no satellite.
 - Empty answer: HA stays quiet. omi-ingest unreachable: "I can't reach Bob right now."
 
 Install: copy `custom_components/bob_voice` to `/config/custom_components/`, restart HA, add the integration

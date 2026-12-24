@@ -117,6 +117,8 @@ def execute(cmd: dict, *, device=None, turn_id=None, transcript=None, caller=Non
         return haact.call("media_player", svc, data or {}, entities=[eid], path="fast", device=device,
                           turn_id=turn_id, transcript=transcript, caller=caller)
     try:
+        from . import duck
+        duck.release_for_volume(device)  # the old room back to its level first; the new one has its own
         s = _state(get_state, SPOTIFY)
         srcs = (s.get("attributes") or {}).get("source_list") or []
         if srcs and cmd["source"] not in srcs:
