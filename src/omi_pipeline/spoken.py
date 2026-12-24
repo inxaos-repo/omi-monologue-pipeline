@@ -30,7 +30,7 @@ _RANDOM = re.compile(r"(?<![\w/.-])(?=[\w+=-]*[a-z])(?=[\w+=-]*[A-Z])(?=[\w+=-]*
 
 
 # Said by our speakers, these start someone else's assistant, which has no gate at all.
-_WAKE = re.compile(r"\b(?:hey|hi|ok|okay)[\W_]*(?:google|nabu|siri|jarvis|mycroft|cortana|bixby|copilot|gemini)\b|\balexa\b|\bsiri\b", re.I)
+_WAKE = re.compile(r"\b(?:hey|hi|hello|hallo|ok|okay|okey)(?:[\W_]+there)?[\W_]*(?:google|nabu|siri|jarvis|mycroft|cortana|bixby|copilot|gemini)\b|\balexa\b|\bsiri\b", re.I)
 WAKES = "NOT SPOKEN: it contains another assistant's wake phrase, and that assistant would act on it. Say it without the phrase."
 # speech made from text by Home Assistant or Google, played as if it were music
 _TTS_MEDIA = re.compile(r"media-source:/*tts\b|/api/tts_|translate_tts", re.I)
@@ -39,6 +39,17 @@ AS_MEDIA = "NOT SPOKEN: speech is not played as media. Use the speak tool."
 
 def wakes(text: str) -> bool:
     return bool(_WAKE.search(unicodedata.normalize("NFKC", text or "")))
+
+
+def reword(text: str) -> str:
+    """An answer without anyone else's wake phrase; the rest is said as it was. "Hey Google" -> "Google", "Alexa" -> "the Amazon assistant"."""
+    if not wakes(text):
+        return text
+    t = unicodedata.normalize("NFKC", text)
+    while (n := _WAKE.sub(lambda m: {"alexa": "the Amazon assistant", "siri": "the Apple assistant"}.get(
+            w := re.findall(r"[a-z]+", m.group().lower())[-1], w.capitalize()), t)) != t:
+        t = n
+    return t
 
 
 def tts_media(text: str) -> bool:

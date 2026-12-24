@@ -38,12 +38,16 @@ OPENER = re.compile(r"garage[ _-]?(?:door|opener)|gate[ _-]?opener|(?:front|back
                     r"|door[ _-]?opener|dead[ _-]?bolt|unlock|disarm", re.I)
 # Doors, locks and alarms worked by a switch, button or select. Either direction may be the one that opens ("off" on a lock switch
 # unlocks), so nothing but reading is free. Child and kiosk locks, door lights and alarm volumes are not meant.
+_SIDE = r"(?:front|back|side|main|rear|entry|entrance|driveway|yard|door|gate|garage|smart)"
 DOOR_CONTROL = re.compile(r"ratgdo|(?:toggle|trigger|open|release|buzz)[ _-](?:the[ _-])?(?:\w+[ _-])?(?:door|gate|garage)(?![a-z])|unlatch"
-                          r"|(?:door|gate|garage)[ _-](?:toggle|release|strike|buzzer|latch|learn)(?![a-z])"
-                          r"|(?:door|gate|garage|smart)[ _-]?lock(?![a-z])|rolling[ _-]code"
+                          r"|(?<![a-z])(?:door|gate|garage)[ _-](?:toggle|release|strike|buzzer|latch|learn|open|switch|control)(?![a-z])"
+                          r"|(?<!distance[ _-])(?<![a-z])(?:door|gate)$|(?<!garage[ _-])(?<![a-z])door[ _-]relay(?![a-z])"
+                          rf"|(?<![a-z]){_SIDE}[ _-]?lock(?![a-z])|dead[ _-]?bolt|mag(?:net|netic)?[ _-]?lock|rolling[ _-]code"
+                          r"|(?<!child[ _-])(?<!kiosk[ _-])(?<![a-z])lock[ _-](?:state|mode|control)(?![a-z])"
                           r"|alarm[ _-](?:control[ _-])?(?:panel[ _-])?(?:mode|state|arm\w*)(?![a-z])"
                           r"|(?:home|house|burglar|security)[ _-]alarm(?![a-z])|security[ _-](?:mode|system)", re.I)
-BUYS = re.compile(r"(?<![a-z])(?:re[ _-]?order|buy|purchase|checkout|place[ _-](?:\w+[ _-])?order|order[ _-](?:now|again|more))(?![a-z])", re.I)
+BUYS = re.compile(r"(?<![a-z])(?:re[ _-]?order|buy|purchase|checkout|place[ _-](?:\w+[ _-])?order|order[ _-][a-z]\w*"
+                  r"|add[ _-](?:\w+[ _-])?to[ _-](?:\w+[ _-])?(?:cart|basket)|(?:shopping|grocery|amazon)[ _-](?:cart|basket))(?![a-z])", re.I)
 # free text handed to something we can't look into (mqtt, shell, REST, another assistant ...)
 _GAP = r"[\W_]+(?:[a-z0-9]+[\W_]+){0,3}"
 DOOR_TEXT = re.compile(rf"(?<![a-z])(?:open|raise|lift)[a-z]*{_GAP}(?:garage|gate)(?![a-z])"
@@ -130,10 +134,10 @@ def _kind(eid: str, by_id: dict) -> str | None:
         return "lock"
     if d == "alarm_control_panel":
         return "alarm"
+    if d in RELAYS and (DOOR_CONTROL.search(eid) or DOOR_CONTROL.search(name)):  # first: "off" is not safe on these
+        return "door, lock or alarm control"
     if d in RELAYS and (OPENER.search(eid) or OPENER.search(name)):
         return "door opener"
-    if d in RELAYS and (DOOR_CONTROL.search(eid) or DOOR_CONTROL.search(name)):
-        return "door, lock or alarm control"
     return None
 
 
@@ -146,9 +150,27 @@ def known_template(eid: str | None, action: str) -> bool:
         return False
 
 
-def free_steps() -> set[str]:
-    """Exact services (OMI_FREE_STEPS=rest_command.screen_wake,...) that a script or automation may use though their domain is not known."""
-    return {x.strip().lower() for x in os.environ.get("OMI_FREE_STEPS", "").split(",") if x.strip()}
+# host only: no login, port, backslash, space, template or other scheme, so a browser reads the same host as we do
+_PAGE = re.compile(r"https://([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?:[/?#][^\s\\{}\x00-\x1f]*)?", re.I)
+
+
+def free_step(name: str, data: dict) -> bool:
+    """Exact services (OMI_FREE_STEPS=rest_command.screen_wake,screen.load_url@*.example.com) that a script or automation may use though
+    their domain is not known. One that loads a page needs the "@host" and a fixed https address there."""
+    for x in os.environ.get("OMI_FREE_STEPS", "").split(","):
+        svc, _, host = x.strip().lower().partition("@")
+        if svc != name:
+            continue
+        urls = [v for k, v in data.items() if "url" in str(k).lower()]
+        if not host:
+            if not urls and not svc.endswith("_url"):
+                return True
+            continue
+        m = _PAGE.fullmatch(urls[0]) if len(urls) == 1 and isinstance(urls[0], str) and isinstance(data.get("url"), str) else None
+        at = m.group(1).lower() if m else ""
+        if at and ".." not in at and (at.endswith(host[1:]) if host.startswith("*.") else at == host):
+            return True
+    return False
 
 
 def own_notify() -> set[str]:
@@ -180,9 +202,9 @@ class _Check:
         k = _kind(e, self.by_id)
         if k or not self.voice or self.private and e.startswith("light."):
             return k
-        if e.split(".")[0] in ("button", "input_button") and ERASES.search(f"{e} {_name(self.by_id.get(e))}"):
+        if e.split(".")[0] in ("button", "input_button") and ERASES.search(f"{e} | {_name(self.by_id.get(e))}"):
             return "erases data"
-        if e.split(".")[0] in RELAYS and BUYS.search(f"{e} {_name(self.by_id.get(e))}"):
+        if e.split(".")[0] in RELAYS and BUYS.search(f"{e} | {_name(self.by_id.get(e))}"):
             return "orders something"
         return "3D printer" if is_printer(e, self.by_id.get(e)) else None
 
@@ -209,9 +231,9 @@ class _Check:
             return f"{d}.{s} (asked by voice)"
         return f"{d}.{s} ({why}; name the entities)" if why and d not in NO_PRINTER else None
 
-    def _step_rule(self, d: str, s: str, why: str | None) -> str | None:
+    def _step_rule(self, d: str, s: str, data: dict, why: str | None) -> str | None:
         """What a step of a script, automation or blueprint may be when someone who only spoke starts it."""
-        if self.private and (f"{d}.{s}" in free_steps() or known_template(self.at, f"{d}.{s}")):
+        if self.private and (free_step(f"{d}.{s}", data) or known_template(self.at, f"{d}.{s}")):
             return None
         if d not in STEP_DOMAINS or s == "reload" or s not in (HA_SERVICES if d == "homeassistant" else ONLY.get(d, {s})):
             return f"{d}.{s} (a step this can't judge)"
@@ -300,7 +322,7 @@ class _Check:
             return self._message(s, ents, data, why)
         if self.voice and not depth and (r := self._voice_rule(d, s, ents, why)):
             return r
-        if self.voice and depth and (r := self._step_rule(d, s, why)):
+        if self.voice and depth and (r := self._step_rule(d, s, data, why)):
             return r
         for e in ents:
             k = self.kind(e)
@@ -382,12 +404,12 @@ class _Check:
             return next((r for x in node if (r := self._steps(x, depth))), None)
         if not isinstance(node, dict):
             return None
-        svc = node.get("action") if isinstance(node.get("action"), str) else node.get("service")
+        svc = next((node[k] for k in ("action", "service", "service_template") if isinstance(node.get(k), str)), None)
         if isinstance(svc, str) and _TEMPLATE.search(svc) and not (known_template(self.at, svc) and (self.private or not self.voice)):
             return "a templated action (can't check it)"
         if isinstance(svc, str) and "." in svc:
             d, s = svc.split(".", 1)
-            data = {**(node.get("data_template") or {}), **(node.get("data") or {})} \
+            data = {**(node.get("data") or {}), **(node.get("data_template") or {})} \
                 if all(isinstance(node.get(k) or {}, dict) for k in ("data", "data_template")) else {"entity_id": "{{?}}"}
             t = node.get("target")
             r = self.run(d, s, node.get("entity_id"), {**data, **({"target": t} if t is not None else {})}, depth + 1)
