@@ -65,6 +65,8 @@ def fake(msg):
     if t == "automation/config":
         act = [OPEN] if msg["entity_id"] == "automation.leave" else [{"action": "light.turn_on", "entity_id": "light.office"}]
         return {"config": {"triggers": [{"trigger": "state", "entity_id": G}], "actions": act}}
+    if t == "blueprint/substitute":
+        return {"substituted_config": {"sequence": SCRIPTS["script.lamps"]}}
     if t == "search/related":
         return {"entity": [G] if msg["item_id"] == "script.bp" else ["light.office"]}
     raise AssertionError(t)
@@ -146,6 +148,8 @@ FREE = [
 def test_free(case):
     if case in MAIN_ONLY:
         assert "asked by voice" in g(*case) and g(*case, agent="main") is None
+    elif case[0] == "script.notify":
+        assert "a message to" in g(*case) and g(*case, agent="main") is None
     else:
         assert g(*case) is None and g(*case, agent="main") is None
 

@@ -19,6 +19,9 @@ disarm, opening a garage or gate, messages to other people, deleting or overwrit
 Automations are free unless their own steps would need an OK. What stays closed there too is what this can't judge: domains it
 doesn't know, `mqtt`, `shell_command`, `rest_command`, and reloads. This is the only list: the MCP servers keep none.
 
+The same holds for what is hidden one level down (`voice=True`): the steps of a script, automation or blueprint may not message anyone
+else, use a domain this doesn't know, or act on a templated target. Harmless exceptions are named in OMI_FREE_STEPS and OMI_KNOWN_TEMPLATES.
+
 Not covered: a helper (input_boolean/button) that some automation watches and then opens the garage from.
 """
 from __future__ import annotations
@@ -29,10 +32,18 @@ import re
 
 from . import hawire
 
-GARAGE = re.compile(r"garage|gate", re.I)
+GARAGE = re.compile(r"garage|gate|ratgdo", re.I)
 # relay/button that drives a door or lock; deliberately not every "garage" thing (garage lights, plugs)
 OPENER = re.compile(r"garage[ _-]?(?:door|opener)|gate[ _-]?opener|(?:front|back|side|driveway|main|yard)[ _-]gate\b"
                     r"|door[ _-]?opener|dead[ _-]?bolt|unlock|disarm", re.I)
+# Doors, locks and alarms worked by a switch, button or select. Either direction may be the one that opens ("off" on a lock switch
+# unlocks), so nothing but reading is free. Child and kiosk locks, door lights and alarm volumes are not meant.
+DOOR_CONTROL = re.compile(r"ratgdo|(?:toggle|trigger|open|release|buzz)[ _-](?:the[ _-])?(?:\w+[ _-])?(?:door|gate|garage)(?![a-z])|unlatch"
+                          r"|(?:door|gate|garage)[ _-](?:toggle|release|strike|buzzer|latch|learn)(?![a-z])"
+                          r"|(?:door|gate|garage|smart)[ _-]?lock(?![a-z])|rolling[ _-]code"
+                          r"|alarm[ _-](?:control[ _-])?(?:panel[ _-])?(?:mode|state|arm\w*)(?![a-z])"
+                          r"|(?:home|house|burglar|security)[ _-]alarm(?![a-z])|security[ _-](?:mode|system)", re.I)
+BUYS = re.compile(r"(?<![a-z])(?:re[ _-]?order|buy|purchase|checkout|place[ _-](?:\w+[ _-])?order|order[ _-](?:now|again|more))(?![a-z])", re.I)
 # free text handed to something we can't look into (mqtt, shell, REST, another assistant ...)
 _GAP = r"[\W_]+(?:[a-z0-9]+[\W_]+){0,3}"
 DOOR_TEXT = re.compile(rf"(?<![a-z])(?:open|raise|lift)[a-z]*{_GAP}(?:garage|gate)(?![a-z])"
@@ -47,6 +58,8 @@ SAFE = {  # services that can't open/unlock/disarm that kind of entity
     "door opener": {"turn_off", "update_entity"},
     "3D printer": {"update_entity"},
     "erases data": {"update_entity"},
+    "door, lock or alarm control": {"update_entity"},
+    "orders something": {"update_entity"},
 }
 OWN_ONLY = {  # services of these domains act only on entities of the same domain
     "light", "switch", "media_player", "climate", "fan", "humidifier", "vacuum", "water_heater", "siren", "number",
@@ -55,7 +68,7 @@ OWN_ONLY = {  # services of these domains act only on entities of the same domai
     "input_select", "input_text", "input_datetime", "cover", "lock", "alarm_control_panel", "image", "event",
     "notify", "tts", "persistent_notification", "assist_satellite", "person", "zone", "schedule", "ai_task",
     "logbook", "logger", "system_log", "recorder", "frontend", "backup", "music_assistant", "spotify"}
-RELAYS = {"switch", "button", "input_button", "input_boolean", "remote", "select", "number"}
+RELAYS = {"switch", "button", "input_button", "input_boolean", "remote", "select", "input_select", "number"}
 CONTAINERS = {"script", "automation", "scene", "group"}
 RISKY = {"cover", "lock", "alarm_control_panel", "homeassistant"} | CONTAINERS
 MAX_DEPTH = 6
@@ -71,8 +84,10 @@ ONLY = {  # of these domains, only these services
     "assist_satellite": {"announce"},
     "todo": {"add_item", "update_item", "get_items"},
 }
-ERASES = re.compile(r"(?<![a-z])(?:delete|erase|factory[ _]reset|wipe|purge|reset[ _](?:total|accumulated))", re.I)
+ERASES = re.compile(r"(?<![a-z])(?:delete|erase|factory[ _]reset|wipe|purge|reset[ _](?:total|accumulated|maintenance|history|statistics|map)"
+                    r"|maintenance[ _](?:timer[ _])?reset|clear[ _](?:\w+[ _])?(?:history|data|logs?|maps?|memory|statistics)(?![a-z]))", re.I)
 HA_SERVICES = {"turn_on", "turn_off", "toggle", "update_entity"}
+STEP_DOMAINS = PRIVATE_DOMAINS | {"homeassistant", "system_log", "logbook"}  # what a script's or automation's own steps may use
 NO_PRINTER = {"media_player", "music_assistant", "cover", "lock", "alarm_control_panel", "vacuum", "timer"}  # a printer has none: no extra lookup
 # "_" separates words in entity ids. A new printer: add its name here.
 PRINTER = re.compile(r"(?<![a-z0-9])(?:k2(?:[ _-]?pro)?|creality|saturn|elegoo|bambu|prusa|resin|3d[ _-]?print\w*|print(?:er|ing)?)(?![a-z0-9])", re.I)
@@ -117,7 +132,23 @@ def _kind(eid: str, by_id: dict) -> str | None:
         return "alarm"
     if d in RELAYS and (OPENER.search(eid) or OPENER.search(name)):
         return "door opener"
+    if d in RELAYS and (DOOR_CONTROL.search(eid) or DOOR_CONTROL.search(name)):
+        return "door, lock or alarm control"
     return None
+
+
+def known_template(eid: str | None, action: str) -> bool:
+    """A templated step someone has looked at: OMI_KNOWN_TEMPLATES = {"automation.x": ["rest_command.x_{{ want }}"]}. It must be that
+    automation and that exact text; everything else in it is still checked, and any other template still needs an OK."""
+    try:
+        return bool(eid) and action in (json.loads(os.environ.get("OMI_KNOWN_TEMPLATES") or "{}").get(eid) or [])
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
+def free_steps() -> set[str]:
+    """Exact services (OMI_FREE_STEPS=rest_command.screen_wake,...) that a script or automation may use though their domain is not known."""
+    return {x.strip().lower() for x in os.environ.get("OMI_FREE_STEPS", "").split(",") if x.strip()}
 
 
 def own_notify() -> set[str]:
@@ -140,7 +171,7 @@ def _safe(kind: str, service: str) -> bool:
 class _Check:
     def __init__(self, states, query, base, voice=False, private=False):
         self.voice, self.private = voice, voice and private
-        self.in_automation = False
+        self.at = None  # whose steps are being read
         self.known = states is not None
         self.by_id = {s.get("entity_id"): s for s in states or [] if isinstance(s, dict)}
         self.query, self.base, self.seen = query or _query, base, set()
@@ -151,6 +182,8 @@ class _Check:
             return k
         if e.split(".")[0] in ("button", "input_button") and ERASES.search(f"{e} {_name(self.by_id.get(e))}"):
             return "erases data"
+        if e.split(".")[0] in RELAYS and BUYS.search(f"{e} {_name(self.by_id.get(e))}"):
+            return "orders something"
         return "3D printer" if is_printer(e, self.by_id.get(e)) else None
 
     def _message(self, s: str, ents: list[str], data: dict, why: str | None) -> str | None:
@@ -175,6 +208,14 @@ class _Check:
         elif d not in allowed or s == "reload" or s not in ONLY.get(d, {s}):
             return f"{d}.{s} (asked by voice)"
         return f"{d}.{s} ({why}; name the entities)" if why and d not in NO_PRINTER else None
+
+    def _step_rule(self, d: str, s: str, why: str | None) -> str | None:
+        """What a step of a script, automation or blueprint may be when someone who only spoke starts it."""
+        if self.private and (f"{d}.{s}" in free_steps() or known_template(self.at, f"{d}.{s}")):
+            return None
+        if d not in STEP_DOMAINS or s == "reload" or s not in (HA_SERVICES if d == "homeassistant" else ONLY.get(d, {s})):
+            return f"{d}.{s} (a step this can't judge)"
+        return f"{d}.{s} ({why})" if why and d not in NO_PRINTER | {"light"} else None
 
     # -- targets -------------------------------------------------------------------------------
     def _targets(self, entities, data) -> dict[str, list[str]]:
@@ -255,9 +296,11 @@ class _Check:
             ents, why = named, None  # light.turn_on on an area only reaches lights: nothing to look up
         else:
             ents, why = self._resolve(d, tg)
-        if d == "notify" and (self.private and not depth or self.in_automation):
+        if d == "notify" and (self.private or self.voice and depth):
             return self._message(s, ents, data, why)
         if self.voice and not depth and (r := self._voice_rule(d, s, ents, why)):
+            return r
+        if self.voice and depth and (r := self._step_rule(d, s, why)):
             return r
         for e in ents:
             k = self.kind(e)
@@ -319,10 +362,19 @@ class _Check:
                     return f"{e} uses {m}"
             if DOOR_TEXT.search(json.dumps(cfg, default=str)):
                 return f"{e} (mentions opening/unlocking)"
-            return None
-        outer, self.in_automation = self.in_automation, self.in_automation or self.private and d == "automation"
+            if not self.voice:
+                return None
+            bp = cfg["use_blueprint"] if isinstance(cfg["use_blueprint"], dict) else {}
+            try:  # HA fills the blueprint in for us; this runs nothing
+                cfg = (self.query({"type": "blueprint/substitute", "domain": d, "path": bp.get("path"), "input": bp.get("input") or {}})
+                       or {}).get("substituted_config")
+            except Exception as x:  # noqa: BLE001
+                return f"{e} (couldn't read its blueprint: {type(x).__name__})"
+            if not isinstance(cfg, dict) or not cfg:
+                return f"{e} (couldn't read its blueprint)"
+        before, self.at = self.at, e
         r = self._steps(cfg, depth)
-        self.in_automation = outer
+        self.at = before
         return f"{e} runs {r}" if r else None
 
     def _steps(self, node, depth: int) -> str | None:
@@ -331,7 +383,7 @@ class _Check:
         if not isinstance(node, dict):
             return None
         svc = node.get("action") if isinstance(node.get("action"), str) else node.get("service")
-        if isinstance(svc, str) and _TEMPLATE.search(svc):
+        if isinstance(svc, str) and _TEMPLATE.search(svc) and not (known_template(self.at, svc) and (self.private or not self.voice)):
             return "a templated action (can't check it)"
         if isinstance(svc, str) and "." in svc:
             d, s = svc.split(".", 1)
