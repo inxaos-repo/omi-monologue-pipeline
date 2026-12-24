@@ -42,7 +42,7 @@ def ha(monkeypatch, tmp_path):
     duck.reset(); haact.reset()
     h = Late()
     h.file = tmp_path / "ducks.json"
-    monkeypatch.setattr(haact, "_default_call", h.call); monkeypatch.setattr(haact, "state_of", h.get)
+    monkeypatch.setattr(haact, "_default_call", h.call); monkeypatch.setattr(haact, "state_of", h.get); monkeypatch.setattr(haact, "meta", lambda *a, **k: {"media_player.whole_house": {}})
     duck._getter, duck._caller = h.get, h.call
     monkeypatch.setattr(duck, "RETRY_S", (0.05, 0.05, 0.05)); monkeypatch.setattr(duck, "RETRY_LATE_S", 0.05); monkeypatch.setattr(duck, "LOOK_S", (0.1, 0.1, 0.1))
     yield h
