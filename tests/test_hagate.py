@@ -151,7 +151,7 @@ def test_free(case):
 
 
 # free for main Bob, a card for anyone who only spoke
-MAIN_ONLY = [("homeassistant.turn_off", ["all"]), ("automation.trigger", ["automation.lights"]), ("automation.turn_off", ["automation.leave"]),
+MAIN_ONLY = [("script.reload", []), ("homeassistant.turn_off", ["all"]), ("automation.trigger", ["automation.lights"]), ("automation.turn_off", ["automation.leave"]),
              ("notify.phone", [], {"message": "garage door open"}), ("mqtt.publish", [], {"topic": "garage/light", "payload": "ON"})]
 
 

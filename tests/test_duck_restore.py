@@ -232,6 +232,7 @@ def test_down_by_hand_to_the_dip_level_after_a_restore_stays_down(ha):
     ha.real = ha.shown = 0.14; ha.updated = time.time() + 1
     time.sleep(0.4)
     assert ha.real == 0.14
+    duck._known[SP]["at"] -= 16  # sooner than that it can't be told from a stale reading
     dip(n=2)
     assert duck.ducked("omi-phone")["orig"] == 0.14
     duck.restore("omi-phone")
@@ -264,3 +265,14 @@ def test_an_old_dip_is_given_up(ha):
     dip(); duck._dips[SP]["t"] -= 3700; ha.fail = 99
     duck.restore("omi-phone"); time.sleep(0.2)
     assert not ha.file.exists() and len(ha.calls) == 2
+
+
+def test_a_brief_return_to_the_dip_level_is_not_taken_for_normal(ha):
+    dip(); duck.restore("omi-phone")
+    assert until(lambda: duck._known[SP]["seen"])
+    ha.shown = 0.14; ha.updated = time.time() + 1  # the player is at 0.69; HA shows the old level once more
+    dip(n=2)
+    assert duck.ducked("omi-phone")["orig"] == 0.69
+    ha.shown = ha.real
+    duck.restore("omi-phone")
+    assert ha.real == 0.69

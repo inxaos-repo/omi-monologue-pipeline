@@ -335,7 +335,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     elif kind == "error" and not out["text"]:
         out["text"] = "Sorry, something went wrong." if mode.speech_allowed() else ""
     elif kind == "mode" and not out["text"] and mode.speech_allowed():
-        out["text"] = "Okay."
+        out["text"] = (t["rec"] or {}).get("mode_refused") or "Okay."
     if not out["late"]:
         turns.end(device, "room-answered")
     if out["text"] and not out["late"] and kind != "confirmation":

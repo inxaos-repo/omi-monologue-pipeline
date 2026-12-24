@@ -254,9 +254,10 @@ def test_room_may_not(ha, d, s, e):
     assert haact.call(d, s, {"entity_id": e} if e else {}, device=PE)["gated"] and ha == []
 
 
-def test_the_phone_needs_an_ok_for_automations_too_and_main_does_not(ha):
-    assert haact.call("automation", "turn_off", {"entity_id": "automation.a"}, device="omi-phone")["gated"] and ha == []
-    assert haact.call("automation", "turn_off", {"entity_id": "automation.a"}, agent="main")["ok"]
+def test_same_calls_still_free_for_the_phone(ha, monkeypatch):
+    from omi_pipeline import hagate
+    monkeypatch.setattr(hagate, "_query", lambda m: {"config": {"actions": [{"action": "light.turn_on", "target": {"entity_id": "light.office"}}]}})
+    assert haact.call("automation", "turn_off", {"entity_id": "automation.a"}, device="omi-phone")["ok"]
 
 
 def test_ha_call_without_device_counts_as_room(srv, ha, monkeypatch):

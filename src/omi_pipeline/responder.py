@@ -445,6 +445,10 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         q, source="room" if room.is_room(device) else "voice", device=device)
     if mcmd:  # "Bob, silent mode" / "no glasses" / "what mode are you in": confirmed in Telegram only
         rec.update(kind="mode", mode_cmd=mcmd.get("action"), mode=mcmd.get("mode", rec["mode"]))
+        if mcmd.get("refused"):  # not done, so never "Okay."
+            rec["mode_refused"] = "That only works from Telegram." if "Telegram" in mcmd["refused"] else "Guest mode isn't in use yet."
+            if not room.is_room(device):
+                _say(device, rec["mode_refused"], "voice-mode")
         _stats["mode"] = _stats.get("mode", 0) + 1
         _log(rec)
         return rec

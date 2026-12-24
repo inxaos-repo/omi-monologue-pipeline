@@ -208,15 +208,21 @@ PSTATES = [{"entity_id": e, "state": "on", "attributes": {"friendly_name": n, **
     ("automation.leave", "Leave", {}), ("sensor.office_temp", "Office temperature", {}), ("switch.blueprint_lamp", "Blueprint lamp", {}), ("light.sprint_k20", "Sprint", {}), ("group.mix", "Mix", {"entity_id": ["light.office", "fan.the_loft_k2_pro_case_fan"]}),
     ("light.all_loft", "All loft", {"entity_id": ["light.loft_lamp", "light.the_loft_k2_pro_light"]}), ("scene.work", "Work", {"entity_id": ["light.office", "light.the_loft_k2_pro_light"]}), ("scene.calm", "Calm", {"entity_id": ["light.office"]}),
     ("script.cooldown", "Cooldown", {}), ("script.nested", "Nested", {}), ("script.dev", "Dev", {}), ("script.tpl", "Tpl", {}), ("script.lamps", "Lamps", {}))]
+AUTOS = {"leave": {"action": "light.turn_off", "target": {"entity_id": "light.office"}}, "tells_me": {"action": "notify.mobile_app_mine", "data": {"message": "x"}}, "opens": {"action": "cover.open_cover", "target": {"entity_id": "cover.g"}},
+         "unlocks": {"action": "lock.unlock", "target": {"entity_id": "lock.f"}}, "disarms": {"device_id": "a", "domain": "alarm_control_panel", "type": "disarm"}, "heats": {"action": "number.set_value", "target": {"entity_id": "number.the_loft_k2_pro_nozzle_target"}},
+         "stops_print": {"choose": [{"sequence": [{"action": "button.press", "target": {"device_id": "k2dev"}}]}]}, "tells_others": {"action": "notify.notify", "data": {"message": "x"}}, "by_script": {"action": "script.cooldown"}, "templated": {"action": "{{ x }}"}}
+PSTATES += [{"entity_id": f"automation.{a}", "state": "on", "attributes": {"friendly_name": a}} for a in [*AUTOS, "secret"]] + [{"entity_id": "cover.g", "state": "closed", "attributes": {"device_class": "garage"}}, {"entity_id": "lock.f", "state": "locked", "attributes": {}}]
 SCRIPTS = {"script.cooldown": {"sequence": [{"action": "light.turn_on", "target": {"entity_id": "light.office"}}, {"action": "number.set_value", "target": {"entity_id": "number.the_loft_k2_pro_nozzle_target"}, "data": {"value": 0}}]},
            "script.nested": {"sequence": [{"choose": [{"sequence": [{"action": "script.cooldown"}]}]}]}, "script.dev": {"sequence": [{"action": "button.press", "target": {"device_id": "k2dev"}}]},
            "script.tpl": {"sequence": [{"action": "button.press", "target": {"entity_id": "{{ x }}"}}]}, "script.lamps": {"sequence": [{"action": "light.turn_on", "target": {"entity_id": "light.office"}}]}}
-REACH = {"loft": ["light.loft_lamp", "light.the_loft_k2_pro_light", "fan.the_loft_k2_pro_case_fan"], "office": ["light.office", "sensor.office_temp"], "k2dev": ["button.the_loft_k2_pro_stop_print", "fan.the_loft_k2_pro_case_fan", "light.the_loft_k2_pro_light"]}
+REACH = {"nowhere": ["button.the_loft_k2_pro_stop_print"], "sams": ["notify.sam"], "loft": ["light.loft_lamp", "light.the_loft_k2_pro_light", "fan.the_loft_k2_pro_case_fan"], "office": ["light.office", "sensor.office_temp"], "k2dev": ["button.the_loft_k2_pro_stop_print", "fan.the_loft_k2_pro_case_fan", "light.the_loft_k2_pro_light"]}
 
 
 def pquery(m):
     if m["type"] == "extract_from_target":
         return {"referenced_entities": [e for v in m["target"].values() for x in v for e in REACH.get(x, [])]}
+    if m["type"] == "automation/config":
+        return {"config": {"actions": [AUTOS[m["entity_id"].split(".")[1]]]}}  # "secret": KeyError, can't be read
     if m["type"] == "script/config":
         return {"config": SCRIPTS[m["entity_id"]]}
     if m["type"] == "config/entity_registry/list":
@@ -224,13 +230,29 @@ def pquery(m):
     raise AssertionError(m)
 
 
-NEEDS_OK = [("button.press", ["button.the_loft_k2_pro_stop_print"], {}), ("number.set_value", ["number.the_loft_k2_pro_nozzle_target"], {"value": 300}), ("homeassistant.turn_off", ["automation.leave"], {}), ("homeassistant.reload_all", [], {}),  # the review's four
-            ("button.press", ["button.saturn_4_stop_print"], {}), ("switch.turn_off", ["switch.plug_7"], {}), ("fan.turn_off", ["fan.the_loft_k2_pro_case_fan"], {}), ("light.turn_off", ["light.the_loft_k2_pro_light"], {}),
-            ("homeassistant.turn_off", ["light.office", "fan.the_loft_k2_pro_case_fan"], {}), ("homeassistant.turn_off", ["light.office,automation.leave"], {}), ("homeassistant.toggle", ["LIGHT.Office", "button.the_loft_k2_pro_stop_print"], {}),
-            ("fan.turn_off", [], {"area_id": "loft"}), ("light.turn_off", [], {"area_id": ["office", "loft"]}), ("homeassistant.turn_off", [], {"device_id": "k2dev"}), ("fan.set_percentage", [], {"target": {"device_id": "k2dev"}, "percentage": 0}), ("light.turn_off", ["all"], {}),
-            ("fan.turn_off", ["abc123"], {}), ("homeassistant.turn_off", ["group.mix"], {}), ("light.turn_off", ["light.all_loft"], {}), ("light.turn_off", ["{{ x }}"], {}), ("scene.turn_on", ["scene.work"], {}), ("scene.apply", [], {"entities": {"fan.the_loft_k2_pro_case_fan": "off"}}),
-            ("script.cooldown", [], {}), ("script.turn_on", ["script.nested"], {}), ("script.dev", [], {}), ("script.tpl", [], {}), ("homeassistant.turn_on", ["script.cooldown"], {}), ("homeassistant.turn_on", ["scene.work"], {}),
-            ("homeassistant.turn_off", [], {}), ("homeassistant.set_location", ["light.office"], {}), ("homeassistant.restart", [], {}), ("automation.turn_off", ["automation.leave"], {}), ("notify.phone", [], {"message": "x"}), ("select.select_option", ["select.x"], {"option": "1"}), ("number.set_value", ["number.x"], {"value": 1})]
+NEEDS_OK = [("button.press", ["button.the_loft_k2_pro_stop_print"], {}), ("number.set_value", ["number.the_loft_k2_pro_nozzle_target"], {"value": 300}), ("homeassistant.reload_all", [], {}),  # the review's four
+            ("button.press", ["button.saturn_4_stop_print"], {}), ("switch.turn_off", ["switch.plug_7"], {}), ("fan.turn_off", ["fan.the_loft_k2_pro_case_fan"], {}), 
+            ("homeassistant.turn_off", ["light.office", "fan.the_loft_k2_pro_case_fan"], {}), ("homeassistant.toggle", ["LIGHT.Office", "button.the_loft_k2_pro_stop_print"], {}),
+            ("fan.turn_off", [], {"area_id": "loft"}), ("homeassistant.turn_off", [], {"device_id": "k2dev"}), ("fan.set_percentage", [], {"target": {"device_id": "k2dev"}, "percentage": 0}),
+            ("fan.turn_off", ["abc123"], {}), ("homeassistant.turn_off", ["group.mix"], {}), ("light.turn_off", ["{{ x }}"], {}), ("scene.apply", [], {"entities": {"fan.the_loft_k2_pro_case_fan": "off"}}),
+            ("script.cooldown", [], {}), ("script.turn_on", ["script.nested"], {}), ("script.dev", [], {}), ("script.tpl", [], {}), ("homeassistant.turn_on", ["script.cooldown"], {}),
+            ("homeassistant.turn_off", [], {}), ("homeassistant.set_location", ["light.office"], {}), ("homeassistant.restart", [], {}), ("mqtt.publish", [], {"topic": "x"}), ("shell_command.x", [], {}), ("rest_command.x", [], {}), ("made_up.thing", [], {}), ("zwave_js.set_lock_usercode", ["lock.f"], {}), ("elegoo_printer.start_print", [], {}), ("input_text.reload", [], {}), ("automation.reload", [], {}),
+            ("select.select_option", ["select.the_loft_k2_pro_fan_mode"], {"option": "1"}), ("todo.remove_item", ["todo.shopping"], {"item": "Milk"}), ("todo.remove_completed_items", ["todo.shopping"], {}), ("button.press", ["button.plug_reset_total_energy"], {}), ("camera.turn_off", ["camera.the_loft_k2_pro_printer_camera"], {}),
+            ("camera.snapshot", ["camera.porch"], {"filename": "/config/x"}), ("assist_satellite.start_conversation", ["assist_satellite.p"], {}), ("button.press", [], {"area_id": "nowhere"}), ("calendar.create_event", ["calendar.work"], {"summary": "x"})]
+# free from Damon's own speakers and phone; an OK in guest mode, from a shared speaker or an unnamed source
+OWN = [("todo.add_item", ["todo.shopping"], {"item": "Milk"}), ("button.press", ["button.kitchen_main_lights_reboot"], {}), ("number.set_value", ["number.sprinkler_minutes"], {"value": 5}), ("select.select_option", ["select.tv_mode"], {"option": "Movie"}),
+       ("camera.turn_on", ["camera.porch"], {}), ("water_heater.set_temperature", ["water_heater.tank"], {"temperature": 120}), ("siren.turn_on", ["siren.x"], {}), ("valve.open_valve", ["valve.lawn"], {}), ("input_text.set_value", ["input_text.x"], {"value": "a"}),
+       ("tts.speak", ["tts.cloud"], {"media_player_entity_id": "media_player.x", "message": "Dinner"}), ("assist_satellite.announce", ["assist_satellite.p"], {"message": "Dinner"}), ("homeassistant.turn_on", ["siren.x", "light.office"], {}),
+       ("homeassistant.turn_off", ["automation.leave"], {}), ("automation.turn_off", ["automation.leave"], {}), ("automation.turn_on", ["automation.leave"], {}), ("automation.trigger", ["automation.leave"], {}),
+       ("homeassistant.turn_off", ["light.office,automation.leave"], {}), ("light.turn_off", ["light.the_loft_k2_pro_light"], {}), ("light.turn_off", [], {"area_id": ["office", "loft"]}), ("light.turn_off", ["all"], {}),
+       ("light.turn_off", ["light.all_loft"], {}), ("scene.turn_on", ["scene.work"], {}), ("homeassistant.turn_on", ["scene.work"], {}), ("homeassistant.turn_off", ["light.the_loft_k2_pro_light"], {}),
+       ("notify.mobile_app_mine", [], {"message": "The garage is open"}), ("notify.send_message", ["notify.mine"], {"message": "x"}), ("notify.send_message", [], {"target": {"entity_id": ["notify.mine"]}, "message": "x"}), ("automation.turn_on", ["automation.tells_me"], {})]
+# an OK from everywhere: what the automation does, or who gets the message
+OWN_NOT = [(f"automation.{s}", [f"automation.{a}"], {}) for a in ("opens", "unlocks", "disarms", "heats", "stops_print", "tells_others", "by_script", "secret", "templated") for s in ("turn_on", "turn_off", "trigger")] + [
+    ("homeassistant.turn_on", ["automation.opens"], {}), ("homeassistant.turn_off", ["light.office", "automation.opens"], {}), ("automation.reload", [], {}), ("automation.turn_off", ["all"], {}), ("automation.trigger", ["{{ x }}"], {}),
+    ("notify.notify", [], {"message": "x"}), ("notify.mobile_app_sam", [], {"message": "x"}), ("notify.send_message", ["notify.mine", "notify.sam"], {"message": "x"}), ("notify.send_message", [], {"message": "x"}),
+    ("notify.send_message", ["notify.mine"], {"target": {"area_id": "sams"}, "message": "x"}), ("notify.mobile_app_mine", [], {"message": "x", "target": "sam"}), ("notify.mobile_app_mine", [], {"message": "command_launch_app"}),
+    ("light.turn_off", ["light.the_loft_k2_pro_light", "fan.the_loft_k2_pro_case_fan"], {})]
 NO_OK = [("light.turn_off", ["light.office"], {}), ("light.turn_off", ["light.loft_lamp", "light.office"], {}), ("light.turn_on", [], {"area_id": "office"}), ("homeassistant.turn_off", ["light.office", "switch.blueprint_lamp"], {}), ("homeassistant.update_entity", ["light.office"], {}),
          ("switch.turn_on", ["switch.blueprint_lamp"], {}), ("light.turn_on", ["light.sprint_k20"], {}), ("scene.turn_on", ["scene.calm"], {}), ("script.lamps", [], {}), ("media_player.media_pause", ["media_player.x"], {})]
 
@@ -248,6 +270,38 @@ def test_printers_and_ha_itself_need_an_ok_from_everyone_but_main(monkeypatch, e
     assert sent == []
 
 
+@pytest.fixture
+def pha(monkeypatch, env):  # noqa: F811
+    from omi_pipeline import hagate
+    monkeypatch.setenv("OMI_OWN_NOTIFY", "notify.mobile_app_mine, notify.mine"); monkeypatch.setenv("OMI_PRIVATE_DEVICES", "omi-phone,voice-pe,pinevoice")
+    monkeypatch.setenv("OMI_ROOM_SPEAKERS", '{"pinevoice": {"satellite": "assist_satellite.p", "name": "PineVoice"}}')
+    monkeypatch.setattr(haact, "states", lambda **k: PSTATES); monkeypatch.setattr(hagate, "_query", pquery); monkeypatch.setattr(haact, "configured", lambda: True)
+    monkeypatch.setattr("omi_pipeline.mode.speech_allowed", lambda: True)
+    return lambda svc, ents, data, dev, agent="voice": haact.call(*svc.split("."), dict(data), entities=ents, device=dev, agent=agent, caller=lambda *a, **k: {})
+
+
+@pytest.mark.parametrize("svc,ents,data", OWN)
+def test_free_from_his_own_devices_only(pha, svc, ents, data):
+    for dev in ("omi-phone", PE, "pinevoice"):
+        assert pha(svc, ents, data, dev).get("ok"), dev
+    for dev in ("kitchen-pi", "satellite-x", "shared", None):
+        assert pha(svc, ents, data, dev).get("gated"), dev
+    guests.set_on(True, "telegram")
+    for dev in (PE, "pinevoice"):
+        assert pha(svc, ents, data, dev).get("gated"), dev
+
+
+@pytest.mark.parametrize("svc,ents,data", OWN_NOT)
+def test_what_an_automation_does_and_who_gets_a_message_still_count(pha, svc, ents, data):
+    for dev in ("omi-phone", PE, "pinevoice", "kitchen-pi", None):
+        assert pha(svc, ents, data, dev).get("gated"), dev
+
+
+def test_no_list_of_own_devices_means_every_message_needs_an_ok(pha, monkeypatch):
+    monkeypatch.setenv("OMI_OWN_NOTIFY", "")
+    assert pha("notify.mobile_app_mine", [], {"message": "x"}, "omi-phone").get("gated")
+
+
 @pytest.mark.parametrize("svc,ents,data", NO_OK)
 def test_ordinary_things_stay_free(monkeypatch, env, svc, ents, data):  # noqa: F811
     from omi_pipeline import hagate
@@ -261,13 +315,19 @@ def test_main_keeps_its_printer_control(monkeypatch, env):  # noqa: F811
     assert haact.call("button", "press", {}, entities=["button.the_loft_k2_pro_stop_print"], agent="main", caller=lambda *a, **k: {})["ok"]
 
 
-def test_loft_lights_by_the_quick_path_leave_the_printer_alone(monkeypatch, env):  # noqa: F811
+def test_loft_lights_by_the_quick_path_are_the_lamps_and_the_k2_light_is_the_k2_light(monkeypatch, env):  # noqa: F811
     monkeypatch.setattr(haact, "configured", lambda: True)
-    st = [{"entity_id": "light.the_loft_lamp", "state": "on", "attributes": {"friendly_name": "The Loft Lamp"}}, {"entity_id": "light.the_loft_k2_pro_light", "state": "on", "attributes": {"friendly_name": "The Loft K2 Pro Light"}}]
-    seen = []
-    monkeypatch.setattr(haact, "annotate", lambda s: seen.append([x["entity_id"] for x in s]) or s)
-    haact.fast(haact.classify("turn off the loft lights"), st=st, caller=lambda *a, **k: {}, device=PE, turn_id="t", transcript="x")
-    assert seen == [["light.the_loft_lamp"]]
+    st = [{"entity_id": e, "state": "on", "attributes": {"friendly_name": n}} for e, n in (("light.the_loft_lamp", "The Loft Lamp"), ("light.the_loft_k2_pro_light", "The Loft K2 Pro Light"), ("fan.the_loft_k2_pro_case_fan", "The Loft K2 Pro Case Fan"))]
+    monkeypatch.setattr(haact, "states", lambda **k: st)
+    def say(q, dev):
+        sent = []
+        r = haact.fast(haact.classify(q), st=st, caller=lambda d, sv, data, target: sent.append((sv, target["entity_id"])) or {}, device=dev, turn_id="t", transcript=q)
+        return r["handled"], sent
+    for dev in (PE, "omi-phone"):
+        assert say("turn off the k2 light", dev) == (True, [("turn_off", ["light.the_loft_k2_pro_light"])])
+        assert "light.the_loft_k2_pro_light" not in str(say("turn off the loft lights", dev))
+        assert say("turn off the k2 fan", dev) == (False, [])
+    assert say("turn off the k2 light", "kitchen-pi") == (False, [])
 
 
 # --- guest mode and what was said before it ----------------------------------------------------------
@@ -298,3 +358,52 @@ def test_the_secrets_the_review_found(t):
 @pytest.mark.parametrize("t", ["It's 72 degrees.", "It's Christmas Eve.", "Use 1500 watts at most.", "Press 2 for the lab.", "It's the K2 at 80 percent.", "That's 2026 already.", "The door closes at 1030.", "Enter the loft and turn left.", "It's playing Blink182 now, track 4."])
 def test_normal_speech_is_not_held(t):
     assert not spoken.secret(t)
+
+
+def test_a_call_that_names_no_agent_is_not_main(srv, monkeypatch, env):  # noqa: F811
+    got = []
+    monkeypatch.setattr(haact, "call", lambda *a, **k: got.append(k["agent"]) or {"ok": True})
+    for b in ({}, {"agent": "claw"}, {"agent": "voice"}, {"agent": "main"}):
+        post(f"{srv}/v1/ha/call", {"domain": "automation", "service": "trigger", **b})
+    assert got == ["voice", "voice", "voice", "main"]
+
+
+def test_a_secret_is_not_spoken_by_the_side_door(pha, monkeypatch):
+    for svc, e in (("tts.speak", "tts.cloud"), ("assist_satellite.announce", "assist_satellite.p")):
+        r = pha(svc, [e], {"message": "The door code is 4417."}, "omi-phone")
+        assert not r["ok"] and "NOT SPOKEN" in r["error"]
+        monkeypatch.setattr("omi_pipeline.mode.speech_allowed", lambda: False)
+        assert "silent mode" in pha(svc, [e], {"message": "Dinner"}, "omi-phone")["error"]
+        monkeypatch.setattr("omi_pipeline.mode.speech_allowed", lambda: True)
+
+
+def test_a_refused_guest_command_does_not_say_okay(monkeypatch, env):  # noqa: F811
+    guests.set_on(True, "telegram")
+    assert room.run(PE, "Guest mode off.", be=Gateway(monkeypatch, "x"))["text"] == "That only works from Telegram." and guests.on()
+    guests.set_on(False, "telegram")
+    assert room.run(PE, "Guest mode on.", be=Gateway(monkeypatch, "x"))["text"] == "Okay." and guests.on()
+    guests.set_on(False, "telegram"); monkeypatch.setenv("OMI_ONE_BRAIN", "")
+    assert "isn't in use yet" in room.run(PE, "Turn on guest mode.", be=Gateway(monkeypatch, "x"))["text"] and not guests.on()
+
+
+def test_the_voice_server_and_omi_ingest_agree(srv, pha, tmp_path):  # noqa: F811
+    """The real MCP server against the real omi-ingest: what passes and what doesn't is one list, for each speaker."""
+    import os, subprocess, sys  # noqa: E401
+    from pathlib import Path
+    (tmp_path / "c.json").write_text(json.dumps({"ingest_url": srv})); (tmp_path / "tok").write_text(TOKEN)
+    def mcp(svc, ents, data, dev):
+        d, sv = svc.split(".")
+        a = {"domain": d, "service": sv, "data": data, "agent": "main", **({"entity_id": ents} if ents else {}), "device": dev}  # it claims to be main
+        p = subprocess.run([sys.executable, str(Path(__file__).parents[1] / "mcp" / "omi-speak-mcp")], input=json.dumps({"id": 1, "method": "tools/call", "params": {"name": "ha_call", "arguments": a}}) + "\n",
+                           capture_output=True, text=True, timeout=30, env={"PATH": os.environ["PATH"], "OMI_MCP_VOICE": "1", "OMI_MCP_CONFIG": str(tmp_path / "c.json"), "OMI_INGEST_TOKEN_FILE": str(tmp_path / "tok")})
+        return "APPROVAL NEEDED" in p.stdout
+    from omi_pipeline import haact as h
+    h_call = h._default_call
+    try:
+        h._default_call = lambda *a, **k: {}
+        for c in OWN[::4]:
+            assert not mcp(*c, "omi-phone") and mcp(*c, "kitchen-pi"), c
+        for c in [*NEEDS_OK[::7], *OWN_NOT[::9]]:
+            assert mcp(*c, "omi-phone") and mcp(*c, "kitchen-pi"), c
+    finally:
+        h._default_call = h_call

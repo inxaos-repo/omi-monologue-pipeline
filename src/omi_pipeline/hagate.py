@@ -14,6 +14,11 @@ For every caller but main Bob (`voice=True`) two more rules, because speech can 
 VOICE_DOMAINS (`homeassistant` only to switch such entities), and nothing that reaches a 3D printer, whatever the domain and
 however it is named: entity, list, area, device, group, scene or script.
 
+From Damon's own speakers and phone (`private=True`; not in guest mode, not from a shared speaker) only these need an OK: unlock,
+disarm, opening a garage or gate, messages to other people, deleting or overwriting, and a printer's controls (its light is a light).
+Automations are free unless their own steps would need an OK. What stays closed there too is what this can't judge: domains it
+doesn't know, `mqtt`, `shell_command`, `rest_command`, and reloads. This is the only list: the MCP servers keep none.
+
 Not covered: a helper (input_boolean/button) that some automation watches and then opens the garage from.
 """
 from __future__ import annotations
@@ -41,6 +46,7 @@ SAFE = {  # services that can't open/unlock/disarm that kind of entity
     "alarm": {"alarm_trigger", "turn_off", "update_entity"},
     "door opener": {"turn_off", "update_entity"},
     "3D printer": {"update_entity"},
+    "erases data": {"update_entity"},
 }
 OWN_ONLY = {  # services of these domains act only on entities of the same domain
     "light", "switch", "media_player", "climate", "fan", "humidifier", "vacuum", "water_heater", "siren", "number",
@@ -55,6 +61,17 @@ RISKY = {"cover", "lock", "alarm_control_panel", "homeassistant"} | CONTAINERS
 MAX_DEPTH = 6
 VOICE_DOMAINS = {"light", "switch", "media_player", "climate", "fan", "humidifier", "scene", "script", "cover", "lock", "alarm_control_panel",
                  "vacuum", "timer", "remote", "input_boolean", "input_number", "input_select", "input_button", "music_assistant"}
+PRIVATE_DOMAINS = VOICE_DOMAINS | {"automation", "notify", "todo", "button", "number", "select", "text", "date", "time", "datetime", "counter",
+                                   "input_text", "input_datetime", "camera", "water_heater", "siren", "valve", "lawn_mower", "tts", "assist_satellite",
+                                   "persistent_notification"}
+ONLY = {  # of these domains, only these services
+    "automation": {"turn_on", "turn_off", "toggle", "trigger"},
+    "camera": {"turn_on", "turn_off", "enable_motion_detection", "disable_motion_detection", "play_stream"},  # snapshot and record write files
+    "tts": {"speak", "cloud_say", "google_translate_say"},
+    "assist_satellite": {"announce"},
+    "todo": {"add_item", "update_item", "get_items"},
+}
+ERASES = re.compile(r"(?<![a-z])(?:delete|erase|factory[ _]reset|wipe|purge|reset[ _](?:total|accumulated))", re.I)
 HA_SERVICES = {"turn_on", "turn_off", "toggle", "update_entity"}
 NO_PRINTER = {"media_player", "music_assistant", "cover", "lock", "alarm_control_panel", "vacuum", "timer"}  # a printer has none: no extra lookup
 # "_" separates words in entity ids. A new printer: add its name here.
@@ -103,9 +120,17 @@ def _kind(eid: str, by_id: dict) -> str | None:
     return None
 
 
+def own_notify() -> set[str]:
+    """Damon's own devices: notify services and entities, e.g. notify.mobile_app_x,notify.x. Empty = every message needs an OK."""
+    return {x.strip().lower() for x in os.environ.get("OMI_OWN_NOTIFY", "").split(",") if x.strip()}
+
+
+def _name(state: dict | None) -> str:
+    return str(((state or {}).get("attributes") or {}).get("friendly_name") or "")
+
+
 def is_printer(eid: str, state: dict | None = None) -> bool:
-    name = str(((state or {}).get("attributes") or {}).get("friendly_name") or "")
-    return bool(PRINTER.search(eid) or PRINTER.search(name))
+    return bool(PRINTER.search(eid) or PRINTER.search(_name(state)))
 
 
 def _safe(kind: str, service: str) -> bool:
@@ -113,25 +138,41 @@ def _safe(kind: str, service: str) -> bool:
 
 
 class _Check:
-    def __init__(self, states, query, base, voice=False):
-        self.voice = voice
+    def __init__(self, states, query, base, voice=False, private=False):
+        self.voice, self.private = voice, voice and private
+        self.in_automation = False
         self.known = states is not None
         self.by_id = {s.get("entity_id"): s for s in states or [] if isinstance(s, dict)}
         self.query, self.base, self.seen = query or _query, base, set()
 
     def kind(self, e: str) -> str | None:
         k = _kind(e, self.by_id)
-        return k or ("3D printer" if self.voice and is_printer(e, self.by_id.get(e)) else None)
+        if k or not self.voice or self.private and e.startswith("light."):
+            return k
+        if e.split(".")[0] in ("button", "input_button") and ERASES.search(f"{e} {_name(self.by_id.get(e))}"):
+            return "erases data"
+        return "3D printer" if is_printer(e, self.by_id.get(e)) else None
+
+    def _message(self, s: str, ents: list[str], data: dict, why: str | None) -> str | None:
+        """A notification: to Damon's own devices only. A phone also takes commands as messages; those are not messages."""
+        own = own_notify()
+        to = ents if s == "send_message" else [f"notify.{s}"]
+        if why or not to or any(e not in own for e in to) or s != "send_message" and data.get("target"):
+            return f"notify.{s} (a message to {', '.join(to) or 'nobody named'}, not only to Damon's own devices)"
+        if str(data.get("message") or "").strip().lower().startswith("command_"):
+            return f"notify.{s} (a phone command)"
+        return None
 
     def _voice_rule(self, d: str, s: str, ents: list[str], why: str | None) -> str | None:
         """What someone who only spoke may call at all."""
+        allowed = PRIVATE_DOMAINS if self.private else VOICE_DOMAINS
         if d == "homeassistant":
             if s not in HA_SERVICES:
                 return f"{d}.{s} (asked by voice)"
-            bad = next((e for e in ents if e.split(".")[0] not in VOICE_DOMAINS | {"group"}), None)
+            bad = next((e for e in ents if e.split(".")[0] not in allowed | {"group"}), None)
             if bad or not ents:
                 return f"{d}.{s} on {bad or 'nothing named'} (asked by voice)"
-        elif d not in VOICE_DOMAINS:
+        elif d not in allowed or s == "reload" or s not in ONLY.get(d, {s}):
             return f"{d}.{s} (asked by voice)"
         return f"{d}.{s} ({why}; name the entities)" if why and d not in NO_PRINTER else None
 
@@ -214,6 +255,8 @@ class _Check:
             ents, why = named, None  # light.turn_on on an area only reaches lights: nothing to look up
         else:
             ents, why = self._resolve(d, tg)
+        if d == "notify" and (self.private and not depth or self.in_automation):
+            return self._message(s, ents, data, why)
         if self.voice and not depth and (r := self._voice_rule(d, s, ents, why)):
             return r
         for e in ents:
@@ -232,8 +275,10 @@ class _Check:
             return f"{d}.{s} ({why})"
         if self.voice and why and d in ("button", "number", "select"):
             return f"{d}.{s} ({why})"
-        if s in ("turn_on", "toggle", "trigger", "apply"):
+        if s in ("turn_on", "toggle", "trigger", "apply") or self.private and not depth and s == "turn_off":
             for e in ents:
+                if s == "turn_off" and not e.startswith("automation."):
+                    continue
                 r = self._container(e, s, depth)
                 if r:
                     return r
@@ -275,7 +320,9 @@ class _Check:
             if DOOR_TEXT.search(json.dumps(cfg, default=str)):
                 return f"{e} (mentions opening/unlocking)"
             return None
+        outer, self.in_automation = self.in_automation, self.in_automation or self.private and d == "automation"
         r = self._steps(cfg, depth)
+        self.in_automation = outer
         return f"{e} runs {r}" if r else None
 
     def _steps(self, node, depth: int) -> str | None:
@@ -312,6 +359,6 @@ class _Check:
 
 
 def check(domain: str, service: str, entities, states: list[dict] | None, data: dict | None = None, *,
-          query=None, base=lambda d, s: None, voice: bool = False) -> str | None:
+          query=None, base=lambda d, s: None, voice: bool = False, private: bool = False) -> str | None:
     """-> reason when the call could open the garage/a gate, unlock or disarm (or, for voice, reach a printer); else None."""
-    return _Check(states, query, base, voice).run(domain, service, entities, data)
+    return _Check(states, query, base, voice, private).run(domain, service, entities, data)

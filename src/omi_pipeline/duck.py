@@ -88,13 +88,13 @@ def level(state: dict | None) -> float | None:
         return v
     if abs(v - k["level"]) <= NEAR:
         k["seen"] = True
-    if k.get("seen"):  # HA has caught up: from here on every other level is someone's own
-        return v
+    lagging = k["prev"] is not None and abs(v - k["prev"]) <= NEAR and time.time() - k["at"] < 15
+    if k.get("seen") and not lagging:  # HA has caught up: from here on every other level is someone's own. Except, for 15 s,
+        return v  # the level from before the command: HA may show that once more, and a dip taken from it would stay
     try:
         old = datetime.fromisoformat(str(state.get("last_updated"))).timestamp() < k["at"]
     except ValueError:
         old = False
-    lagging = k["prev"] is not None and abs(v - k["prev"]) <= NEAR and time.time() - k["at"] < 15
     return k["level"] if old or lagging else v
 
 

@@ -69,15 +69,21 @@ def _service_gate(d: str, s: str) -> str | None:
     return None
 
 
+def _private(device: str | None) -> bool:
+    from . import room
+    return bool(device) and room.is_private(device)
+
+
 def gate(domain: str, service: str, entities: list[str], states: list[dict] | None = None,
-         agent: str = "voice", data: dict | None = None, query=None) -> str | None:
+         agent: str = "voice", data: dict | None = None, query=None, private: bool = False) -> str | None:
     """-> reason string when the call needs Damon's approval, else None.
     The service decides first (unlock, disarm, delete ...), then what the call can reach (hagate): the
     garage/a gate, locks and the alarm are gated for every service, target form, group, scene and script."""
     d, s = (domain or "").strip().lower(), (service or "").strip().lower()
     if agent == "main" and ((d, s) in MAIN_UNGATED or (d == "homeassistant" and s.startswith("reload"))):
         return None
-    return _service_gate(d, s) or hagate.check(d, s, entities, states, data, query=query, base=_service_gate, voice=agent != "main")
+    return _service_gate(d, s) or hagate.check(d, s, entities, states, data, query=query, base=_service_gate, voice=agent != "main",
+                                                private=private)
 
 
 # --- log ----------------------------------------------------------------------------------------
@@ -388,10 +394,18 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         st = None
     from . import garage
     door = garage.allowed(domain, service, ents, data, agent, device)
-    g = None if door else gate(domain, service, ents, st, agent=agent if path != "fast" else "voice", data=data)
-    mine = room.one_brain(device) and room.is_private(device)  # house__ha_call has its own list of domains for these
+    g = None if door else gate(domain, service, ents, st, agent=agent if path != "fast" else "voice", data=data,
+                                private=_private(device))
+    mine = room.one_brain(device) and room.is_private(device)
     if not g and not door and agent != "main" and (device == "shared" or room.is_room(device) and not mine):
         g = room.ha_gate(domain, service, ents, data)
+    if not g and agent != "main" and domain in ("tts", "assist_satellite"):
+        from . import mode, spoken
+        said = str(data.get("message") or "")
+        if (spoken.secret(said) or not mode.speech_allowed()):
+            why = spoken.REFUSED if spoken.secret(said) else "NOT SPOKEN: silent mode is on. Answer in text."
+            write({**base, "data": {}, "result": "refused: not spoken"})
+            return {"ok": False, "error": why}
     if g:
         msg = f"APPROVAL NEEDED: {g} for {', '.join(ents) or 'no entity'}. Bob does not run this without Damon's explicit OK."
         write({**base, "result": "refused: approval needed", "gated": g})
@@ -764,8 +778,10 @@ def fast(cmd: dict, *, device: str | None, turn_id: str | None, transcript: str 
         return {"handled": False, "fallback_reason": f"states: {type(e).__name__}"}
     from . import garage
     hidden = garage.doors()  # its answer must be the real door state, so only the tool that watches it may move it
-    # and "loft lights off" means the lamps, not the light in the printer
-    st = [s for s in st if s.get("entity_id") not in hidden and not hagate.is_printer(str(s.get("entity_id")), s)]
+    from . import room
+    # "turn off the K2 light" from his own devices means that light; "the loft lights" are the lamps, and a printer's controls are never quick
+    own = bool(device) and room.is_private(device) and any(hagate.PRINTER.search(t or "") for t in cmd.get("targets") or [cmd.get("target")])
+    st = [s for s in st if (e := str(s.get("entity_id"))) not in hidden and (own and e.startswith("light.") or not hagate.is_printer(e, s))]
     st = annotate(st)
     if cmd.get("targets"):
         return _fast_multi(cmd, device=device, turn_id=turn_id, transcript=transcript, caller=caller, st=st,
@@ -774,7 +790,7 @@ def fast(cmd: dict, *, device: str | None, turn_id: str | None, transcript: str 
     if not ents:
         return {"handled": False, "fallback_reason": why}
     dom, svc, data, spoken = plan(cmd, ents, st)
-    if gate(dom, svc, ents, st):
+    if gate(dom, svc, ents, st, private=_private(device)):
         return {"handled": False, "fallback_reason": "gated"}
     from . import ledger
     done = state_holds(svc, ents, st, data)
@@ -827,7 +843,7 @@ def _fast_multi(cmd: dict, *, device, turn_id, transcript, caller, st, source_ev
         return {"handled": False, "fallback_reason": why}
     ents = [e for _, es in res for e in es]
     for e in ents:
-        if gate(e.split(".")[0], cmd["action"], [e], st):
+        if gate(e.split(".")[0], cmd["action"], [e], st, private=_private(device)):
             return {"handled": False, "fallback_reason": "gated"}
     svc = cmd["action"]
     todo = [e for e in ents if not state_holds(svc, [e], st)]
