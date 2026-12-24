@@ -54,6 +54,7 @@ def test_logs_hide_secrets(call):
 def test_files_by_name_only(call):
     text, _ = call("files_find", words="dishwasher bosch")
     assert json.loads(text)["files"][0].endswith("Bosch dishwasher.pdf")
+    assert json.loads(call("files_find", words="manuals bosch")[0])["files"]  # folder names count
     assert call("files_find", words="")[1]
 
 

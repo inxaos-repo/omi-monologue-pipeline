@@ -82,7 +82,7 @@ def files_find(a):
     for root in conf()["roots"]:
         for d, dirs, files in os.walk(root, followlinks=False):
             dirs[:] = [x for x in dirs if not x.startswith(".") and d[len(root):].count("/") < 8]
-            hits += [os.path.join(d, f) for f in files if all(w in f.lower() for w in words)]
+            hits += [os.path.join(d, f) for f in files if all(w in os.path.join(d, f)[len(root):].lower() for w in words)]
             if len(hits) >= 40:
                 return json.dumps({"files": hits[:40], "more": True})
             if time.monotonic() > end:
@@ -265,7 +265,7 @@ TOOLS = {
     "app_list": (app_list, "Every app in the house cluster and whether it is ready.", O()),
     "app_logs": (app_logs, "Last 200 log lines of one app, passwords and tokens hidden.", O(app="name from app_list")),
     "app_restart": (app_restart, "Restart one app and wait until it is ready. Deletes nothing. Core services need Damon's OK.", O(app="name from app_list")),
-    "files_find": (files_find, "Find files on the storage shares by words in the name. Paths only, never contents.", O(words="words from the file name")),
+    "files_find": (files_find, "Find files on the storage shares by words in the file or folder name. Paths only, never contents.", O(words="words from the file or folder name")),
     "cluster_read": (cluster_read, "Look at the house cluster: state of pods, nodes, apps, events, Flux and so on. Read only.",
                      N([], kind="pods, deployments, events, nodes, helmreleases, kustomizations, ...", namespace="default: all", name="one object; needs its namespace")),
     "github_read": (github_read, "Look at Damon's GitHub: open pull requests and issues, one of them, or recent checks. Read only.",

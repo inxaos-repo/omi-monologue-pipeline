@@ -149,3 +149,10 @@ def test_asked_twice_flooded_test_turn_and_telegram_down(w):
     for i in range(6):
         w("ask_ok", **{**Q, "action": f"n{i}"})
     assert w("ask_ok", **{**Q, "action": "one more"})[1] and len(w.lines("cards")) == 8
+
+
+def test_missing_owner_is_said_and_keeps_the_request(w, monkeypatch):
+    w("ask_ok", **Q)
+    r = subprocess.run([sys.executable, str(MCP / "bob-voice-ok"), "tap", buttons(w)[0], "--by", "777"], capture_output=True, text=True,
+                       env={"PATH": os.environ["PATH"], "HOME": str(w.dir), "BOB_VOICE_OK_DIR": str(w.dir / "ok")})
+    assert r.returncode == 1 and "bob-owner is missing" in r.stdout and w.ok("tap", buttons(w)[0], "--by", "777")[1] == 0

@@ -83,7 +83,9 @@ def ask(device, request, action):
 
 
 def tap(value, by):
-    if not OWNER or str(by) != OWNER:
+    if not OWNER:
+        raise RuntimeError("~/.config/bob-owner is missing, so no tap can be accepted. The request still waits.")
+    if str(by) != OWNER:
         raise No("Not done: only Damon can answer this.")
     parts = value.strip().split(":")
     if len(parts) != 4 or parts[0] != "voiceok" or parts[1] not in ("do", "no"):
