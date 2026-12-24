@@ -77,7 +77,8 @@ def room_gated(question: str) -> bool:
     if gated(q):
         return True
     asks = re.match(r"\W*(?:please )?play\b", q) or _READ_RE.match(q) and not re.search(r"\b(?:can|could|would|will) you\b", q)
-    return bool(_ROOM_RE.search(q)) and not asks
+    from . import roomcal
+    return bool(_ROOM_RE.search(q) or roomcal.CHANGES.search(q)) and not asks
 
 
 def gated(question: str) -> bool:
@@ -107,9 +108,11 @@ ROOM_RULES = (
     "- Needs Damon's OK in Telegram first, so don't do it and don't have it done: unlocking, opening the garage or a "
     "gate, disarming, deleting or overwriting, messages or email to anyone, spending, and anything else that changes "
     "something (files, reminders, calendar, settings, installs).\n"
-    "- Never say aloud: what is in messages, email, notes or voice notes, the calendar, health data, money, "
+    "- Never say aloud: what is in messages, email, notes or voice notes, health data, money, "
     "passwords or codes, or other people's details. Say 'I'll put that in Telegram', then really look it up and write it in your text "
     "reply: only Damon reads that.\n"
+    "- The calendar may be read aloud: event name, time and place only, never what is in an event's notes (codes, "
+    "links, health, money). Adding, moving or deleting events needs Damon's OK.\n"
     "- General questions (facts, places, people in the news, how things work) are always fine to answer aloud."
 )
 

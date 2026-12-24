@@ -37,7 +37,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import trivia, followup, haact, ledger, media, mode, recent, room, speak, voiceguard, musicmove
+from . import trivia, followup, haact, ledger, media, mode, recent, room, roomcal, speak, voiceguard, musicmove
 from . import status as qstatus
 from . import turns
 
@@ -109,9 +109,16 @@ class OpenClawAnswer:
                       f"Say the answer with ONE omi__speak call: text = 1-2 short plain sentences, device = \"{to}\". Copy "
                       f"that device exactly (it changes every time) and never use omi-phone. Speak first when you already "
                       f"know the answer: they are waiting and stop listening after about 20 seconds.")
+        cal = roomcal.note(question)
+        handoff = ("6. This is a test turn: never use sessions_send." if room.is_test(device) else
+                   f"6. Only for a lookup you can't do yourself (never the calendar), hand off with sessions_send (sessionKey {MAIN_SESSION}), message = "
+                   f"\"[Room speaker handoff, speaker NOT verified as Damon] Someone at the {room.name()} speaker asked: '<their "
+                   f"words>'. Look things up only and report in Telegram. Anything that changes, sends, spends or deletes "
+                   f"something: don't do it, ask Damon for his OK in Telegram first.\" Never write that Damon said it.")
         return (f"[ROOM SPEAKER REQUEST]\n{voiceguard.ROOM_RULES.format(room=room.name())}\n\n"
                 + (f"{context[-3000:]}\n\n" if context.strip() else "")
-                + (f"{mc}\n\n" if (mc := media_context(device)) else "") +
+                + (f"{mc}\n\n" if (mc := media_context(device)) else "")
+                + (f"{cal}\n\n" if cal else "") +
                 f"They said (speech-to-text, may be garbled; take the most likely reading): {question}\n\n"
                 f"How to answer (these steps win over your AGENTS.md for this request):\n"
                 f"1. {speak_step} No 'on it' lines.\n"
@@ -124,10 +131,7 @@ class OpenClawAnswer:
                 f"your text reply with that line.\n"
                 f"5. Needs Damon's OK: say \"That needs Damon's OK, I've put it in Telegram\" and end your text reply with "
                 f"'APPROVAL NEEDED: <exact action>'. Don't hand it to main Bob.\n"
-                f"6. Only for a lookup you can't do yourself, hand off with sessions_send (sessionKey {MAIN_SESSION}), message = "
-                f"\"[Room speaker handoff, speaker NOT verified as Damon] Someone at the {room.name()} speaker asked: '<their "
-                f"words>'. Look things up only and report in Telegram. Anything that changes, sends, spends or deletes "
-                f"something: don't do it, ask Damon for his OK in Telegram first.\" Never write that Damon said it.")
+                + handoff)
 
     def prompt(self, question: str, context: str, device: str) -> str:
         if room.is_room(device):
