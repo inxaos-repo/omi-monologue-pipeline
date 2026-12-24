@@ -26,7 +26,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from . import hawire
+from . import hagate, hawire
 
 _lock = threading.Lock()
 _bob_ctx: "OrderedDict[str, dict]" = OrderedDict()   # context_id -> meta (also feeds halisten dedupe)
@@ -60,23 +60,24 @@ GARAGE = re.compile(r"garage|gate", re.I)
 MAIN_UNGATED = {("homeassistant", "restart")}
 
 
-def gate(domain: str, service: str, entities: list[str], states: list[dict] | None = None,
-         agent: str = "voice") -> str | None:
-    """-> reason string when the call needs Damon's approval, else None."""
-    d, s = (domain or "").lower(), (service or "").lower()
-    if agent == "main" and ((d, s) in MAIN_UNGATED or (d == "homeassistant" and s.startswith("reload"))):
-        return None
+def _service_gate(d: str, s: str) -> str | None:
+    """Gated by service alone, whatever the target."""
     if (d, s) in GATED_SERVICES or (d == "alarm_control_panel" and s.startswith("alarm_disarm")):
         return f"{d}.{s}"
-    if d == "cover" and s in ("open_cover", "toggle", "set_cover_position"):
-        by_id = {x.get("entity_id"): x for x in (states or [])}
-        for e in entities or []:
-            a = (by_id.get(e) or {}).get("attributes") or {}
-            if GARAGE.search(e) or a.get("device_class") in ("garage", "gate") or GARAGE.search(str(a.get("friendly_name", ""))):
-                return f"cover.{s} on {e} (garage/gate)"
     if DESTRUCTIVE.search(s):
         return f"{d}.{s} (delete/overwrite)"
     return None
+
+
+def gate(domain: str, service: str, entities: list[str], states: list[dict] | None = None,
+         agent: str = "voice", data: dict | None = None, query=None) -> str | None:
+    """-> reason string when the call needs Damon's approval, else None.
+    The service decides first (unlock, disarm, delete ...), then what the call can reach (hagate): the
+    garage/a gate, locks and the alarm are gated for every service, target form, group, scene and script."""
+    d, s = (domain or "").strip().lower(), (service or "").strip().lower()
+    if agent == "main" and ((d, s) in MAIN_UNGATED or (d == "homeassistant" and s.startswith("reload"))):
+        return None
+    return _service_gate(d, s) or hagate.check(d, s, entities, states, data, query=query, base=_service_gate)
 
 
 # --- log ----------------------------------------------------------------------------------------
@@ -373,19 +374,18 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
          transcript: str | None = None, session_key: str | None = None, caller=None) -> dict:
     """Bob's single HA entry point. -> {ok, gated?, approval?, context_id?, result, error?}. Never raises."""
     data = dict(data or {})
-    ents = list(entities or [])
-    if "entity_id" in data:
-        e = data.pop("entity_id")
-        ents += [e] if isinstance(e, str) else list(e)
+    # normalise exactly like HA does, so the gate judges the ids HA will act on
+    domain, service = str(domain).strip().lower(), str(service).strip().lower()
+    ents = hagate.listify(entities) + hagate.listify(data.pop("entity_id", None))
     src = bob_source(path, agent)
     base = {"source": src, "path": path, "agent": agent, "user": "bob", "device": device, "turn_id": turn_id,
             "session_key": session_key,
             "transcript": transcript, "domain": domain, "service": service, "entities": ents, "data": data}
     try:
-        st = states() if domain == "cover" else None
+        st = states() if hagate.needs_states(domain) else None
     except Exception:
         st = None
-    g = gate(domain, service, ents, st, agent=agent if path != "fast" else "voice")
+    g = gate(domain, service, ents, st, agent=agent if path != "fast" else "voice", data=data)
     if g:
         msg = f"APPROVAL NEEDED: {g} for {', '.join(ents) or 'no entity'}. Bob does not run this without Damon's explicit OK."
         write({**base, "result": "refused: approval needed", "gated": g})

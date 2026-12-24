@@ -1,0 +1,280 @@
+"""Entity gate for Home Assistant calls: what a call can really reach decides whether it needs approval.
+
+`check()` returns a reason when a service call could open the garage/a gate, unlock a lock or disarm the
+alarm, whatever service is used to get there: `cover.*`, `homeassistant.toggle`/`turn_on`, an integration's
+own service, area/device/label/floor targets, comma lists, 'all', groups, scenes, scripts and automations
+(their steps are read and checked the same way, nested ones too). Closing the garage, locking and arming
+stay free.
+
+When a risky call can't be checked (HA unreachable, templated target, unknown group/script) it is gated:
+a false alarm costs one Telegram OK. Plain device services (light, media_player, climate ...) only ever
+act on their own kind of entity, so they are not looked up and stay fast.
+
+Not covered: a helper (input_boolean/button) that some automation watches and then opens the garage from.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+
+from . import hawire
+
+GARAGE = re.compile(r"garage|gate", re.I)
+# relay/button that drives a door or lock; deliberately not every "garage" thing (garage lights, plugs)
+OPENER = re.compile(r"garage[ _-]?(?:door|opener)|gate[ _-]?opener|(?:front|back|side|driveway|main|yard)[ _-]gate\b"
+                    r"|door[ _-]?opener|dead[ _-]?bolt|unlock|disarm", re.I)
+# free text handed to something we can't look into (mqtt, shell, REST, another assistant ...)
+_GAP = r"[\W_]+(?:[a-z0-9]+[\W_]+){0,3}"
+DOOR_TEXT = re.compile(rf"(?<![a-z])(?:open|raise|lift)[a-z]*{_GAP}(?:garage|gate)(?![a-z])"
+                       rf"|(?<![a-z])(?:toggle|trigger|activate)[a-z]*{_GAP}(?:garage[\W_]+door|gate)(?![a-z])"
+                       rf"|(?<![a-z])(?:garage|gate)(?:[\W_]+door)?{_GAP}(?:open|up|raise)(?![a-z])"
+                       rf"|(?<![a-z])(?:garage[\W_]+door|gate){_GAP}toggle(?![a-z])|unlock|disarm", re.I)
+TARGET_KEYS = ("entity_id", "device_id", "area_id", "label_id", "floor_id")
+SAFE = {  # services that can't open/unlock/disarm that kind of entity
+    "garage/gate": {"close_cover", "close_cover_tilt", "stop_cover", "stop_cover_tilt", "turn_off", "update_entity"},
+    "lock": {"lock", "turn_off", "update_entity"},
+    "alarm": {"alarm_trigger", "turn_off", "update_entity"},
+    "door opener": {"turn_off", "update_entity"},
+}
+OWN_ONLY = {  # services of these domains act only on entities of the same domain
+    "light", "switch", "media_player", "climate", "fan", "humidifier", "vacuum", "water_heater", "siren", "number",
+    "select", "button", "text", "date", "time", "datetime", "timer", "counter", "todo", "calendar", "remote",
+    "camera", "weather", "update", "valve", "lawn_mower", "input_boolean", "input_button", "input_number",
+    "input_select", "input_text", "input_datetime", "cover", "lock", "alarm_control_panel", "image", "event",
+    "notify", "tts", "persistent_notification", "assist_satellite", "person", "zone", "schedule", "ai_task",
+    "logbook", "logger", "system_log", "recorder", "frontend", "backup", "music_assistant", "spotify"}
+RELAYS = {"switch", "button", "input_button", "input_boolean", "remote", "select", "number"}
+CONTAINERS = {"script", "automation", "scene", "group"}
+RISKY = {"cover", "lock", "alarm_control_panel", "homeassistant"} | CONTAINERS
+MAX_DEPTH = 6
+_TEMPLATE = re.compile(r"\{\{|\{%")
+_SKIP = {"trigger", "triggers", "condition", "conditions", "wait_for_trigger", "if", "while", "until", "data",
+         "data_template", "target", "variables", "metadata", "fields", "response_variable"}
+
+
+def listify(v) -> list[str]:
+    """HA's own id parsing: str, 'a, b', or (nested) lists; lower-cased and stripped."""
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [v.strip()] if _TEMPLATE.search(v) else [x.strip().lower() for x in v.split(",") if x.strip()]
+    if isinstance(v, (list, tuple, set)):
+        return [y for x in v for y in listify(x)]
+    return [str(v).strip().lower()]
+
+
+def _query(msg: dict):
+    t = float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+    with hawire.HAWS(timeout=t) as ws:
+        return ws.command(msg, timeout=t)
+
+
+def needs_states(domain: str) -> bool:
+    """Whether check() wants the state list for this domain (light/media/climate calls don't)."""
+    d = (domain or "").strip().lower()
+    return d in RISKY or d in RELAYS or d not in OWN_ONLY
+
+
+def _kind(eid: str, by_id: dict) -> str | None:
+    d = eid.split(".")[0]
+    a = (by_id.get(eid) or {}).get("attributes") or {}
+    name = str(a.get("friendly_name") or "")
+    if d == "cover":
+        return "garage/gate" if (a.get("device_class") in ("garage", "gate") or GARAGE.search(eid)
+                                 or GARAGE.search(name)) else None
+    if d == "lock":
+        return "lock"
+    if d == "alarm_control_panel":
+        return "alarm"
+    if d in RELAYS and (OPENER.search(eid) or OPENER.search(name)):
+        return "door opener"
+    return None
+
+
+def _safe(kind: str, service: str) -> bool:
+    return service in SAFE[kind] or (kind == "alarm" and service.startswith("alarm_arm"))
+
+
+class _Check:
+    def __init__(self, states, query, base):
+        self.known = states is not None
+        self.by_id = {s.get("entity_id"): s for s in states or [] if isinstance(s, dict)}
+        self.query, self.base, self.seen = query or _query, base, set()
+
+    # -- targets -------------------------------------------------------------------------------
+    def _targets(self, entities, data) -> dict[str, list[str]]:
+        out = {k: [] for k in TARGET_KEYS}
+        out["entity_id"] += listify(entities)
+        for src in (data, data.get("target")):
+            if isinstance(src, dict):
+                for k in TARGET_KEYS:
+                    out[k] += listify(src.get(k))
+            elif src is not None:
+                out["entity_id"] += listify(src)
+        return out
+
+    def _resolve(self, d: str, tg: dict) -> tuple[list[str], str | None]:
+        """-> (every entity reached, why it couldn't be fully resolved)."""
+        ents, why = [], None
+        for e in tg["entity_id"]:
+            if e == "none":
+                continue
+            if _TEMPLATE.search(e):
+                why = "templated target"
+            elif e == "all":
+                if not self.known:
+                    why = "'all' with no state list"
+                ents += [x for x in self.by_id if x and (d not in OWN_ONLY or x.split(".")[0] == d)]
+            elif "." not in e:  # registry id
+                try:
+                    rows = self.query({"type": "config/entity_registry/list"}) or []
+                    ents += [r["entity_id"] for r in rows if r.get("id") == e]
+                    if not any(r.get("id") == e for r in rows):
+                        why = f"unknown entity '{e}'"
+                except Exception as x:  # noqa: BLE001
+                    why = f"registry lookup failed ({type(x).__name__})"
+            else:
+                ents.append(e)
+        far = {k: [x for x in tg[k] if x != "none"] for k in TARGET_KEYS[1:] if tg[k]}
+        if any(far.values()):
+            if any(_TEMPLATE.search(x) for v in far.values() for x in v):
+                why = "templated target"
+            else:
+                try:
+                    r = self.query({"type": "extract_from_target", "target": far, "expand_group": True,
+                                    "primary_entities_only": False}) or {}
+                    ents += [e for e in r["referenced_entities"] if d not in OWN_ONLY or e.split(".")[0] == d]
+                except Exception as x:  # noqa: BLE001
+                    why = f"area/device lookup failed ({type(x).__name__})"
+        out, todo = [], list(dict.fromkeys(ents))
+        while todo:  # groups (group.*, cover/lock/switch groups) act on their members
+            e = todo.pop(0)
+            if e in out:
+                continue
+            out.append(e)
+            m = ((self.by_id.get(e) or {}).get("attributes") or {}).get("entity_id")
+            if e.split(".")[0] not in ("scene", "script", "automation"):
+                todo += listify(m)
+            if e.startswith("group.") and e not in self.by_id:
+                why = f"unknown group {e}"
+        return out, why
+
+    # -- the check -----------------------------------------------------------------------------
+    def run(self, domain: str, service: str, entities, data: dict | None, depth: int = 0) -> str | None:
+        d, s = str(domain or "").strip().lower(), str(service or "").strip().lower()
+        data = data if isinstance(data, dict) else {}
+        if depth:  # steps of a script/automation: the plain service rules apply to them as well
+            r = self.base(d, s)
+            if r:
+                return r
+        if depth > MAX_DEPTH:
+            return f"{d}.{s} (nested too deep to check)"
+        tg = self._targets(entities, data)
+        if d == "conversation" and s == "process":
+            return "conversation.process (hands a free-text command to another assistant)"
+        if d == "script" and s not in ("turn_on", "turn_off", "toggle", "reload"):
+            tg = {**{k: [] for k in TARGET_KEYS}, "entity_id": [f"script.{s}"]}  # script.<name>: other fields are its inputs
+            s = "turn_on"
+        if d not in RISKY and d not in RELAYS and d in OWN_ONLY:
+            named = [e for e in tg["entity_id"] if e.split(".")[0] in ("cover", "lock", "alarm_control_panel")]
+            ents, why = named, None  # light.turn_on on an area only reaches lights: nothing to look up
+        else:
+            ents, why = self._resolve(d, tg)
+        for e in ents:
+            k = _kind(e, self.by_id)
+            if k and not _safe(k, s):
+                return f"{d}.{s} on {e} ({k})"
+            if e.startswith("cover.") and not _safe("garage/gate", s) and e not in self.by_id:
+                return f"{d}.{s} on {e} (can't check what this cover is)"
+        if d == "scene":  # scene.apply / scene.create carry states inline
+            inline = data.get("entities")
+            for e in listify(list(inline) if isinstance(inline, dict) else inline) + listify(data.get("snapshot_entities")):
+                k = _kind(e, self.by_id)
+                if k:
+                    return f"scene.{s} sets {e} ({k})"
+        if why and (d in RISKY or d not in OWN_ONLY) and s not in SAFE["garage/gate"] | {"lock"}:
+            return f"{d}.{s} ({why})"
+        if s in ("turn_on", "toggle", "trigger", "apply"):
+            for e in ents:
+                r = self._container(e, s, depth)
+                if r:
+                    return r
+        if d not in OWN_ONLY and d not in RISKY and DOOR_TEXT.search(f"{s} {json.dumps(data, default=str)}"):
+            return f"{d}.{s} (mentions opening/unlocking)"
+        return None
+
+    def _container(self, e: str, s: str, depth: int) -> str | None:
+        d = e.split(".")[0]
+        if d not in ("scene", "script", "automation") or e in self.seen:
+            return None
+        self.seen.add(e)
+        st = self.by_id.get(e)
+        name = str(((st or {}).get("attributes") or {}).get("friendly_name") or "")
+        if DOOR_TEXT.search(e.replace("_", " ")) or DOOR_TEXT.search(name):
+            return f"{e} (its name says it opens/unlocks something)"
+        if d == "scene":
+            if st is None:
+                return f"{e} (unknown scene)"
+            for m in listify((st.get("attributes") or {}).get("entity_id")):
+                k = _kind(m, self.by_id)
+                if k:
+                    return f"{e} sets {m} ({k})"
+            return None
+        try:
+            cfg = (self.query({"type": f"{d}/config", "entity_id": e}) or {}).get("config")
+        except Exception as x:  # noqa: BLE001
+            return f"{e} (couldn't read its steps: {type(x).__name__})"
+        if not isinstance(cfg, dict) or not cfg:
+            return f"{e} (couldn't read its steps)"
+        if "use_blueprint" in cfg:  # steps live in the blueprint: judge by everything it is wired to
+            try:
+                rel = self.query({"type": "search/related", "item_type": d, "item_id": e}) or {}
+            except Exception as x:  # noqa: BLE001
+                return f"{e} (couldn't check its blueprint: {type(x).__name__})"
+            for m in listify(rel.get("entity")):
+                if _kind(m, self.by_id):
+                    return f"{e} uses {m}"
+            if DOOR_TEXT.search(json.dumps(cfg, default=str)):
+                return f"{e} (mentions opening/unlocking)"
+            return None
+        r = self._steps(cfg, depth)
+        return f"{e} runs {r}" if r else None
+
+    def _steps(self, node, depth: int) -> str | None:
+        if isinstance(node, list):
+            return next((r for x in node if (r := self._steps(x, depth))), None)
+        if not isinstance(node, dict):
+            return None
+        svc = node.get("action") if isinstance(node.get("action"), str) else node.get("service")
+        if isinstance(svc, str) and _TEMPLATE.search(svc):
+            return "a templated action (can't check it)"
+        if isinstance(svc, str) and "." in svc:
+            d, s = svc.split(".", 1)
+            data = {**(node.get("data_template") or {}), **(node.get("data") or {})} \
+                if all(isinstance(node.get(k) or {}, dict) for k in ("data", "data_template")) else {"entity_id": "{{?}}"}
+            t = node.get("target")
+            r = self.run(d, s, node.get("entity_id"), {**data, **({"target": t} if t is not None else {})}, depth + 1)
+            if r:
+                return r
+        elif isinstance(node.get("scene"), str):
+            r = self.run("scene", "turn_on", node["scene"], {}, depth + 1)
+            if r:
+                return r
+        elif node.get("device_id") and node.get("type") and node.get("domain"):  # UI "device action"
+            dom, typ = str(node["domain"]), str(node["type"])
+            svc = {("cover", "open"): "open_cover", ("cover", "close"): "close_cover", ("cover", "stop"): "stop_cover",
+                   ("alarm_control_panel", "disarm"): "alarm_disarm"}.get((dom, typ), typ)
+            if dom == "alarm_control_panel" and typ.startswith("arm"):
+                svc = f"alarm_{typ}"
+            t = {"entity_id": node["entity_id"]} if node.get("entity_id") else {"device_id": node["device_id"]}
+            r = self.run(dom, svc, None, t, depth + 1)
+            if r:
+                return r
+        return next((r for k, v in node.items() if k not in _SKIP and (r := self._steps(v, depth))), None)
+
+
+def check(domain: str, service: str, entities, states: list[dict] | None, data: dict | None = None, *,
+          query=None, base=lambda d, s: None) -> str | None:
+    """-> reason when the call could open the garage/a gate, unlock or disarm; None when it can't."""
+    return _Check(states, query, base).run(domain, service, entities, data)
