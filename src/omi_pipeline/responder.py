@@ -93,10 +93,19 @@ class AnthropicAnswer:
         return "".join(b.get("text", "") for b in d.get("content", [])).strip() or None
 
 
+# The gateway sends the final reply to Telegram unless it is exactly NO_REPLY.
+FINAL = ("Your final reply is sent to Damon's Telegram, and he does NOT want a copy of what was just said or done. Once the answer was "
+         "spoken or the thing was done, the whole final reply is exactly NO_REPLY: nothing before or after it, no recap, also for "
+         "remarks and small talk. Write a real final reply ONLY for: something that needs his OK (it ends with the APPROVAL NEEDED line), "
+         "something that failed or wasn't done, an answer you may not say aloud, an answer too long to say, or when nothing could be "
+         "spoken. Never use NO_REPLY to hide a failure.")
+FINAL_SILENT = "Nothing is spoken now, so your final reply is the answer: it is sent to Damon's Telegram. Write it in full."
+
+
 class OpenClawAnswer:
     """One Bob voice path: POST /hooks/agent to Bob's gateway as the read-only "voice" agent.
 
-    The agent speaks by calling its omi__speak MCP tool and its normal reply (the full answer) is
+    The agent speaks by calling its omi__speak MCP tool; its final reply (NO_REPLY when all was said or done) is
     delivered to Damon in Telegram. The hook only returns {ok, runId}, so answer() returns None
     ("delegated"). On any hook HTTP/transport error it falls back to AnthropicAnswer."""
 
@@ -122,16 +131,22 @@ class OpenClawAnswer:
                 f"They said (speech-to-text, may be garbled; take the most likely reading): {question}\n\n"
                 f"How to answer (these steps win over your AGENTS.md for this request):\n"
                 f"1. {speak_step} No 'on it' lines.\n"
-                f"2. Your normal reply is sent to Damon in Telegram: the full answer, plus who asked "
-                f"(\"{room.name(device)} speaker\").\n"
+                f"2. {FINAL if mode.speech_allowed() else FINAL_SILENT} A real reply starts with who asked (\"{room.name(device)} speaker\").\n"
+                f"   An answer you may not say aloud: look it up with your tools FIRST (memory_search, sessions_history), before you speak. "
+                f"Found: say \"I've put that in Telegram\" and write the answer itself in the final reply. You have no mailbox, so email "
+                + ("and anything else you can't find is simply not looked up: say \"I couldn't look that up\" and write in the final reply what was asked and "
+                   f"that it was NOT looked up.\n" if room.is_test(device) else
+                   f"and anything else you can't find goes to main Bob (step 6): say \"I've asked for that, it will come in Telegram\", final reply NO_REPLY. "
+                   f"If the hand-off fails, say so and write in the final reply that it was NOT looked up.\n") +
+                f"   Never say something is in Telegram unless it is in your final reply.\n"
                 f"3. If it depends on earlier conversation you may read the main Telegram session with sessions_history "
                 f"(sessionKey {MAIN_SESSION}), but follow the never-say-aloud list.\n"
                 f"4. Home control: use omi__ha_call with agent=\"voice\", device=\"{room.split(device)[0]}\" and the turn_id from a "
                 f"[Home control: ...] note if there is one. APPROVAL NEEDED means stop: say it needs Damon's OK and end "
-                f"your text reply with that line. To show something on the screen (Wallach): omi__wallach_show, then say "
-                f"what its result says, with a one-line text reply. A camera entity's state is only its video stream; whether a "
+                f"your final reply with that line. To show something on the screen (Wallach): omi__wallach_show, then say "
+                f"what its result says. A camera entity's state is only its video stream; whether a "
                 f"printer is printing is in its print sensors (omi__ha_search \"k2 pro print\").\n"
-                f"5. Needs Damon's OK: say \"That needs Damon's OK, I've put it in Telegram\" and end your text reply with "
+                f"5. Needs Damon's OK: say \"That needs Damon's OK, I've put it in Telegram\" and end your final reply with "
                 f"'APPROVAL NEEDED: <exact action>'. Don't hand it to main Bob.\n"
                 + handoff)
 
@@ -173,10 +188,11 @@ class OpenClawAnswer:
                    if not mode.speech_allowed() else
                    f"2. Speak the answer by calling the omi__speak tool once with text = 1-2 short plain "
                    f"sentences (no markdown) and device = \"{device}\". Use the tool, never curl or HTTP.\n") +
-                f"3. Your normal reply is sent to Damon in Telegram: put the full answer there.\n"
+                f"3. {FINAL if mode.speech_allowed() else FINAL_SILENT}\n"
                 f"4. If he asked for something, do it: use your own tools, or hand it off to main Bob with "
                 f"sessions_send (sessionKey {MAIN_SESSION}) including his words. A short 'On it' was already spoken for you, so "
-                f"don't repeat it: speak only the answer or a one-line result. Never "
+                f"don't repeat it: speak only the answer or a one-line result. You have no mailbox: for email, hand off, and say it was passed on, "
+                f"not that it was answered. Never "
                 f"answer 'main Bob can do that from Telegram'. Only messaging/emailing other people, spending, "
                 f"deleting/overwriting data and unlock/garage/alarm need his OK: end with 'APPROVAL NEEDED: <action>'.\n"
                 f"5. Home control: if the text above has a [Home control: ...] note, do that one Home "

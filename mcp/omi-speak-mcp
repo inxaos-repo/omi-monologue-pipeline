@@ -125,6 +125,10 @@ VOICE_TOOLS = ("speak", "mode", "ha_call", "ha_search", "ha_actions", "music_mov
 VOICE_DOMAINS = {"light", "switch", "media_player", "climate", "fan", "scene", "script", "cover", "lock", "alarm_control_panel", "vacuum",
                  "humidifier", "timer", "input_boolean", "input_number", "input_select", "input_button", "number", "select", "button", "remote",
                  "music_assistant", "homeassistant"}
+# the last thing the model reads before its final reply
+QUIET = ("If this came from a [ROOM SPEAKER REQUEST] or [VOICE REQUEST]: it was heard, and no copy is wanted in Telegram. Your final reply "
+         "must be exactly NO_REPLY, unless something needs an OK (end with the APPROVAL NEEDED line), something failed or wasn't done, or you "
+         "hold an answer that was too private or too long to say aloud: then write only that.")
 WALLACH_PANELS = ("health", "bob", "downloads", "jellyfin", "printers", "music")
 WALLACH_TOOL = {
     "name": "wallach_show",
@@ -376,7 +380,7 @@ def main():
                     reply(id_, {"content": [{"type": "text", "text": "SILENT MODE: not spoken. Do not retry; answer "
                                              "in your text (Telegram) reply only."}]})
                 else:
-                    reply(id_, {"content": [{"type": "text", "text": f"queued ({status}): {body}"}]})
+                    reply(id_, {"content": [{"type": "text", "text": f"queued ({status}): {body}\n" + QUIET}]})
             except Exception as e:  # noqa: BLE001
                 reply(id_, {"content": [{"type": "text", "text": f"speak failed: {e}"}], "isError": True})
         elif method == "ping":
