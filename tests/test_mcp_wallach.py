@@ -71,7 +71,7 @@ def test_listed_with_the_other_tools(show):
 
 def test_camera_five_minutes_by_default(show):
     text, err = show(what="K2 camera")
-    assert not err and json.loads(text) == {"showing": "live video, K2 Pro camera", "seconds_left": 300,
+    assert not err and json.loads(text) == {"showing": "live video, K2 Pro camera", "on": "Wallach", "seconds_left": 300,
                                             "screen": "on (its room lights are on)"}
     assert show.st["calls"] == [("/api/wallach/spotlight", {"camera": "k2", "minutes": 5}, "Bearer t0k")]
 
@@ -100,10 +100,10 @@ def test_extra_fields_are_not_passed_on(show):
 
 
 def test_clear_and_status(show):
-    assert show(what="status") == ("Nothing special is showing, just the normal page.", False)
+    assert show(what="status") == ("Nothing special is showing on Wallach, just the normal page.", False)
     show(what="k2-camera")
     assert "K2 Pro camera" in show(what="status")[0]
-    assert show(what="clear") == ("Cleared: the normal page is back.", False)
+    assert show(what="clear") == ("Cleared: the normal page is back on Wallach.", False)
     assert show.st["showing"] is None
 
 
