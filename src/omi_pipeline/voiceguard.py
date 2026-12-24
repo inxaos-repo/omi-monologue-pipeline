@@ -108,7 +108,9 @@ ROOM_RULES = (
     "gate, disarming, deleting or overwriting, messages or email to anyone, spending, and anything else that changes "
     "something (files, reminders, calendar, settings, installs).\n"
     "- Never say aloud: what is in messages, email, notes or voice notes, the calendar, health data, money, "
-    "passwords or codes, or other people's details. Say 'I'll put that in Telegram' and put it in your text reply."
+    "passwords or codes, or other people's details. Say 'I'll put that in Telegram', then really look it up and write it in your text "
+    "reply: only Damon reads that.\n"
+    "- General questions (facts, places, people in the news, how things work) are always fine to answer aloud."
 )
 
 ROOM_READ_ONLY_SYSTEM = (
