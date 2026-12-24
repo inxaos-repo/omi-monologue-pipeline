@@ -366,8 +366,8 @@ def _act_and_say(fn, provisional: str | None, device: str, source: str) -> dict:
     turns.mark(device, "action_done")
     r = box["r"]
     r["provisional"] = provisional
-    if not r.get("ok") or r.get("already"):
-        _say(device, r["spoken"], source + "-correction")
+    if not r.get("ok") or r.get("already") or r.get("note"):
+        _say(device, r.get("note") or r["spoken"], source + "-correction")
     return r
 
 
@@ -460,8 +460,8 @@ def _handle(device: str, wake: dict, be=None) -> dict:
     mm = musicmove.classify(q) if musicmove.enabled() and haact.enabled() else None
     here = musicmove.target(room.music(device) or "") if musicmove.enabled() and haact.enabled() else None
     own = room.player(device)
-    if here and not mm and (media.classify(q) or {}).get("cmd") == "play" and (haact.state_of(own) or {} if own else {}).get("state") not in ("playing", "paused"):
-        # "play some music" in a room with its own receiver
+    if here and not mm and (media.classify(q) or {}).get("cmd") == "play" and (haact.state_of(own) or {} if own else {}).get("state") not in ("playing", "paused") and not media.to_resume(q):
+        # "play some music" in a room with its own receiver, and nothing there or paused by voice to go on with
         mm = {"action": "music_move", **here}
     if mm:  # 'play in the media room' / 'move the music to the loft': Spotify source switch, no LLM
         turns.mark(device, "dispatch")
@@ -475,7 +475,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         _log(rec)
         _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
         return rec
-    mc = wake.get("media_cmd") or (media.classify(q) if media.enabled() else None)
+    mc = wake.get("media_cmd") or _media(q)
     if mc:  # voice media transport control: act on HA directly, no LLM round-trip
         turns.mark(device, "dispatch")
         def _media_run():
@@ -834,6 +834,35 @@ _CONTINUES = re.compile(
     r"give|read|find|search|order|email|message|book|schedule|cancel|delete|create|run|go|let|i\b|me\b)", re.I)
 
 
+def _media(q: str) -> dict | None:
+    """A media command, unless the sentence was cut off: "Resume my music on the..." is not "resume" (2026-12-24)."""
+    cut = dangling(q) and not re.search(r"\b(?:up|down|percent)\W*$", q or "", re.I)
+    return media.classify(q) if media.enabled() and not cut else None
+
+
+_AND = re.compile(r"^\W*(?:(?:and|but|plus|also|or|so|then|after\W+that|afterwards)\b\W*)+", re.I)
+_first: dict[str, dict] = {}  # device -> the quick command just run, for "... and move it to the loft"
+
+
+def _second_part(device: str, base: str, w: dict, now: float) -> dict | None:
+    """A quick command runs at once; what follows it with "and ..." comes in later pieces and runs as a turn of its own. Song lyrics can
+    follow too, so while music plays on only another quick command counts."""
+    f = _first.get(device)
+    if not f or f["base"] != base or f["used"] or now - f["at"] > _f("OMI_AND_WINDOW_S", "15"):
+        return None
+    words = lambda t: re.findall(r"[\w'%]+", t.lower())  # noqa: E731
+    full, head = str(w.get("question") or ""), words(f["q"])
+    if words(full)[: len(head)] != head:
+        return None
+    ends = [m.end() for m in re.finditer(r"[\w'%]+", full)]
+    rest = full[ends[len(head) - 1]:] if head else ""
+    if not _CONTINUES.match(rest):
+        return None
+    rest = _AND.sub("", rest).strip()
+    w2 = {**w, "question": rest, "parts": [rest], "unfinished": recent.unfinished(rest), "_key": f"{base}:and"}
+    return w2 if f["quiet"] or fast_intent(w2) else None
+
+
 def early_intent_enabled() -> bool:
     """OMI_EARLY_INTENT_ENDPOINT (default on): a complete fast command closes the turn and dispatches at
     once (no dictation hold, like a phone eou) but never while a later chunk is in ASR or when the
@@ -919,6 +948,8 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
         gk = _grace_merge(d, k, w, now)
         if gk:
             k = gk  # follow-on speech inside the grace window: re-run the turn with the merged question
+        elif k in _done and (w2 := _second_part(d, k, w, now)):
+            w, k = w2, w2["_key"]
         from . import outreach
         if w.get("followup") and outreach.owns(w["followup"].get("parent_turn_id")):
             # Damon answering a question Bob raised (voice outreach): wait for the full answer (no
@@ -944,7 +975,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             w = {**w, "endpoint_reason": endpoint_reason(w, cs, now)}
         if w.get("endpoint_reason"):
             w = {**w, "endpoint_debug": endpoint_debug(w, cs, now)}
-        mc = media.classify(w["question"]) if media.enabled() else None
+        mc = _media(w["question"])
         quick = bool(mc) or short_ack(w["question"])  # never a digging line for these
         if mc and not w.get("question_complete") and ack_due(w, cs, now):
             w = {**w, "media_cmd": mc}  # media command: act at the 1.5 s quiet gap, not the full endpoint
@@ -966,6 +997,11 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             if k in _done:
                 continue
             _done[k] = now
+            if fi and fi["kind"] in ("media", "music_move", "ha") and not k.endswith(":and"):
+                _first[d] = {"base": w.get("_key") or _key(d, w), "q": fi["question"], "at": now, "used": False,
+                             "quiet": fi["kind"] != "media" or fi["cmd"].get("cmd") in ("pause", "stop")}
+            elif k.endswith(":and") and d in _first:
+                _first[d]["used"] = True
             ev = ledger.admit("omi-wake-followup" if w.get("followup") else "omi-wake", d, str(w.get("question") or ""), key=k, ts=now)
             if not ev["act"]:
                 _stats["dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed"] = \

@@ -255,6 +255,17 @@ def resumable(states: list[dict]) -> dict | None:
     return next((s for s in states if s.get("entity_id") == m["entity"] and s.get("state") in ("paused", "idle")), None)
 
 
+def to_resume(q: str) -> bool:
+    """Is there something to go on with, so that "play" must not fetch Spotify into the room? What was paused by voice; and for "resume" and
+    the like also whatever else is paused."""
+    from . import haact
+    try:
+        st = haact.states(max_age=0) or []
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(resumable(st)) or bool(re.search(r"\b(?:resume|unpause|continue|keep)\b", q, re.I) and resolve(st, "play"))
+
+
 # --- a receiver plays through real speakers: no big jumps by voice (a misheard "volume 100")
 STEP, JUMP = 0.05, 0.10
 
@@ -412,4 +423,7 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
         return {"ok": True, "context_id": r.get("context_id"), "service": f"media_player.{svc}", "entity": data["entity_id"], "data": data,
                 "spoken": spoken, "track_before": track(player)}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"[:200], "spoken": "Couldn't reach the player."}
+        err = f"{type(e).__name__}: {e}"[:200]
+        if cmd["cmd"] == "play" and (locals().get("player") or {}).get("entity_id") == PREFERRED:  # its last device went to sleep
+            return {"ok": False, "error": err, "entity": PREFERRED, "spoken": "Spotify has no device to play on. Name a room, or open Spotify on your phone."}
+        return {"ok": False, "error": err, "spoken": "Couldn't reach the player."}
