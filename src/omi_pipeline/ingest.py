@@ -452,7 +452,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             device = item["device"]
             metrics.inc("omi_speak_queued_total", device=device)
             log(f"speak queued {item['id']} for {device} ({len(item['text'])} chars, {item['source']})")
-            return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"])})
+            return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"]), "next": speak.NEXT})
 
         def _text_turn(self, body: bytes):
             """POST /v1/voice/text-turn {device, text, ha_conversation_id?, satellite?}: a room speaker turn (room.py).
