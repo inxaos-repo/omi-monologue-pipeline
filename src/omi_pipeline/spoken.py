@@ -1,0 +1,30 @@
+"""Passwords, tokens and codes are never spoken, on any speaker: recordings and transcripts are kept. OMI_SPEAK_SECRETS=1 allows it."""
+from __future__ import annotations
+
+import os
+import re
+
+REFUSED = ("NOT SPOKEN: passwords, tokens and codes are never said aloud, because recordings are kept. Send it with tell_damon "
+           "and say \"I've put that in Telegram.\"")
+_WHAT = (r"(?:pass ?(?:words?|codes?|phrases?|keys?)|pins?(?: codes?| numbers?)?|otp|(?:api|access|secret|recovery|private|license|encryption|product) keys?"
+         r"|(?:access |api |auth |login )?tokens?|credentials?|combination"
+         r"|(?:verification|security|door|gate|garage|alarm|safe|lock|access|login|log-in|backup|recovery|entry|key ?pad|unlock|two[- ]factor|2fa|confirmation|one[- ]time) codes?)")
+# "the password is in Telegram", "the token is expired": about it, not it
+_NOT = (r"(?:in|on|at|not|no|now|saved|stored|sent|set|the|a|an|your|yours|expired|wrong|correct|right|still|out|too|missing|being|needed|required|invalid|valid"
+        r"|working|changed|unchanged|only|under|there|here|private|fine|ok|okay|good|up|ready|old|new|something|never|always|from|for|where|what|how|about|and|or|that|this|it|kept"
+        r"|written|due|okayed|accepted|rejected|blocked|hidden|gone|available|unavailable|managed|rotated|reset)\b")
+_NUM = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
+_RULES = [re.compile(x, re.I) for x in (
+    rf"\b{_WHAT}\b[^.!?]{{0,40}}?(?:\b(?:is|are|was|reads|says)\b|[=:])\s*[\"'“]?(?!{_NOT})[^\s\"']",
+    rf"\b{_WHAT}\b[^.!?]{{0,40}}?(?:\d[ -]?){{3,}}",
+    rf"\b(?:{_WHAT}|codes?)\b[^.!?]{{0,40}}?\b(?:{_NUM}[ ,-]+){{2,}}{_NUM}\b",
+    r"(?<!zip )(?<!area )(?<!postal )(?<!error )(?<!status )(?<!exit )(?<!country )(?<!response )\bcodes?\b[^.!?]{0,25}?(?:\d[ -]?){3,}",
+    rf"(?:\d[ -]?){{3,}}[^.!?]{{0,15}}\b(?:is|was)\b[^.!?]{{0,25}}\b{_WHAT}\b",
+    r"\b(?:sk-|ghp_|gho_|github_pat_|xox[abp]-|AKIA|eyJ|AGE-SECRET-KEY-)[\w-]{8,}")]
+_RANDOM = re.compile(r"(?<![\w/.-])(?=[\w+=-]*[a-z])(?=[\w+=-]*[A-Z])(?=[\w+=-]*\d)[\w+=-]{16,}(?![\w/.-])")
+
+
+def secret(text: str) -> bool:
+    if os.environ.get("OMI_SPEAK_SECRETS") == "1":
+        return False
+    return bool(_RANDOM.search(text or "") or any(r.search(text or "") for r in _RULES))

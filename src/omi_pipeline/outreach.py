@@ -155,6 +155,9 @@ def ask(text: str, urgency: str = "normal", source: str = "main", device: str = 
         raise ValueError("empty text")
     if urgency not in ("normal", "urgent"):
         raise ValueError("urgency must be normal|urgent")
+    from . import room, spoken
+    if room.one_brain(device) and spoken.secret(text):
+        raise ValueError(spoken.REFUSED)
     now = now or time.time()
     oid = uuid.uuid4().hex[:12]
     rec = {"id": oid, "turn_id": "out-" + oid, "ts": round(now, 3), "text": text[:600], "urgency": urgency,

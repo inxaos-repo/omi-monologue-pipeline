@@ -5,7 +5,7 @@ import path from "node:path";
 
 export const DEFAULTS = {
   laneAgents: ["voice", "voice-room"], sharedAgents: ["voice-room"], jobAgents: ["voice-job"], freeServers: ["omi", "monitor"],
-  privateDevices: ["omi-phone"], scratch: "/tmp/voice-job/",
+ scratch: "/tmp/voice-job/",
   noShell: false,
   shellHost: "", // "node": the helper's shell runs as its own Unix user on a paired node, never as the gateway's user
 };
@@ -19,7 +19,7 @@ const FILES = new Set(["write", "edit", "apply_patch"]);
 export const NO_SHELL = {
   both: ["web_search", "web_fetch", "sessions_yield", "tool_search", "tool_describe", "actions__*", "calendar__*",
     "monitor__status", "monitor__prom_query", "monitor__recent_changes", "monitor__suppressed", "monitor__kube_list"],
-  lane: ["house__*", "sessions_spawn"],
+  lane: ["house__*", "omi__speak", "sessions_spawn"], // omi__speak: the name in prompts from before the switch
   privateLane: ["memory_search", "memory_get", "sessions_list", "sessions_history", "sessions_search"], // Damon's notes and chats: only where he alone listens, never in a helper
 };
 const listed = (tool, list) => list.some((x) => (x.endsWith("*") ? tool.startsWith(x.slice(0, -1)) : tool === x));
@@ -77,6 +77,7 @@ export class Policy {
       return this.speech(run, params, shared);
     }
     if (PRIVATE.has(tool)) run.private = true;
+    if (shared && tool === "house__ha_call" && params.device !== "shared") return { params: { ...params, device: "shared" } }; // no garage door from here
     if (this.c.noShell && tool !== "sessions_spawn") return;
     if (READ.has(tool) || (srv && this.c.freeServers.includes(srv))) return;
     if (tool === "sessions_spawn") {
@@ -117,8 +118,9 @@ export class Policy {
     return { ask: { title: title.slice(0, 80), description: detail.slice(0, 480), reusable, grant: () => run.granted.add(key) } };
   }
 
-  speech(run, { text = "", device = "" }, sharedAgent = false) {
-    const shared = sharedAgent || !this.c.privateDevices.includes(String(device));
+  // omi-ingest picks the agent: voice-room = others can hear it (guest mode, or a speaker not on Damon's list).
+  // Passwords, tokens and codes are held there for every speaker (spoken.py).
+  speech(run, { text = "" }, shared) {
     if (!shared || String(text).trim() === PRIVATE_LINE) return;
     if (run.private || PRIVATE_TEXT.some((re) => re.test(text)))
       return { block: `Not spoken: others in the room can hear it. Say exactly "${PRIVATE_LINE}" and put the answer in your text reply.` };

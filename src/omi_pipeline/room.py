@@ -13,7 +13,7 @@ differs is the listener: whoever is in the room, not verified as Damon.
 
 Env: OMI_ROOM_ENABLED (1), OMI_ROOM_DEVICES (voice-pe), OMI_ROOM_WAIT_S (20), OMI_ROOM_SESSION_KEY
 (hook:voice:room), OMI_ROOM_NAME (living room), OMI_ONE_BRAIN (off), OMI_ROOM_SATELLITE (unset),
-OMI_PRIVATE_DEVICES (omi-phone), OMI_ROOM_AGENT (voice-room).
+OMI_PRIVATE_DEVICES (omi-phone,voice-pe), OMI_PERSONAL_DEVICES (omi-phone), OMI_ROOM_AGENT (voice-room).
 """
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ _asked: dict[str, dict] = {}    # device -> last reply that asked something (fol
 _last: dict[str, dict] = {}     # device -> last question and answer ("how many people live there?")
 _NO = re.compile(r"^\W*no(?:pe|,? thanks?(?: you)?|,? thank you)?\W*$", re.I)
 LATE = "That's taking a while. The answer will be in Telegram."
+LATE_ONE = "Still working on it. I'll tell you when it's done."  # said here or sent to Telegram, see late()
 HA_DOMAINS = {"light", "switch", "climate", "fan", "humidifier", "media_player", "scene", "cover", "vacuum", "timer"}
 
 
@@ -64,9 +65,19 @@ def is_room(device: str | None) -> bool:
     return bool(d) and d in {x.strip() for x in os.environ.get("OMI_ROOM_DEVICES", "voice-pe").split(",")}
 
 
+def _named(device: str | None, var: str, default: str) -> bool:
+    return split(device)[0].removesuffix("-test") in {x.strip() for x in os.environ.get(var, default).split(",") if x.strip()}
+
+
+def is_personal(device: str | None) -> bool:
+    """On Damon himself (phone, pendant): private also in guest mode."""
+    return _named(device, "OMI_PERSONAL_DEVICES", "omi-phone")
+
+
 def is_private(device: str | None) -> bool:
-    """Only Damon hears it. Speakers that aren't named in OMI_PRIVATE_DEVICES, new ones too, count as shared."""
-    return split(device)[0] in {x.strip() for x in os.environ.get("OMI_PRIVATE_DEVICES", "omi-phone").split(",") if x.strip()}
+    """Only Damon hears it: his own devices, and the house speakers on the list unless guest mode is on. Unlisted ones are shared."""
+    from . import guests
+    return is_personal(device) or (_named(device, "OMI_PRIVATE_DEVICES", "omi-phone,voice-pe") and not guests.on())
 
 
 def agent(device: str | None) -> str:
@@ -113,12 +124,13 @@ def one_brain(device: str | None) -> bool:
 
 def late(device: str, text: str) -> str:
     """A result that comes after the turn closed: said on the speaker that asked, else Telegram. -> speaker | telegram | lost.
-    OMI_ROOM_SATELLITE = the speaker's assist_satellite entity (unset = Telegram only)."""
+    OMI_ROOM_SATELLITE = the speaker's assist_satellite entity (unset = Telegram only).
+    Not said on a shared speaker: the job may have started before guest mode, with Damon's notes."""
     from . import haact, mode, outreach, voiceguard
     sat = os.environ.get("OMI_ROOM_SATELLITE", "")
     with _cv:
         busy = any(t["open"] for t in _turns.values())  # don't talk over the next question
-    if sat and not busy and mode.speech_allowed() and not outreach.quiet_hours():
+    if sat and is_private(device) and not busy and mode.speech_allowed() and not outreach.quiet_hours():
         try:
             if haact._default_call("assist_satellite", "announce", {"message": text}, {"entity_id": sat}).get("ok"):
                 return "speaker"
@@ -242,7 +254,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         return {**out, "kind": "superseded"}
     out["text"] = _text(t["lines"])
     if out["late"]:
-        out["text"] = LATE if mode.speech_allowed() else ""
+        out["text"] = (LATE_ONE if one_brain(device) else LATE) if mode.speech_allowed() else ""
     elif kind == "error" and not out["text"]:
         out["text"] = "Sorry, something went wrong." if mode.speech_allowed() else ""
     elif kind == "mode" and not out["text"] and mode.speech_allowed():

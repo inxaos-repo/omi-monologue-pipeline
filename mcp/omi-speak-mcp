@@ -49,7 +49,8 @@ MODE_TOOL = {
     "name": "mode",
     "description": "Read or change Bob's shared communication mode (normal = voice + Telegram, silent = text only, "
                    "nothing spoken) and per-surface toggles (e.g. glasses off). Same state as the phone app's "
-                   "voice-replies toggle. Pass command = Damon's words or '/mode silent|normal' / '/surface X off|on'; "
+                   "voice-replies toggle. Pass command = Damon's words or '/mode silent|normal' / '/surface X off|on' / "
+                   "'/guests on|off' (guest mode: house speakers say nothing private; off only from Telegram); "
                    "omit it to read the current mode. The confirmation is posted to Telegram by omi-ingest.",
     "inputSchema": {"type": "object", "properties": {
         "command": {"type": "string", "description": "e.g. 'silent for an hour', '/mode normal', 'no glasses'"},
@@ -234,9 +235,11 @@ def ha_tool(name, a):
                 return f"APPROVAL NEEDED: {d}.{a.get('service')} is not something a spoken request may call. Use ask_ok.", True
         r = _ingest("POST", "/v1/ha/call", {k: a.get(k) for k in ("domain", "service", "entity_id", "data", "agent",
                                                                  "turn_id", "device", "transcript", "session_key")
-                                           if a.get(k) is not None})
+                                           if a.get(k) is not None}, timeout=50)
         if r.get("gated"):
             return r["approval"], False
+        if r.get("door") or "message" in r:  # the garage door: what it really did
+            return f"{r['message']} Say exactly that; don't promise more.", not r.get("ok")
         return json.dumps(r), not r.get("ok")
     if name == "ha_search":
         q = urllib.parse.urlencode({k: v for k, v in (("q", a.get("q", "")), ("domain", a.get("domain"))) if v})
@@ -341,6 +344,8 @@ def main():
             if p.get("name") == "mode":
                 a = p.get("arguments") or {}
                 try:
+                    if VOICE:  # so a spoken request can't pass for Telegram and end guest mode
+                        a = {**a, "source": "voice"}
                     if a.get("command"):
                         r = _ingest("POST", "/v1/mode/command", {"text": a["command"], "source": a.get("source") or "agent"})
                     else:
@@ -365,7 +370,9 @@ def main():
             unread = None
             try:
                 status, body = speak(text, a.get("device") or "omi-phone")
-                if '"suppressed": true' in body:
+                if '"refused"' in body:
+                    reply(id_, {"content": [{"type": "text", "text": json.loads(body)["message"]}], "isError": True})
+                elif '"suppressed": true' in body:
                     reply(id_, {"content": [{"type": "text", "text": "SILENT MODE: not spoken. Do not retry; answer "
                                              "in your text (Telegram) reply only."}]})
                 else:

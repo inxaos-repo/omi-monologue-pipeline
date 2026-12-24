@@ -10,6 +10,7 @@ PE = "voice-pe"
 @pytest.fixture(autouse=True)
 def one(monkeypatch, env):  # noqa: F811
     monkeypatch.setenv("OMI_ONE_BRAIN", "*")
+    monkeypatch.setenv("OMI_PRIVATE_DEVICES", "omi-phone")  # house speakers shared, as in guest mode; private: test_house_private.py
     monkeypatch.setattr(outreach, QUIET, lambda *a, **k: False)
 
 
@@ -26,7 +27,7 @@ def test_every_speaker_gets_the_same_prompt_but_for_the_facts():
     b = responder.OpenClawAnswer()
     phone, kitchen = b.prompt("Restart Jellyfin", "", "omi-phone"), b.prompt("Restart Jellyfin", "", "kitchen-pi")
     pe = b.prompt("Restart Jellyfin", "", PE)
-    assert kitchen.replace("shared speaker kitchen-pi", "living room speaker").replace("kitchen-pi", PE) == pe  # a new speaker needs nothing
+    assert kitchen.replace("the speaker kitchen-pi", "the living room speaker").replace("kitchen-pi", PE) == pe  # a new speaker needs nothing
     assert "everyone in the room" in pe and "Heard by: Damon" in phone
     assert all(p.startswith("[SPOKEN REQUEST]") and "verified: no" in p for p in (phone, pe))
 
@@ -44,6 +45,7 @@ def test_a_late_result_goes_to_telegram_when_the_speaker_cannot_announce(srv, en
 
 
 def test_a_late_result_is_announced_once_and_not_over_a_new_question(srv, env, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("OMI_PRIVATE_DEVICES", "omi-phone,voice-pe")
     calls = []
     monkeypatch.setenv("OMI_ROOM_SATELLITE", "assist_satellite.x")
     monkeypatch.setattr(haact, "_default_call", lambda *a: calls.append(a) or {"ok": True})

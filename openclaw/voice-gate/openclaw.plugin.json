@@ -10,7 +10,6 @@
       "sharedAgents": {"type": "array", "items": {"type": "string"}, "default": ["voice-room"]},
       "jobAgents": {"type": "array", "items": {"type": "string"}, "default": ["voice-job"]},
       "freeServers": {"type": "array", "items": {"type": "string"}, "default": ["omi", "monitor"]},
-      "privateDevices": {"type": "array", "items": {"type": "string"}, "default": ["omi-phone"]},
       "noShell": {"type": "boolean", "default": false},
       "shellHost": {"type": "string", "enum": ["", "node"], "default": ""},
       "scratch": {"type": "string", "default": "/tmp/voice-job/"}

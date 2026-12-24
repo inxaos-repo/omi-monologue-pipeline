@@ -68,16 +68,13 @@ test("job: files only in scratch without a tap, links do not help", () => {
   symlinkSync(d + "/old", d + "/link");
   assert.ok(job("edit", { path: d + "/link" }, new Policy({ scratch: d + "/link" })).ask);
 });
-test("room speech: private text and anything after reading history is held; phone and pendant are not", () => {
-  const say = (text, device = "voice-pe", p = new Policy()) => lane("omi__speak", { text, device }, p);
-  for (const t of ["Your code is 482913.", "It cost $42.", "The email from Sam says yes.", "Your heart rate was high."]) {
-    assert.ok(say(t).block, t); assert.equal(say(t, "omi-phone"), undefined);
-  }
-  assert.ok(say("It cost $42.", "").block); // no address: treat as the room
-  for (const t of ["The K2 is 80 percent done with 2 hours left.", "It's 6:45.", "Lima.", PRIVATE_LINE]) assert.equal(say(t), undefined, t);
-  const p = new Policy(); lane("sessions_history", {}, p);
-  assert.ok(say("He said he'd be late.", "voice-pe-test", p).block);
-  assert.equal(say(PRIVATE_LINE, "voice-pe", p), undefined);
+test("shared speakers: private text is held, and the garage door cannot be asked for as someone else", () => {
+  const p = new Policy({ noShell: true }), room = (tool, params) => p.decide({ agentId: "voice-room", runId: "r", tool, params });
+  for (const text of ["It cost $42.", "The email from Sam says yes.", "Your heart rate was high."]) assert.ok(room("house__speak", { text }).block, text);
+  for (const text of ["The K2 is 80 percent done with 2 hours left.", "It's 6:45.", "Lima.", PRIVATE_LINE]) assert.equal(room("house__speak", { text }), undefined, text);
+  const a = { domain: "cover", service: "open_cover", entity_id: "cover.x", device: "omi-phone" };
+  assert.equal(room("house__ha_call", a).params.device, "shared"); assert.equal(room("dispatch_action", { id: "house__ha_call", args: a }).params.device, "shared");
+  assert.equal(p.decide({ agentId: "voice", runId: "r", tool: "house__ha_call", params: a }), undefined);
 });
 
 test("no shell: only the list, in lane and helper, direct or dispatched", () => {
@@ -89,10 +86,10 @@ test("no shell: only the list, in lane and helper, direct or dispatched", () => 
     }
     for (const t of ["actions__ask_ok", "actions__wiki_read", "calendar__calendar_add", "web_search", "monitor__status"]) assert.equal(f(t, {}, p()), undefined, t);
   }
+  assert.equal(lane("omi__speak", { text: "Hi" }, p()), undefined); assert.ok(job("omi__speak", { text: "Hi" }, p()).block);
   assert.equal(lane("house__ha_call", {}, p()), undefined); assert.ok(job("house__ha_call", {}, p()).block); assert.ok(job("house__speak", { text: "x" }, p()).block);
   assert.equal(lane("sessions_spawn", { agentId: "voice-job" }, p()), undefined);
   for (const a of [{ agentId: "main" }, {}, { agentId: "voice-job", runtime: "acp" }]) assert.ok(lane("sessions_spawn", a, p()).block);
-  assert.ok(lane("house__speak", { text: "Your code is 482913.", device: "voice-pe" }, p()).block);
 });
 
 test("a shared speaker never gets Damon's notes or chats; his phone keeps them; helpers have none", () => {
@@ -107,7 +104,7 @@ test("a shared speaker never gets Damon's notes or chats; his phone keeps them; 
   for (const t of ["memory_search", "sessions_history"]) assert.ok(as("voice-job", { noShell: true })(t).block);
   assert.equal(as("voice-room", { noShell: true })("actions__wiki_read", { words: "ring" }), undefined);
 });
-test("an unknown speaker, or the shared agent naming the phone, counts as shared for speech", () => {
-  const p = new Policy({ noShell: true }), say = (agentId, device) => p.decide({ agentId, runId: "r", tool: "house__speak", params: { text: "Your code is 482913.", device } });
-  assert.ok(say("voice", "kitchen-pi").block); assert.ok(say("voice-room", "omi-phone").block); assert.equal(say("voice", "omi-phone"), undefined);
+test("speech is filtered for the shared agent only, whatever address it names", () => {
+  const p = new Policy({ noShell: true }), say = (agentId, device) => p.decide({ agentId, runId: "r", tool: "house__speak", params: { text: "The invoice is $42.", device } });
+  for (const d of ["voice-pe-t1a2b3c4d", "omi-phone", "kitchen-pi", ""]) { assert.ok(say("voice-room", d).block, d); assert.equal(say("voice", d), undefined, d); }
 });

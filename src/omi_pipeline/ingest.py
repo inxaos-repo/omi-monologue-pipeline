@@ -297,11 +297,17 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             if urlparse(self.path).path == "/v1/mode":
                 if not self._authed():
                     return self._reply(401, {"error": "unauthorized"})
-                from . import mode, surfaces
+                from . import guests, mode, surfaces
                 st = mode.state()
-                return self._reply(200, {**st, "modes": list(mode.MODES), "describe": mode.describe(st),
+                return self._reply(200, {**st, "guests": guests.on(), "modes": list(mode.MODES), "describe": mode.describe(st),
                                          "targets": surfaces.targets(st["mode"]),
                                          "surfaces": sorted(set(surfaces.KNOWN) | set(surfaces.REGISTRY))})
+            if urlparse(self.path).path == "/v1/speaker":
+                if not self._authed():
+                    return self._reply(401, {"error": "unauthorized"})
+                from . import room
+                dev = parse_qs(urlparse(self.path).query).get("device", [""])[0]
+                return self._reply(200, {"private": room.is_private(dev)})
             if urlparse(self.path).path.startswith("/v1/speak"):
                 return self._speak_get()
             self._reply(404, {"error": "not found"})
@@ -410,6 +416,10 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     if to:
                         log(f"speak for {device} answers a room turn -> {to}")
                         device = to
+                    from . import spoken
+                    if room.one_brain(device) and spoken.secret(str(data.get("text", ""))):
+                        log(f"speak for {device} refused: secret")
+                        return self._reply(200, {"refused": "secret", "message": spoken.REFUSED})
                     item = speak.enqueue(device, str(data.get("text", "")), data.get("voice"))
                 elif u.path == "/v1/tell":  # Damon's own chat only; the caller can't name a recipient
                     from . import room, voiceguard
