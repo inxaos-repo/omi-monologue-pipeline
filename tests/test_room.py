@@ -264,3 +264,12 @@ def test_ha_call_without_device_counts_as_room(srv, ha, monkeypatch):
     assert post(f"{srv}/v1/ha/call", b)[1]["gated"]
     assert post(f"{srv}/v1/ha/call", {**b, "device": PE + "-t11111111"})[1]["gated"]
     assert post(f"{srv}/v1/ha/call", {**b, "agent": "main"})[1]["ok"]
+
+
+def test_showing_something_on_the_screen_is_allowed(monkeypatch):
+    gw = Gateway(monkeypatch, "The K2 camera is on Wallach.")
+    for q in ("Show me the K2 camera.", "Clear the screen", "Put the K2 camera on Wallach"):
+        assert room.run(PE, q, be=gw)["kind"] == "delegated"  # not held for an OK
+    m = gw.bodies[0]["message"]
+    assert "omi__wallach_show" in m and "print sensors" in m
+    assert m.index("Wallach") < m.index("Needs Damon's OK in Telegram first")  # under "do right away"
