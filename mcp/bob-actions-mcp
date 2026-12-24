@@ -2,7 +2,8 @@
 """bob-actions: the credentialed things a spoken job may do, as named tools (stdio MCP, no deps).
 
 Runs as the gateway's user, so a spoken job's own shell needs no kubeconfig. Fixed verbs, checked names, no free arguments.
-~/.config/bob-actions.json: {"kubeconfig": path, "roots": [folders files_find may search], "protected": [namespaces never restarted]}
+~/.config/bob-actions.json: {"kubeconfig": path, "roots": [folders files_find may search], "protected": [namespaces never restarted],
+  "github_owner": org, "seerr": {"url", "key_file", "user"}, "arr": {"sonarr": {"url", "key_file"}, "radarr": {...}}, "todoist_env": path, "wiki": {"url", "env"}}
 """
 import json
 import os
@@ -10,6 +11,9 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 CONF_FILE = os.path.expanduser(os.environ.get("BOB_ACTIONS_CONFIG", "~/.config/bob-actions.json"))
 PROTECTED = {"kube-system", "flux-system", "home-assistant", "omi-ingest", "cert-manager", "ingress", "storage"}
@@ -55,7 +59,7 @@ def app_list(a):
 def app_logs(a):
     x = pick(a.get("app"))
     text = kube("logs", "-n", x["namespace"], f"{x['kind']}/{x['app']}", "--tail=200", "--all-containers", "--prefix=false")
-    return SECRET.sub(lambda m: (m[1] or "") + "[hidden]", text)[-12000:] or "(no log lines)"
+    return hide(text)[-12000:] or "(no log lines)"
 
 
 def app_restart(a):
@@ -86,12 +90,195 @@ def files_find(a):
     return json.dumps({"files": hits, "more": False})
 
 
+def http(url, headers, body=None, timeout=30):
+    q = urllib.request.Request(url, None if body is None else json.dumps(body).encode(), {"Content-Type": "application/json", "User-Agent": "bob-actions", **headers})
+    try:
+        with urllib.request.urlopen(q, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"the service answered {e.code}") from None
+
+
+def envfile(path, name):
+    for line in open(os.path.expanduser(path)):
+        k, _, v = line.strip().removeprefix("export ").partition("=")
+        if k == name:
+            return v.strip().strip("'\"")
+    raise RuntimeError(f"{name} is not set up")
+
+
+def keyfile(path):
+    return open(os.path.expanduser(path)).read().strip()
+
+
+def hide(text):
+    return SECRET.sub(lambda m: (m[1] or "") + "[hidden]", text)
+
+
+KINDS = {"pods", "deployments", "statefulsets", "daemonsets", "services", "ingresses", "httproutes", "events", "nodes", "persistentvolumeclaims", "jobs",
+         "cronjobs", "helmreleases", "kustomizations", "namespaces"}  # no secrets, no configmaps
+
+
+def cluster_read(a):
+    kind, ns, name = str(a.get("kind") or "").lower(), a.get("namespace") or "", a.get("name") or ""
+    if kind not in KINDS:
+        raise ValueError("kind: one of " + ", ".join(sorted(KINDS)))
+    if any(x and not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,120}", x) for x in (ns, name)):
+        raise ValueError("namespace and name: plain names only")
+    where = ["-n", ns] if ns else ["-A"]
+    if name and not ns and kind not in ("nodes", "namespaces"):
+        raise ValueError("a name needs its namespace")
+    if name:
+        where = ["-n", ns] if ns else []
+    return hide(kube("get", kind, *([name] if name else []), *where, "-o", "wide"))[-12000:] or "(none)"
+
+
+def gh(*args):
+    p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=45)
+    if p.returncode:
+        raise RuntimeError("GitHub: " + p.stderr.strip()[:200])
+    return hide(p.stdout)[:14000] or "(nothing)"
+
+
+def github_read(a):
+    what, repo, n = a.get("what"), a.get("repo") or "", str(a.get("number") or "")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{0,80}", repo) or repo in (".", "..") or not re.fullmatch(r"\d{0,7}", n):
+        raise ValueError("repo: name only; number: digits only")
+    own = conf()["github_owner"]
+    if what == "repos":
+        return gh("repo", "list", own, "--limit", "100", "--json", "name,description,pushedAt")
+    if what in ("open_prs", "open_issues") and not repo:
+        return gh("search", "prs" if what == "open_prs" else "issues", "--owner", own, "--state", "open", "--limit", "60", "--json", "repository,number,title,updatedAt")
+    if not repo:
+        raise ValueError("repo is needed")
+    r = ["-R", f"{own}/{repo}"]
+    if what in ("open_prs", "open_issues"):
+        return gh("pr" if what == "open_prs" else "issue", "list", *r, "--limit", "60", "--json", "number,title,updatedAt")
+    if what == "checks":
+        return gh("run", "list", *r, "--limit", "15", "--json", "name,headBranch,status,conclusion,createdAt")
+    if what in ("pr", "issue") and n:
+        return gh(what, "view", n, *r, "--json", "number,title,state,body,comments" + (",mergeable,files,statusCheckRollup" if what == "pr" else ""))
+    raise ValueError("what: repos, open_prs, open_issues, checks, pr or issue (with number)")
+
+
+def wiki_read(a):
+    w = conf()["wiki"]
+    g = lambda q, v: http(w["url"].rstrip("/") + "/graphql", {"Authorization": "Bearer " + envfile(w["env"], "WIKIJS_TOKEN")}, {"query": q, "variables": v})  # noqa: E731
+    if a.get("path"):
+        d = g('query($p:String!){pages{singleByPath(path:$p,locale:"en"){title content}}}', {"p": a["path"]})
+        page = ((d.get("data") or {}).get("pages") or {}).get("singleByPath")
+        return hide(f"{page['title']}\n{page['content']}")[:16000] if page else "No page there."
+    if a.get("words"):
+        d = g("query($q:String!){pages{search(query:$q){results{title path description}}}}", {"q": a["words"]})
+        return json.dumps(d["data"]["pages"]["search"]["results"][:15])
+    raise ValueError("give words to search, or a path to read")
+
+
+def downloads(a):
+    out = {}
+    for app, c in conf()["arr"].items():
+        q = http(f"{c['url'].rstrip('/')}/api/v3/queue?pageSize=50", {"X-Api-Key": keyfile(c["key_file"])})
+        out[app] = [{"title": x.get("title"), "state": x.get("trackedDownloadState") or x.get("status"), "left": x.get("timeleft"),
+                     "problem": [m for y in x.get("statusMessages") or [] for m in y.get("messages") or []][:2] or None} for x in q.get("records", [])]
+    return json.dumps(out)
+
+
+SEERR = {None: "not requested", 1: "not requested", 2: "requested", 3: "on its way", 4: "partly there", 5: "in the library"}
+
+
+def seerr(path, body=None):
+    c = conf()["seerr"]
+    return http(c["url"].rstrip("/") + "/api/v1" + path, {"X-Api-Key": keyfile(c["key_file"]), "X-API-User": str(c["user"])}, body, 60)
+
+
+def media_search(a):
+    q = str(a.get("title") or "").strip()
+    if not q:
+        raise ValueError("title is needed")
+    r = seerr("/search?query=" + urllib.parse.quote(q, safe=""))
+    return json.dumps([{"id": x["id"], "type": x["mediaType"], "title": x.get("title") or x.get("name"), "year": (x.get("releaseDate") or x.get("firstAirDate") or "")[:4],
+                        "state": SEERR.get((x.get("mediaInfo") or {}).get("status"), "?")} for x in r.get("results", []) if x.get("mediaType") in ("movie", "tv")][:8])
+
+
+def media_request(a):
+    kind, i = a.get("type"), str(a.get("id") or "")
+    if kind not in ("movie", "tv") or not i.isdigit():
+        raise ValueError("type and id must come from media_search")
+    x = seerr(f"/{kind}/{i}")
+    name = x.get("title") or x.get("name")
+    st = (x.get("mediaInfo") or {}).get("status")
+    if st in (2, 3, 5) and kind == "movie":
+        return f"Not asked again: {name} is {SEERR[st]}."
+    body = {"mediaType": kind, "mediaId": int(i), "is4k": False}
+    if kind == "tv":
+        s = str(a.get("season") or "")
+        if not re.fullmatch(r"\d{1,2}", s) or int(s) not in [y.get("seasonNumber") for y in x.get("seasons", [])]:
+            raise ValueError("season: one season number that exists; ask which if he didn't say")
+        body["seasons"] = [int(s)]
+    r = seerr("/request", body)
+    if not r.get("id"):
+        raise RuntimeError("Seerr did not confirm the request")
+    return f"Requested: {name}" + (f", season {body['seasons'][0]}" if kind == "tv" else "") + ". It is not downloaded yet."
+
+
+def todo(path, body=None):
+    return http("https://api.todoist.com/api/v1" + path if not conf().get("todoist_url") else conf()["todoist_url"] + path,
+                {"Authorization": "Bearer " + envfile(conf()["todoist_env"], "TODOIST_TOKEN")}, body)
+
+
+def todo_project(name):
+    p = todo("/projects?limit=200")["results"]
+    hit = [x for x in p if x["name"].lower() == name.lower()] or [x for x in p if name.lower() in x["name"].lower()]
+    if len(hit) != 1:
+        raise ValueError("list: use one of " + ", ".join(x["name"] for x in p))
+    return hit[0]
+
+
+def todo_list(a):
+    q = f"/tasks?limit=100&project_id={todo_project(a['list'])['id']}" if a.get("list") else "/tasks/filter?limit=100&query=" + urllib.parse.quote("today | overdue")
+    return json.dumps([{"task": x["content"], "due": (x.get("due") or {}).get("string")} for x in todo(q)["results"]])
+
+
+def todo_add(a):
+    t = " ".join(str(a.get("task") or "").split())
+    if not t or len(t) > 300:
+        raise ValueError("task: a short line")
+    p = todo_project(a["list"]) if a.get("list") else None
+    r = todo("/tasks", {"content": t, **({"project_id": p["id"]} if p else {}), **({"due_string": str(a["due"])[:80], "due_lang": "en"} if a.get("due") else {})})
+    if not r.get("id"):
+        raise RuntimeError("Todoist did not confirm it")
+    return f"Saved: {r['content']}" + (f" on {p['name']}" if p else " in the inbox") + (f", due {r['due']['date']}" if r.get("due") else "")
+
+
+def ask_ok(a):
+    exe = os.environ.get("BOB_VOICE_OK", os.path.join(os.path.dirname(os.path.realpath(__file__)), "bob-voice-ok"))
+    p = subprocess.run([sys.executable, exe, "ask", "--device", str(a.get("device") or "unknown")], input=json.dumps({k: a.get(k) for k in ("request", "action")}),
+                       capture_output=True, text=True, timeout=100)
+    if p.returncode:
+        raise RuntimeError(p.stdout.strip() or "the card could not be sent")
+    return p.stdout.strip()
+
+
 O = lambda **p: {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in p.items()}, "required": list(p)}  # noqa: E731
+N = lambda req, **p: {**O(**p), "required": req}  # noqa: E731
 TOOLS = {
     "app_list": (app_list, "Every app in the house cluster and whether it is ready.", O()),
     "app_logs": (app_logs, "Last 200 log lines of one app, passwords and tokens hidden.", O(app="name from app_list")),
     "app_restart": (app_restart, "Restart one app and wait until it is ready. Deletes nothing. Core services need Damon's OK.", O(app="name from app_list")),
     "files_find": (files_find, "Find files on the storage shares by words in the name. Paths only, never contents.", O(words="words from the file name")),
+    "cluster_read": (cluster_read, "Look at the house cluster: state of pods, nodes, apps, events, Flux and so on. Read only.",
+                     N([], kind="pods, deployments, events, nodes, helmreleases, kustomizations, ...", namespace="default: all", name="one object; needs its namespace")),
+    "github_read": (github_read, "Look at Damon's GitHub: open pull requests and issues, one of them, or recent checks. Read only.",
+                    N(["what"], what="repos, open_prs, open_issues, checks, pr, issue", repo="repository name without the owner; leave out for all", number="for pr or issue")),
+    "wiki_read": (wiki_read, "Search the Archives (Damon's wiki) or read one page.", N([], words="search words", path="page path, such as reference/wallach-dashboard")),
+    "downloads": (downloads, "What Sonarr and Radarr are downloading now, and what is stuck.", O()),
+    "media_search": (media_search, "Find a film or series and whether it is already in the library.", O(title="title")),
+    "media_request": (media_request, "Request one film or one season, in normal quality. No OK needed. It frees or deletes nothing.",
+                      N(["type", "id"], type="movie or tv", id="from media_search", season="for tv: one season number")),
+    "todo_list": (todo_list, "Damon's Todoist: today and overdue, or one list such as Shopping.", N([], list="list name")),
+    "todo_add": (todo_add, "Add one thing to Damon's Todoist, also for shopping and dated to-dos.", N(["task"], task="short line", list="list name, such as Shopping", due="as he said it, such as tomorrow at 9")),
+    "ask_ok": (ask_ok, "For anything no other tool may do (change code or servers, install, delete, buy, write to people, invite): sends Damon ONE card in Telegram. "
+               "Main Bob does it after his tap and says the result here.", O(request="their exact words", action="what would be done, complete and exact: target, change, limits", device="the speaker address from the request")),
 }
 
 
