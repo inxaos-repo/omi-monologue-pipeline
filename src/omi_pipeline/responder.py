@@ -135,7 +135,23 @@ class OpenClawAnswer:
                 f"'APPROVAL NEEDED: <exact action>'. Don't hand it to main Bob.\n"
                 + handoff)
 
+    def one_prompt(self, question: str, context: str, device: str) -> str:
+        """Every speaker, one prompt: only the facts of this turn. What Bob may do and say is in the voice AGENTS.md."""
+        shared = room.is_room(device)
+        where = f"the {room.name()} speaker" if shared else "his phone or pendant"
+        cal = roomcal.note(question) if shared else ""
+        return (f"[SPOKEN REQUEST]\n"
+                f"From: {where}. Heard by: {'everyone in the room' if shared else 'Damon'}. Speaker verified: no.\n"
+                f"Speak to: {'nobody, SILENT MODE is on: answer in text only' if not mode.speech_allowed() else 'device = ' + chr(34) + (room.reply_device(device) if shared else device) + chr(34)}\n"
+                + ("Test turn: message nobody, start no helper.\n" if room.is_test(device) else "")
+                + (f"\nJust before (noisy speech-to-text):\n{context[-3000:]}\n" if context.strip() else "")
+                + (f"\n{mc}\n" if (mc := media_context(device)) else "")
+                + (f"\n{cal}\n" if cal else "")
+                + f"\nThey said: {question}")
+
     def prompt(self, question: str, context: str, device: str) -> str:
+        if room.one_brain(device):
+            return self.one_prompt(question, context, device)
         if room.is_room(device):
             return self.room_prompt(question, context, device)
         return (f"[VOICE REQUEST] {voiceguard.ACTION_SYSTEM}\n\n"

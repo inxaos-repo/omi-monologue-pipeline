@@ -411,6 +411,15 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                         log(f"speak for {device} answers a room turn -> {to}")
                         device = to
                     item = speak.enqueue(device, str(data.get("text", "")), data.get("voice"))
+                elif u.path == "/v1/tell":  # Damon's own chat only; the caller can't name a recipient
+                    from . import room, voiceguard
+                    text = str(data.get("text", "")).strip()
+                    if not text:
+                        raise ValueError("empty text")
+                    if room.is_test(device):
+                        return self._reply(200, {"ok": True, "sent": False, "test": True})
+                    ok = voiceguard.telegram_send(f"🎙️ {text}")
+                    return self._reply(200 if ok else 502, {"ok": ok, "sent": ok})
                 else:
                     return self._reply(404, {"error": "not found"})
             except ValueError as e:
@@ -421,6 +430,11 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 return self._reply(200, {"id": None, "suppressed": True, "mode": item["mode"],
                                          "routed": item.get("routed"),
                                          "message": "Silent mode: not spoken. Put the answer in your text reply."})
+            if item.get("late_to"):
+                log(f"speak after the turn closed for {item['device']}: {item['late_to']}")
+                said = {"speaker": "Said on the speaker.", "telegram": "The speaker stopped listening: sent to Damon's Telegram instead."}
+                return self._reply(200, {"id": item["id"], "late": item["late_to"], "message": said.get(
+                    item["late_to"], "NOT delivered: neither the speaker nor Telegram took it. Put it in your text reply.")})
             if item.get("room") == "late":
                 log(f"speak too late for {item['device']}: dropped (Telegram has the reply)")
                 return self._reply(200, {"id": None, "dropped": "late", "message": "The room speaker stopped waiting: "
@@ -568,7 +582,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 return self._text_turn(self.rfile.read(n) if 0 < n <= 4096 else b"")
             if u.path in ("/v1/mode", "/v1/mode/command", "/v1/surface"):
                 return self._mode_post(u, self.rfile.read(min(n, 4096)) if n > 0 else b"")
-            if u.path.startswith("/v1/speak"):
+            if u.path.startswith("/v1/speak") or u.path == "/v1/tell":
                 if n > 16384:
                     return self._reply(413, {"error": "speak body > 16384"})
                 return self._speak_post(u, q, self.rfile.read(n) if n > 0 else b"")

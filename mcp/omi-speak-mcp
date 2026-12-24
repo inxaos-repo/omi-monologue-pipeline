@@ -109,6 +109,14 @@ HA_TOOLS = [
          "transcript": {"type": "string"}, "dry": {"type": "boolean"}}, "required": ["target"]}},
 ]
 
+TELL_TOOL = {
+    "name": "tell_damon",
+    "description": "Send Damon a Telegram message (his own chat only). For a spoken request: a private answer, a failure, "
+                   "something that needs his OK, or a result too long to say. Not for something done and answered aloud.",
+    "inputSchema": {"type": "object", "properties": {
+        "text": {"type": "string"},
+        "device": {"type": "string", "description": "the speaker the request came from"}}, "required": ["text", "device"]},
+}
 WALLACH_PANELS = ("health", "bob", "downloads", "jellyfin", "printers", "music")
 WALLACH_TOOL = {
     "name": "wallach_show",
@@ -267,7 +275,7 @@ def main():
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "omi", "version": "0.3.0"}})
         elif method == "tools/list":
-            reply(id_, {"tools": [TOOL, MODE_TOOL, ASK_TOOL, *HA_TOOLS, WALLACH_TOOL]})
+            reply(id_, {"tools": [TOOL, MODE_TOOL, ASK_TOOL, *HA_TOOLS, WALLACH_TOOL, TELL_TOOL]})
         elif method == "tools/call":
             p = m.get("params", {})
             if p.get("name") in ("ha_call", "ha_search", "ha_actions", "music_move"):
@@ -276,6 +284,17 @@ def main():
                     reply(id_, {"content": [{"type": "text", "text": text}], **({"isError": True} if err else {})})
                 except Exception as e:  # noqa: BLE001
                     reply(id_, {"content": [{"type": "text", "text": f"{p['name']} failed: {e}"}], "isError": True})
+                continue
+            if p.get("name") == "tell_damon":
+                a = p.get("arguments") or {}
+                try:
+                    r = _ingest("POST", "/v1/tell?" + urllib.parse.urlencode({"device": a.get("device") or "omi-phone"}),
+                                {"text": a.get("text", "")})
+                    if not r.get("ok"):
+                        raise RuntimeError(r.get("error") or "Telegram refused it")
+                    reply(id_, {"content": [{"type": "text", "text": "Test turn: not sent." if r.get("test") else "Sent."}]})
+                except Exception as e:  # noqa: BLE001
+                    reply(id_, {"content": [{"type": "text", "text": f"NOT sent: {type(e).__name__}: {e}"}], "isError": True})
                 continue
             if p.get("name") == "wallach_show":
                 try:

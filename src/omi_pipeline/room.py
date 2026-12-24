@@ -12,7 +12,7 @@ differs is the listener: whoever is in the room, not verified as Damon.
 - `<device>-test` is a silent dry channel: no Telegram, no ledger entry, no mode change, its own session.
 
 Env: OMI_ROOM_ENABLED (1), OMI_ROOM_DEVICES (voice-pe), OMI_ROOM_WAIT_S (20), OMI_ROOM_SESSION_KEY
-(hook:voice:room), OMI_ROOM_NAME (living room).
+(hook:voice:room), OMI_ROOM_NAME (living room), OMI_ONE_BRAIN (off), OMI_ROOM_SATELLITE (unset).
 """
 from __future__ import annotations
 
@@ -84,10 +84,34 @@ def offer(item: dict) -> bool:
         if ok:
             t["lines"].append(item)
             _cv.notify_all()
-    if not ok and not is_test(dev) and item.get("source") not in ("api", "voice-ack"):
+    if not ok and one_brain(dev) and not is_test(dev) and item.get("source") == "api":
+        item["late_to"] = late(dev, item["text"])
+    elif not ok and not is_test(dev) and item.get("source") not in ("api", "voice-ack"):
         from . import voiceguard  # made here, not by the agent: Telegram doesn't have it yet
         voiceguard.telegram_send(f"🎙️ (room speaker, too late to say aloud) {item['text']}")
     return ok
+
+
+def one_brain(device: str | None) -> bool:
+    """Is this speaker on the shared prompt and helpers? OMI_ONE_BRAIN: device names, or * for every speaker."""
+    on = {x.strip() for x in os.environ.get("OMI_ONE_BRAIN", "").split(",") if x.strip()}
+    return "*" in on or split(device)[0] in on
+
+
+def late(device: str, text: str) -> str:
+    """A result that comes after the turn closed: said on the speaker that asked, else Telegram. -> speaker | telegram | lost.
+    OMI_ROOM_SATELLITE = the speaker's assist_satellite entity (unset = Telegram only)."""
+    from . import haact, mode, outreach, voiceguard
+    sat = os.environ.get("OMI_ROOM_SATELLITE", "")
+    with _cv:
+        busy = any(t["open"] for t in _turns.values())  # don't talk over the next question
+    if sat and not busy and mode.speech_allowed() and not outreach.quiet_hours():
+        try:
+            if haact._default_call("assist_satellite", "announce", {"message": text}, {"entity_id": sat}).get("ok"):
+                return "speaker"
+        except Exception:  # noqa: BLE001
+            pass
+    return "telegram" if voiceguard.telegram_send(f"🎙️ ({name()} speaker) {text}") else "lost"
 
 
 def misdirected(device: str) -> str | None:
