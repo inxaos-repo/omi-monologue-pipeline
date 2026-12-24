@@ -120,9 +120,11 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
         raise ValueError("empty text")
     if len(text) > max_chars():
         raise ValueError(f"text > {max_chars()} chars")
-    from . import mode
+    from . import mode, room
     if not mode.speech_allowed():
-        return _silenced(device, text, source)
+        return _silenced(room.split(device)[0], text, source)
+    if room.is_room(device):
+        return _to_room(device, text, source)
     item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text,
             "voice": voice or os.environ.get("OMI_TTS_VOICE", "bob"),
             "queued_at": time.time(), "source": source}
@@ -134,6 +136,19 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     from . import turns
     turns.on_speak(device, item)
     prerender(item)
+    return item
+
+
+def _to_room(device: str, text: str, source: str) -> dict:
+    """Room speaker: the line goes back to the waiting text turn (HA speaks it), never into a phone queue."""
+    from . import room, turns
+    item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text, "voice": "", "queued_at": time.time(),
+            "source": source}
+    item["room"] = "taken" if room.offer(item) else "late"  # offer() strips the turn tag from item["device"]
+    if item["room"] == "taken":
+        with _cv:
+            _items[item["id"]] = item  # spoken_since()/last_spoken()
+        turns.on_speak(item["device"], item)
     return item
 
 
@@ -251,7 +266,8 @@ SILENT_ROUTE = {"api": True, "voice-answer": False, "followup": False, "voice-fa
 
 def _silenced(device: str, text: str, source: str) -> dict:
     from . import mode, surfaces, turns
-    route = SILENT_ROUTE.get(source)
+    from . import room
+    route = None if room.is_test(device) else SILENT_ROUTE.get(source)
     sent = surfaces.deliver(text, record_sent=route) if route is not None else []
     item = {"id": None, "device": device, "text": text, "source": source, "queued_at": time.time(),
             "suppressed": True, "mode": mode.current(), "routed": sent}

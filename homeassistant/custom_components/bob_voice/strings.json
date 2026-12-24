@@ -1,0 +1,19 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Bob",
+        "data": {
+          "url": "omi-ingest address",
+          "token": "omi-ingest token",
+          "device": "Speaker id"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Couldn't reach omi-ingest, or it doesn't know this speaker id.",
+      "invalid_auth": "omi-ingest refused the token."
+    },
+    "abort": { "already_configured": "This speaker is already set up." }
+  }
+}

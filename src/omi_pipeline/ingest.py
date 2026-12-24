@@ -9,6 +9,7 @@ Endpoints (all POST bodies raw, `Authorization: Bearer $OMI_INGEST_TOKEN` if set
   GET  /metrics                         -> Prometheus text format (no auth; counts only)
   GET  /v1/transcripts/recent?minutes=15[&device=D]  recent chunk transcripts + latest Hey Bob question (recent.py)
   POST /v1/speak, /v1/speak/test, /v1/speak/played; GET /v1/speak/next, /v1/speak/audio  (speak.py)
+  POST /v1/voice/text-turn             room speaker (HA Voice PE) turn: text in, Bob's spoken line out (room.py)
   GET/POST /v1/mode, POST /v1/mode/command, POST /v1/surface  (mode.py / surfaces.py)
   POST /v1/bridge-health?device=D       body = JSON health line (rssi, ram_q, spool, posts_ok, wake_*, ...)
   POST /v1/bridge-log?device=D          body = UTF-8 app log lines, appended to <intake>/../bridge-logs/D.log
@@ -404,6 +405,11 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     if why:  # agent reply to a voice turn that turned out to be Telegram dictation
                         ledger.log("cancel", "dictation-agent-speak", device=device, text=str(data.get("text", ""))[:200])
                         return self._reply(200, {"ok": True, "dropped": "dictation"})
+                    from . import room
+                    to = room.misdirected(device)
+                    if to:
+                        log(f"speak for {device} answers a room turn -> {to}")
+                        device = to
                     item = speak.enqueue(device, str(data.get("text", "")), data.get("voice"))
                 else:
                     return self._reply(404, {"error": "not found"})
@@ -415,9 +421,33 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 return self._reply(200, {"id": None, "suppressed": True, "mode": item["mode"],
                                          "routed": item.get("routed"),
                                          "message": "Silent mode: not spoken. Put the answer in your text reply."})
+            if item.get("room") == "late":
+                log(f"speak too late for {item['device']}: dropped (Telegram has the reply)")
+                return self._reply(200, {"id": None, "dropped": "late", "message": "The room speaker stopped waiting: "
+                                         "not spoken. Don't retry; your text reply goes to Telegram."})
+            device = item["device"]
             metrics.inc("omi_speak_queued_total", device=device)
             log(f"speak queued {item['id']} for {device} ({len(item['text'])} chars, {item['source']})")
             return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"])})
+
+        def _text_turn(self, body: bytes):
+            """POST /v1/voice/text-turn {device, text, ha_conversation_id?}: a room speaker turn (room.py).
+            Waits for Bob's answer -> {text, continue, kind, turn_id, late}; empty text = say nothing."""
+            from . import responder, room
+            try:
+                data = json.loads(body or b"{}")
+                device = _safe(str(data.get("device") or ""), "")
+                if not room.is_room(device) or room.split(device)[1]:
+                    raise ValueError("not a room device")
+                if not (room.enabled() and responder.enabled()):
+                    return self._reply(503, {"error": "room turns are off"})
+                conv = data.get("ha_conversation_id")
+                r = room.run(device, str(data.get("text") or ""), str(conv)[:64] if conv else None)
+            except (ValueError, AttributeError) as e:
+                return self._reply(400, {"error": str(e)})
+            metrics.inc("omi_room_turns_total", device=device, kind=str(r["kind"]))
+            log(f"room turn {r['turn_id']} on {device}: kind={r['kind']} chars={len(r['text'])} late={r['late']}")
+            return self._reply(200, r)
 
         def _mode_post(self, u, body: bytes):
             """POST /v1/mode {mode, until?, minutes?, source?} (phone app toggle, main Bob, scripts);
@@ -518,7 +548,11 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 _turns = turns  # module imported once in make_handler (never re-import locally: makes 'turns' a local -> UnboundLocalError)
                 if not j.get("domain") or not j.get("service"):
                     return self._reply(400, {"error": "domain and service required"})
+                from . import room
                 agent = j.get("agent")
+                if agent != "main" and (j.get("device") or room.recent()):  # drop the turn tag; unnamed -> room turn?
+                    j["device"] = room.split(j.get("device"))[0] or (
+                        None if _turns.open_turn(None) else room.recent())
                 ot = _turns.open_turn(j.get("device"))
                 if agent not in ("voice", "main"):
                     agent = "voice" if ot else "main"
@@ -530,6 +564,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                                transcript=j.get("transcript") or (ot or {}).get("transcript"),
                                session_key=j.get("session_key"))
                 return self._reply(200, r)
+            if u.path == "/v1/voice/text-turn":
+                return self._text_turn(self.rfile.read(n) if 0 < n <= 4096 else b"")
             if u.path in ("/v1/mode", "/v1/mode/command", "/v1/surface"):
                 return self._mode_post(u, self.rfile.read(min(n, 4096)) if n > 0 else b"")
             if u.path.startswith("/v1/speak"):

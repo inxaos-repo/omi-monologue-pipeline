@@ -1,0 +1,219 @@
+"""Room speaker turns (Home Assistant Voice PE): text in, one spoken reply out.
+
+HA does the microphone, speech-to-text and speaker; its `bob_voice` conversation agent posts the words to
+POST /v1/voice/text-turn. The turn runs through the same `responder.handle()` as a pendant turn. What
+differs is the listener: whoever is in the room, not verified as Damon.
+
+- Bob's lines for a room device never enter the phone's speak queue. `speak.enqueue()` hands them to
+  `offer()`, which gives them to the waiting turn. A line that comes too late is never played: the agent's
+  full reply is already on its way to Telegram, and locally made answers are sent there.
+- The agent answers to a per-turn address (`voice-pe-t1a2b3c4d`), so a slow answer can't land in the next turn.
+- `ha_gate()`: from the room only lights, climate, media, scenes and similar run; the rest needs an OK.
+- `<device>-test` is a silent dry channel: no Telegram, no ledger entry, no mode change, its own session.
+
+Env: OMI_ROOM_ENABLED (1), OMI_ROOM_DEVICES (voice-pe), OMI_ROOM_WAIT_S (20), OMI_ROOM_SESSION_KEY
+(hook:voice:room), OMI_ROOM_NAME (living room).
+"""
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+import uuid
+
+TEST = "-test"
+_TAG = re.compile(r"^(.+)-t([0-9a-f]{8})$")
+_cv = threading.Condition()
+_turns: dict[str, dict] = {}    # device -> newest turn
+_asked: dict[str, dict] = {}    # device -> last reply that asked something (follow-up context)
+_NO = re.compile(r"^\W*no(?:pe|,? thanks?(?: you)?|,? thank you)?\W*$", re.I)
+LATE = "That's taking a while. The answer will be in Telegram."
+HA_DOMAINS = {"light", "switch", "climate", "fan", "humidifier", "media_player", "scene", "cover", "vacuum", "timer"}
+
+
+def _f(name: str, default: str) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+def enabled() -> bool:
+    return os.environ.get("OMI_ROOM_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
+
+
+def name() -> str:
+    return os.environ.get("OMI_ROOM_NAME", "living room")
+
+
+def split(device: str | None) -> tuple[str, str | None]:
+    """'voice-pe-t1a2b3c4d' -> ('voice-pe', '1a2b3c4d')."""
+    m = _TAG.match(device or "")
+    return (m.group(1), m.group(2)) if m else (device or "", None)
+
+
+def is_test(device: str | None) -> bool:
+    return split(device)[0].endswith(TEST)
+
+
+def is_room(device: str | None) -> bool:
+    d = split(device)[0].removesuffix(TEST)
+    return bool(d) and d in {x.strip() for x in os.environ.get("OMI_ROOM_DEVICES", "voice-pe").split(",")}
+
+
+def session_key(device: str) -> str:
+    return "hook:voice:roomtest" if is_test(device) else os.environ.get("OMI_ROOM_SESSION_KEY", "hook:voice:room")
+
+
+def reply_device(device: str) -> str:
+    """The address the agent must speak to for the turn now running."""
+    with _cv:
+        t = _turns.get(split(device)[0])
+        return f"{t['device']}-t{t['id']}" if t else device
+
+
+def offer(item: dict) -> bool:
+    """A line Bob wants said in the room. True if a waiting turn took it; False = too late, not played."""
+    dev, tag = split(item["device"])
+    item["device"] = dev
+    with _cv:
+        t = _turns.get(dev)
+        ok = bool(t and t["open"] and tag in (None, t["id"]))
+        if ok:
+            t["lines"].append(item)
+            _cv.notify_all()
+    if not ok and not is_test(dev) and item.get("source") not in ("api", "voice-ack"):
+        from . import voiceguard  # made here, not by the agent: Telegram doesn't have it yet
+        voiceguard.telegram_send(f"🎙️ (room speaker, too late to say aloud) {item['text']}")
+    return ok
+
+
+def misdirected(device: str) -> str | None:
+    """The agent answered a room question but named the phone: -> the room address. Only while a room turn
+    waits for the agent and no other device has a turn open, so pendant answers are never touched."""
+    if is_room(device):
+        return None
+    from . import turns
+    with _cv:
+        t = next((t for t in _turns.values() if t["open"] and t.get("agent") and not _text(t["lines"])), None)
+    if not t or turns.others_open(t["device"]):
+        return None
+    return f"{t['device']}-t{t['id']}"
+
+
+def agent_running(device: str) -> None:
+    with _cv:
+        t = _turns.get(split(device)[0])
+        if t:
+            t["agent"] = True
+
+
+def recent(within: float = 120) -> str | None:
+    """Room device whose agent turn started in the last `within` s (agent calls that name no device)."""
+    with _cv:
+        ts = [t for t in _turns.values() if t.get("agent") and time.time() - t["at"] <= within]
+        return max(ts, key=lambda t: t["at"])["device"] if ts else None
+
+
+def ha_gate(domain: str, service: str, entities: list[str], data: dict | None = None) -> str | None:
+    """-> reason when an unverified speaker may not run this HA call without Damon's OK."""
+    d = domain
+    if d == "homeassistant" and service in ("turn_on", "turn_off", "toggle", "update_entity") and entities:
+        bad = [e for e in entities if e.split(".")[0] not in HA_DOMAINS]
+        return f"{d}.{service} on {bad[0]} (asked at the room speaker)" if bad else None
+    return None if d in HA_DOMAINS else f"{d}.{service} (asked at the room speaker)"
+
+
+def _close(t: dict) -> None:
+    with _cv:
+        t["open"] = False
+        _cv.notify_all()
+
+
+def _text(lines: list[dict]) -> str:
+    said = [x for x in lines if x.get("source") != "voice-ack"]
+    if said and str(said[-1].get("source")).endswith("-correction"):
+        said = said[-1:]  # "Paused." that turned out wrong: say only what really happened
+    return " ".join(x["text"] for x in said)
+
+
+def run(device: str, text: str, conversation_id: str | None = None, be=None, wait: float | None = None) -> dict:
+    """One room turn. -> {text, continue, kind, turn_id, late}. Empty text = say nothing."""
+    from . import followup, ledger, mode, responder, turns
+    text = " ".join((text or "").split())
+    if not text:
+        raise ValueError("empty text")
+    if len(text) > 500:
+        raise ValueError("text > 500 chars")
+    now, test = time.time(), is_test(device)
+    t = {"id": uuid.uuid4().hex[:8], "device": device, "at": now, "open": True, "lines": [], "rec": None, "done": False}
+    out = {"text": "", "continue": False, "kind": None, "turn_id": t["id"], "late": False}
+    asked = _asked.pop(device, None)
+    if asked and (now > asked["until"] or (conversation_id and asked["conv"] and asked["conv"] != conversation_id)):
+        asked = None
+    if asked and (followup.END_RE.match(text) or _NO.match(text)):  # "no thanks" / "never mind"
+        return {**out, "kind": "ended"}
+    wake = {"question": text, "chunk": None, "detected_at": now, "context": "", "endpoint_reason": "eou"}
+    if not test:
+        ev = ledger.admit("omi-wake-pe", device, text, key=f"{device}:{t['id']}", ts=now)
+        if not ev["act"]:
+            return {**out, "kind": "duplicate"}
+        wake["ledger"] = {"event_id": ev["event_id"], "reason": ev["reason"]}
+    if asked:
+        wake.update(context=asked["text"], expects_reply=True,
+                    followup={"parent_turn_id": asked["turn"], "conversation_id": asked["turn"], "depth": 1})
+    with _cv:
+        old = _turns.get(device)
+        if old:
+            old["open"] = False
+        _turns[device] = t
+        _cv.notify_all()
+
+    def work():
+        try:
+            t["rec"] = responder.handle(device, wake, be)
+        except Exception as e:  # noqa: BLE001
+            t["rec"] = {"kind": "error", "error": f"{type(e).__name__}: {e}"[:200]}
+        with _cv:
+            t["done"] = True
+            _cv.notify_all()
+    threading.Thread(target=work, daemon=True, name=f"room-{device}").start()
+
+    end = time.monotonic() + (_f("OMI_ROOM_WAIT_S", "20") if wait is None else wait)
+    with _cv:
+        while t["open"]:
+            kind = (t["rec"] or {}).get("kind")
+            if t["done"] and (kind != "delegated" or _text(t["lines"])):
+                break
+            if t["done"] and not mode.speech_allowed():
+                break  # silent mode: the agent answers in Telegram only
+            left = end - time.monotonic()
+            if left <= 0:
+                out["late"] = not _text(t["lines"])
+                break
+            _cv.wait(left)
+        replaced = not t["open"]
+        t["open"] = False
+    kind = out["kind"] = (t["rec"] or {}).get("kind")
+    if replaced:
+        return {**out, "kind": "superseded"}
+    out["text"] = _text(t["lines"])
+    if out["late"]:
+        out["text"] = LATE if mode.speech_allowed() else ""
+    elif kind == "error" and not out["text"]:
+        out["text"] = "Sorry, something went wrong." if mode.speech_allowed() else ""
+    elif kind == "mode" and not out["text"] and mode.speech_allowed():
+        out["text"] = "Okay."
+    if not out["late"]:
+        turns.end(device, "room-answered")
+    if out["text"].endswith("?") and kind not in ("confirmation", "media") and mode.followup_allowed():
+        out["continue"] = True
+        _asked[device] = {"text": out["text"], "turn": t["id"], "conv": conversation_id, "until": time.time() + 90}
+    return out
+
+
+def reset() -> None:  # tests
+    with _cv:
+        _turns.clear()
+        _asked.clear()

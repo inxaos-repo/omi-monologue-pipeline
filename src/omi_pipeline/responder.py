@@ -37,7 +37,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import trivia, followup, haact, ledger, media, mode, recent, speak, voiceguard, musicmove
+from . import trivia, followup, haact, ledger, media, mode, recent, room, speak, voiceguard, musicmove
 from . import status as qstatus
 from . import turns
 
@@ -82,7 +82,8 @@ class AnthropicAnswer:
                 f"speech-to-text):\n{context[-3000:] or '(nothing)'}\n\n"
                 + (f"{mc}\n\n" if (mc := media_context(device)) else "") + f"Question: {question}")
         body = {"model": model, "max_tokens": int(_f("OMI_ANSWER_MAX_TOKENS", "500")),
-                "system": voiceguard.READ_ONLY_SYSTEM,
+                "system": voiceguard.ROOM_READ_ONLY_SYSTEM.format(room=room.name()) if room.is_room(device)
+                else voiceguard.READ_ONLY_SYSTEM,
                 "messages": [{"role": "user", "content": user}]}  # no "tools": read-only by construction
         req = urllib.request.Request("https://api.anthropic.com/v1/messages", json.dumps(body).encode(),
                                      {"x-api-key": key, "anthropic-version": "2023-06-01",
@@ -102,7 +103,35 @@ class OpenClawAnswer:
     def __init__(self, fallback=None):
         self.fallback = fallback or AnthropicAnswer()
 
+    def room_prompt(self, question: str, context: str, device: str) -> str:
+        to = room.reply_device(device)
+        speak_step = ("SILENT MODE is on: do NOT call omi__speak; answer in text only." if not mode.speech_allowed() else
+                      f"Say the answer with ONE omi__speak call: text = 1-2 short plain sentences, device = \"{to}\". Copy "
+                      f"that device exactly (it changes every time) and never use omi-phone. Speak first when you already "
+                      f"know the answer: they are waiting and stop listening after about 20 seconds.")
+        return (f"[ROOM SPEAKER REQUEST]\n{voiceguard.ROOM_RULES.format(room=room.name())}\n\n"
+                + (f"{context[-3000:]}\n\n" if context.strip() else "")
+                + (f"{mc}\n\n" if (mc := media_context(device)) else "") +
+                f"They said (speech-to-text, may be garbled; take the most likely reading): {question}\n\n"
+                f"How to answer (these steps win over your AGENTS.md for this request):\n"
+                f"1. {speak_step} No 'on it' lines.\n"
+                f"2. Your normal reply is sent to Damon in Telegram: the full answer, plus who asked "
+                f"(\"{room.name()} speaker\").\n"
+                f"3. If it depends on earlier conversation you may read the main Telegram session with sessions_history "
+                f"(sessionKey {MAIN_SESSION}), but follow the never-say-aloud list.\n"
+                f"4. Home control: use omi__ha_call with agent=\"voice\", device=\"{room.split(device)[0]}\" and the turn_id from a "
+                f"[Home control: ...] note if there is one. APPROVAL NEEDED means stop: say it needs Damon's OK and end "
+                f"your text reply with that line.\n"
+                f"5. Needs Damon's OK: say \"That needs Damon's OK, I've put it in Telegram\" and end your text reply with "
+                f"'APPROVAL NEEDED: <exact action>'. Don't hand it to main Bob.\n"
+                f"6. Only for a lookup you can't do yourself, hand off with sessions_send (sessionKey {MAIN_SESSION}), message = "
+                f"\"[Room speaker handoff, speaker NOT verified as Damon] Someone at the {room.name()} speaker asked: '<their "
+                f"words>'. Look things up only and report in Telegram. Anything that changes, sends, spends or deletes "
+                f"something: don't do it, ask Damon for his OK in Telegram first.\" Never write that Damon said it.")
+
     def prompt(self, question: str, context: str, device: str) -> str:
+        if room.is_room(device):
+            return self.room_prompt(question, context, device)
         return (f"[VOICE REQUEST] {voiceguard.ACTION_SYSTEM}\n\n"
                 f"Damon asked this out loud via his Omi pendant (device {device}).\n"
                 f"Recent things he said before the question (noisy speech-to-text):\n"
@@ -137,6 +166,9 @@ class OpenClawAnswer:
                 "channel": os.environ.get("OMI_OPENCLAW_CHANNEL", "telegram"),
                 "to": os.environ.get("OMI_OPENCLAW_TO", "321403065"),
                 "timeoutSeconds": int(_f("OMI_OPENCLAW_RUN_TIMEOUT_S", "120"))}
+        if room.is_room(device):
+            room.agent_running(device)
+            body.update(name="Room speaker", sessionKey=room.session_key(device), deliver=not room.is_test(device))
         req = urllib.request.Request(url, json.dumps(body).encode(), {
             "Authorization": f"Bearer {os.environ['OMI_OPENCLAW_HOOK_TOKEN']}",
             "Content-Type": "application/json", "Idempotency-Key": f"omi-{device}-{int(time.time() * 1000)}"},
@@ -303,6 +335,21 @@ def _dictated(device: str, key: str | None, rec: dict, stage: str) -> bool:
     return True
 
 
+def _tg(device: str, text: str) -> bool:
+    return not room.is_test(device) and voiceguard.telegram_send(text)
+
+
+def _needs_ok(device: str, q: str) -> bool:
+    return voiceguard.room_gated(q) if room.is_room(device) else voiceguard.gated(q)
+
+
+def _confirm_line(device: str, c: dict) -> str:
+    if not room.is_room(device):
+        return random.choice(CONFIRM_LINES)
+    return "That needs Damon's OK. I've asked him in Telegram." if c.get("telegram") or room.is_test(device) \
+        else "That needs Damon's OK, and I couldn't reach him in Telegram."
+
+
 def handle(device: str, wake: dict, be=None) -> dict:
     t0 = time.time()
     q = wake["question"]
@@ -325,13 +372,14 @@ def handle(device: str, wake: dict, be=None) -> dict:
         return rec
     rec["mode"] = mode.current()
     turns.annotate(device, {"mode": rec["mode"]})
-    mcmd = mode.handle_command(q, source="voice", device=device)
+    mcmd = None if room.is_test(device) else mode.handle_command(
+        q, source="room" if room.is_room(device) else "voice", device=device)
     if mcmd:  # "Bob, silent mode" / "no glasses" / "what mode are you in": confirmed in Telegram only
         rec.update(kind="mode", mode_cmd=mcmd.get("action"), mode=mcmd.get("mode", rec["mode"]))
         _stats["mode"] = _stats.get("mode", 0) + 1
         _log(rec)
         return rec
-    if suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
+    if not wake.get("expects_reply") and suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
         rec.update(kind="suppressed", reason="short-ack")
         _stats["suppressed"] = _stats.get("suppressed", 0) + 1
         _log(rec)
@@ -341,7 +389,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
         turns.mark(device, "dispatch")
         r = _act_and_say(lambda: musicmove.execute(mm, device=device, turn_id=tid, transcript=q),
                          f"Moving the music to {mm.get('name') or 'there'}.", device, "voice-music-move")
-        tg = voiceguard.telegram_send(f"🎵 {q} -> {r.get('source') or mm['source']}: "
+        tg = _tg(device, f"🎵 {q} -> {r.get('source') or mm['source']}: "
                                       f"{'ok' if r['ok'] else r.get('error')}")
         rec.update(kind="music_move", music_cmd=mm, ok=r["ok"], error=r.get("error"), spoken=r["spoken"],
                    telegram=tg, answer_latency_s=round(time.time() - t0, 2))
@@ -360,7 +408,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
         r = _act_and_say(_media_run, media.provisional(mc), device, "voice-media")
         if r.get("already"):
             ledger.already_done(wake.get("ledger"), r["already"])
-        tg = voiceguard.telegram_send(f"🎙️ {q} -> {r.get('service') or 'media'} "
+        tg = _tg(device, f"🎙️ {q} -> {r.get('service') or 'media'} "
                                       f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}")
         rec.update(kind="media", media_cmd=mc, ok=r["ok"], service=r.get("service"), entity=r.get("entity"),
                    data=r.get("data"), track_before=r.get("track_before"), error=r.get("error"), spoken=r["spoken"], telegram=tg,
@@ -408,7 +456,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
         if r.get("handled"):
             turns.mark(device, "action_done")
             _say(device, r["spoken"], "voice-ha")
-            tg = voiceguard.telegram_send(f"🏠 {q} -> {r.get('service')} {', '.join(r.get('entities') or [])}: "
+            tg = _tg(device, f"🏠 {q} -> {r.get('service')} {', '.join(r.get('entities') or [])}: "
                                           f"{r.get('already') or ('ok' if r['ok'] else r.get('error'))}")
             rec.update(kind="ha_done" if r.get("already") else "ha", ha_cmd=hc, ok=r["ok"], service=r.get("service"),
                        entities=r.get("entities"), data=r.get("data"), context_id=r.get("context_id"),
@@ -434,12 +482,12 @@ def handle(device: str, wake: dict, be=None) -> dict:
     be = be or backend()
     # The action-capable gateway agent handles ordinary actions itself; only the hard-gated ones
     # (other people, money, deletes, unlock/garage/alarm) and toolless backends get a confirmation.
-    if not hc and (voiceguard.gated(q) if isinstance(be, OpenClawAnswer)
-                   else voiceguard.classify(q) == "action"):
+    if (not hc or room.is_room(device)) and (_needs_ok(device, q) if isinstance(be, OpenClawAnswer)
+                   else voiceguard.classify(q) == "action" or _needs_ok(device, q)):
         turns.mark(device, "dispatch")
         c = voiceguard.request_confirmation(q, device, wake)
         turns.mark(device, "action_done")
-        _say(device, random.choice(CONFIRM_LINES), "voice-confirm")
+        _say(device, _confirm_line(device, c), "voice-confirm")
         rec.update(kind="confirmation", telegram=c["telegram"], latency_s=round(time.time() - t0, 2))
         _stats["confirmations"] += 1
         _log(rec)
@@ -482,15 +530,15 @@ def handle(device: str, wake: dict, be=None) -> dict:
         spoken, details = shape(box["a"])
         if not mode.speech_allowed():  # silent: the full answer goes to the text surfaces, nothing spoken
             from . import surfaces
-            r = surfaces.deliver(f"🎙️ {q}\n\n{spoken}" + (f"\n\n{details}" if details else ""))
+            r = [] if room.is_test(device) else surfaces.deliver(f"🎙️ {q}\n\n{spoken}" + (f"\n\n{details}" if details else ""))
             rec.update(kind="answer", spoken=None, details=details, telegram=any(x.get("sent") for x in r),
                        surfaces=r)
             _stats["answered"] += 1
             _log(rec)
             return rec
-        tg = bool(details) and voiceguard.telegram_send(f"🎙️ {q}\n\n{spoken}\n\n{details}")
+        tg = bool(details) and _tg(device, f"🎙️ {q}\n\n{spoken}\n\n{details}")
         if details:
-            spoken += " Details in Telegram." if tg else " There's more on the Omi page."
+            spoken += " Details in Telegram." if tg else "" if room.is_room(device) else " There's more on the Omi page."
         _say(device, spoken, "voice-answer")
         rec.update(kind="answer", spoken=spoken, details=details, telegram=tg)
         _stats["answered"] += 1

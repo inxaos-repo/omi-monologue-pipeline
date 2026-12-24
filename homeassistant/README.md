@@ -1,0 +1,18 @@
+# bob_voice (Home Assistant)
+
+Conversation agent for the room speaker (Voice PE). HA does microphone, speech-to-text and speaker; this
+component posts the words to omi-ingest `POST /v1/voice/text-turn` and returns Bob's line (`src/omi_pipeline/room.py`).
+
+- Timer sentences ("set a timer for 5 minutes") go to HA's own timer intents, because the timer rings on the speaker.
+  Nothing else runs in HA; a timer that carries a command ("open the garage in 5 minutes") goes to Bob and his approval gate.
+- Empty answer: HA stays quiet. omi-ingest unreachable: "I can't reach Bob right now."
+
+Install: copy `custom_components/bob_voice` to `/config/custom_components/`, restart HA, add the integration
+"Bob voice" (address, omi-ingest token, speaker id `voice-pe`). HA keeps the token in its config entry store.
+This repo is the source; don't edit the copy on the HA volume.
+
+Test (bare in-process HA core, no server, no devices), from this folder, in a Python 3.14 venv with
+`homeassistant==<live version> pytest pytest-asyncio` and the pinned requirements of HA's `conversation` and
+`assist_pipeline` manifests:
+
+    python -c "import homeassistant, sys, pytest; sys.exit(pytest.main(['-q']))"
