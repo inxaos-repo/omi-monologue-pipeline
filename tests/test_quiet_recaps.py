@@ -32,7 +32,7 @@ def test_private_answers_are_looked_up_or_said_not_to_be():
     b = responder.OpenClawAnswer()
     real, test = b.prompt("What was my last email about?", "", PE), b.prompt("What was my last email about?", "", "voice-pe-test")
     for p in (real, test):
-        assert "FIRST call memory_search" in p and "You have no mailbox" in p and "Never say something is in Telegram unless" in p
+        assert "FIRST call memory_search" in p and "You have no mailbox" in p and "never for \"not found\"" in p and "I couldn't find that" in p
     assert "goes to main Bob (step 6)" in real and "sessions_send" in real
     assert "did not find it" in test and "never use sessions_send" in test and "goes to main Bob" not in test
 

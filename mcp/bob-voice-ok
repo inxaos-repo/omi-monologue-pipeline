@@ -14,6 +14,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -65,6 +66,8 @@ def ask(device, request, action):
     request, action = (plain(x) for x in (request, action))
     if not request or not action or len(request) > 600 or len(action) > 900:
         raise No("Not sent: request and action are both needed, and must be short.")
+    if not re.fullmatch(r"[a-z0-9-]{1,60}", str(device)):
+        raise No("Not sent: device must be the speaker address from the request.")
     if not OWNER:
         raise RuntimeError("no owner is set up")
     base = device.rsplit("-t", 1)[0] if len(device.rsplit("-t", 1)[-1]) == 8 else device
@@ -132,7 +135,7 @@ def speaker_name(device):
         n = ingest("/v1/speaker?" + urllib.parse.urlencode({"device": device})).get("name")
     except (OSError, ValueError):
         n = None
-    return f"{n} speaker" if n else device
+    return f"{plain(n)[:40]} speaker" if n else device
 
 
 def heard_by(device):

@@ -27,15 +27,17 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-NEAR = 0.03                         # HA rounds, and a group reports an average
-RETRY_S = (2, 5, 15, 30, 60)
+NEAR = 0.015                        # rounding; more would swallow a small change by hand
+RETRY_S = (2, 5, 15, 30, 60)        # then every RETRY_LATE_S while the dip is younger than KEEP_S (HA is down)
+RETRY_LATE_S, KEEP_S = 60, 3600
+LOOK_S = (2, 2, 4, 6)               # after a restore: when to look whether the player really came back
 OWNS_VOLUME = {"volume_set", "volume_up", "volume_down", "volume_mute", "select_source", "join", "unjoin"}
 
 _lock = threading.RLock()           # the tables below
 _io = threading.RLock()             # one volume change at a time, so a restore can't overtake its dip
 _dips: dict[str, dict] = {}         # entity -> {entity, orig, level, holders, t, timer}
 _owed: dict[str, dict] = {}         # entity -> dip whose restore has not worked yet
-_known: dict[str, dict] = {}        # entity -> {level, prev, at}: Bob's last volume command
+_known: dict[str, dict] = {}        # entity -> {level, prev, at, seen}: Bob's last volume command; seen = HA has shown it
 _seen: dict[str, int] = {}          # device -> last wake_ms handled (one duck per wake)
 _own = threading.local()            # .on while duck itself calls HA
 _caller = None                      # tests: haact caller override
@@ -84,12 +86,15 @@ def level(state: dict | None) -> float | None:
         k = _known.get((state or {}).get("entity_id") or "")
     if v is None or not k or time.time() - k["at"] > 120:
         return v
+    if abs(v - k["level"]) <= NEAR:
+        k["seen"] = True
+    if k.get("seen"):  # HA has caught up: from here on every other level is someone's own
+        return v
     try:
-        updated = datetime.fromisoformat(str(state.get("last_updated"))).timestamp()
+        old = datetime.fromisoformat(str(state.get("last_updated"))).timestamp() < k["at"]
     except ValueError:
-        updated = None
-    old = updated is not None and updated < k["at"]
-    lagging = k["prev"] is not None and abs(v - k["prev"]) <= 0.015 and time.time() - k["at"] < 15
+        old = False
+    lagging = k["prev"] is not None and abs(v - k["prev"]) <= NEAR and time.time() - k["at"] < 15
     return k["level"] if old or lagging else v
 
 
@@ -110,7 +115,7 @@ def on_volume_call(entities: list[str], service: str, data: dict, before: bool, 
         return
     for e in entities:
         with _lock:
-            _known[e] = {"level": float(v), "prev": (_known.get(e) or {}).get("level"), "at": time.time()}
+            _known[e] = {"level": float(v), "prev": (_known.get(e) or {}).get("level"), "at": time.time(), "seen": False}
 
 
 def volume_of(entity: str) -> str:
@@ -189,7 +194,7 @@ def recover() -> int:
         return 0
     n = 0
     for e, d in old.items():
-        if isinstance(d, dict) and time.time() - float(d.get("t", 0)) < 1800:
+        if isinstance(d, dict) and time.time() - float(d.get("t", 0)) < KEEP_S:
             n += 1
             _undo({"entity": e, "orig": float(d["orig"]), "level": float(d["level"]), "t": d["t"]}, None, "restart")
     with _lock:
@@ -308,17 +313,50 @@ def _undo(d: dict, device: str | None, why: str, n: int = 0) -> bool:
             if n and _owed.get(e) is not d:
                 return False  # a new dip or a volume command took over
             _owed[e] = d
-        now = level(_get(e))
+        state = _get(e)
+        now, gone = level(state), bool(state) and state.get("state") in ("unavailable", "unknown")
         moved = now is not None and abs(now - d["level"]) > NEAR and abs(now - d["orig"]) > NEAR
-        ok = not moved and _set(e, d["orig"], device, "restore")  # volume only: never resumes a paused player
+        ok = not moved and not gone and _set(e, d["orig"], device, "restore")  # volume only: never resumes a paused player
         with _lock:
-            if moved or ok or n >= len(RETRY_S):
+            if moved or ok or time.time() - d["t"] > KEEP_S:
                 _owed.pop(e, None)
             else:
-                _later(RETRY_S[n], _undo, d, device, why, n + 1)
+                _later(RETRY_S[n] if n < len(RETRY_S) else RETRY_LATE_S, _undo, d, device, why, n + 1)
             _save()
+            k = _known.get(e)
     _log(f"{device}: {e} volume moved to {now} ({why}); not restoring" if moved else f"{device}: {e} restore {d['orig']:.2f} ({why}) ok={ok}")
+    if ok:
+        _later(LOOK_S[0], _look, d, k, device, 0, False)
     return ok
+
+
+def _look(d: dict, k: dict | None, device: str | None, n: int, again: bool) -> None:
+    """HA said yes to the restore; is the player really back? If it still shows the dip after LOOK_S: once more."""
+    e = d["entity"]
+    with _lock:
+        if _known.get(e) is not k or e in _dips or e in _owed:
+            return  # a newer volume command or dip
+    state = _get(e)
+    v = _reported(state)
+    level(state)  # notes that HA has caught up
+    if v is not None and abs(v - d["orig"]) <= NEAR:
+        return _log(f"{e} is back at {v:.2f}")
+    if v is not None and abs(v - d["level"]) > NEAR:
+        return _log(f"{e} is at {v:.2f} now: changed by someone else")
+    if n + 1 < len(LOOK_S):
+        _later(LOOK_S[n + 1], _look, d, k, device, n + 1, again)
+        return
+    if again or v is None:
+        return _log(f"{e} NOT confirmed back at {d['orig']:.2f}: HA shows {v}")
+    with _io:
+        with _lock:
+            if _known.get(e) is not k or e in _dips or e in _owed:
+                return
+        ok = _set(e, d["orig"], device, "restore again")
+        with _lock:
+            k = _known.get(e)
+    _log(f"{device}: {e} still showed {v:.2f}, restored again ok={ok}")
+    _later(LOOK_S[0], _look, d, k, device, 0, True)
 
 
 def release_for_volume(device: str | None = None) -> None:

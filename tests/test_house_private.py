@@ -199,3 +199,102 @@ def test_no_telegram_copy_when_simply_done(monkeypatch, env):  # noqa: F811
 def test_a_slow_answer_is_announced_as_still_coming(monkeypatch, env):  # noqa: F811
     r = room.run(PE, "Open the garage door.", be=Gateway(monkeypatch, say=None))
     assert r["late"] and r["text"].startswith("Still working on it")
+
+
+# --- the 3D printers and automations, asked for by voice --------------------------------------------
+PSTATES = [{"entity_id": e, "state": "on", "attributes": {"friendly_name": n, **a}} for e, n, a in (
+    ("button.the_loft_k2_pro_stop_print", "K2 Pro Stop Print", {}), ("number.the_loft_k2_pro_nozzle_target", "K2 Pro Nozzle Target", {}), ("fan.the_loft_k2_pro_case_fan", "K2 Pro Case Fan", {}),
+    ("light.the_loft_k2_pro_light", "K2 Pro Light", {}), ("button.saturn_4_stop_print", "Saturn 4 Stop Print", {}), ("switch.plug_7", "Saturn power", {}), ("light.office", "Office", {}), ("light.loft_lamp", "Loft Lamp", {}),
+    ("automation.leave", "Leave", {}), ("sensor.office_temp", "Office temperature", {}), ("switch.blueprint_lamp", "Blueprint lamp", {}), ("light.sprint_k20", "Sprint", {}), ("group.mix", "Mix", {"entity_id": ["light.office", "fan.the_loft_k2_pro_case_fan"]}),
+    ("light.all_loft", "All loft", {"entity_id": ["light.loft_lamp", "light.the_loft_k2_pro_light"]}), ("scene.work", "Work", {"entity_id": ["light.office", "light.the_loft_k2_pro_light"]}), ("scene.calm", "Calm", {"entity_id": ["light.office"]}),
+    ("script.cooldown", "Cooldown", {}), ("script.nested", "Nested", {}), ("script.dev", "Dev", {}), ("script.tpl", "Tpl", {}), ("script.lamps", "Lamps", {}))]
+SCRIPTS = {"script.cooldown": {"sequence": [{"action": "light.turn_on", "target": {"entity_id": "light.office"}}, {"action": "number.set_value", "target": {"entity_id": "number.the_loft_k2_pro_nozzle_target"}, "data": {"value": 0}}]},
+           "script.nested": {"sequence": [{"choose": [{"sequence": [{"action": "script.cooldown"}]}]}]}, "script.dev": {"sequence": [{"action": "button.press", "target": {"device_id": "k2dev"}}]},
+           "script.tpl": {"sequence": [{"action": "button.press", "target": {"entity_id": "{{ x }}"}}]}, "script.lamps": {"sequence": [{"action": "light.turn_on", "target": {"entity_id": "light.office"}}]}}
+REACH = {"loft": ["light.loft_lamp", "light.the_loft_k2_pro_light", "fan.the_loft_k2_pro_case_fan"], "office": ["light.office", "sensor.office_temp"], "k2dev": ["button.the_loft_k2_pro_stop_print", "fan.the_loft_k2_pro_case_fan", "light.the_loft_k2_pro_light"]}
+
+
+def pquery(m):
+    if m["type"] == "extract_from_target":
+        return {"referenced_entities": [e for v in m["target"].values() for x in v for e in REACH.get(x, [])]}
+    if m["type"] == "script/config":
+        return {"config": SCRIPTS[m["entity_id"]]}
+    if m["type"] == "config/entity_registry/list":
+        return [{"id": "abc123", "entity_id": "fan.the_loft_k2_pro_case_fan"}]
+    raise AssertionError(m)
+
+
+NEEDS_OK = [("button.press", ["button.the_loft_k2_pro_stop_print"], {}), ("number.set_value", ["number.the_loft_k2_pro_nozzle_target"], {"value": 300}), ("homeassistant.turn_off", ["automation.leave"], {}), ("homeassistant.reload_all", [], {}),  # the review's four
+            ("button.press", ["button.saturn_4_stop_print"], {}), ("switch.turn_off", ["switch.plug_7"], {}), ("fan.turn_off", ["fan.the_loft_k2_pro_case_fan"], {}), ("light.turn_off", ["light.the_loft_k2_pro_light"], {}),
+            ("homeassistant.turn_off", ["light.office", "fan.the_loft_k2_pro_case_fan"], {}), ("homeassistant.turn_off", ["light.office,automation.leave"], {}), ("homeassistant.toggle", ["LIGHT.Office", "button.the_loft_k2_pro_stop_print"], {}),
+            ("fan.turn_off", [], {"area_id": "loft"}), ("light.turn_off", [], {"area_id": ["office", "loft"]}), ("homeassistant.turn_off", [], {"device_id": "k2dev"}), ("fan.set_percentage", [], {"target": {"device_id": "k2dev"}, "percentage": 0}), ("light.turn_off", ["all"], {}),
+            ("fan.turn_off", ["abc123"], {}), ("homeassistant.turn_off", ["group.mix"], {}), ("light.turn_off", ["light.all_loft"], {}), ("light.turn_off", ["{{ x }}"], {}), ("scene.turn_on", ["scene.work"], {}), ("scene.apply", [], {"entities": {"fan.the_loft_k2_pro_case_fan": "off"}}),
+            ("script.cooldown", [], {}), ("script.turn_on", ["script.nested"], {}), ("script.dev", [], {}), ("script.tpl", [], {}), ("homeassistant.turn_on", ["script.cooldown"], {}), ("homeassistant.turn_on", ["scene.work"], {}),
+            ("homeassistant.turn_off", [], {}), ("homeassistant.set_location", ["light.office"], {}), ("homeassistant.restart", [], {}), ("automation.turn_off", ["automation.leave"], {}), ("notify.phone", [], {"message": "x"}), ("select.select_option", ["select.x"], {"option": "1"}), ("number.set_value", ["number.x"], {"value": 1})]
+NO_OK = [("light.turn_off", ["light.office"], {}), ("light.turn_off", ["light.loft_lamp", "light.office"], {}), ("light.turn_on", [], {"area_id": "office"}), ("homeassistant.turn_off", ["light.office", "switch.blueprint_lamp"], {}), ("homeassistant.update_entity", ["light.office"], {}),
+         ("switch.turn_on", ["switch.blueprint_lamp"], {}), ("light.turn_on", ["light.sprint_k20"], {}), ("scene.turn_on", ["scene.calm"], {}), ("script.lamps", [], {}), ("media_player.media_pause", ["media_player.x"], {})]
+
+
+@pytest.mark.parametrize("one_brain", ["", "*"])
+@pytest.mark.parametrize("svc,ents,data", NEEDS_OK)
+def test_printers_and_ha_itself_need_an_ok_from_everyone_but_main(monkeypatch, env, svc, ents, data, one_brain):  # noqa: F811
+    from omi_pipeline import hagate
+    monkeypatch.setenv("OMI_ONE_BRAIN", one_brain)
+    monkeypatch.setattr(haact, "states", lambda **k: PSTATES); monkeypatch.setattr(hagate, "_query", pquery); monkeypatch.setattr(haact, "configured", lambda: True)
+    sent = []
+    go = lambda dev, agent: haact.call(*svc.split("."), dict(data), entities=ents, device=dev, agent=agent, caller=lambda *a, **k: sent.append(a) or {})  # noqa: E731
+    for dev, agent in ((PE, "voice"), ("omi-phone", "voice"), ("kitchen-pi", "voice"), (None, "voice"), (None, "claw")):
+        assert go(dev, agent).get("gated"), (dev, agent)
+    assert sent == []
+
+
+@pytest.mark.parametrize("svc,ents,data", NO_OK)
+def test_ordinary_things_stay_free(monkeypatch, env, svc, ents, data):  # noqa: F811
+    from omi_pipeline import hagate
+    monkeypatch.setattr(haact, "states", lambda **k: PSTATES); monkeypatch.setattr(hagate, "_query", pquery); monkeypatch.setattr(haact, "configured", lambda: True)
+    for dev in (PE, "omi-phone"):
+        assert haact.call(*svc.split("."), dict(data), entities=ents, device=dev, agent="voice", caller=lambda *a, **k: {})["ok"]
+
+
+def test_main_keeps_its_printer_control(monkeypatch, env):  # noqa: F811
+    monkeypatch.setattr(haact, "states", lambda **k: PSTATES); monkeypatch.setattr(haact, "configured", lambda: True)
+    assert haact.call("button", "press", {}, entities=["button.the_loft_k2_pro_stop_print"], agent="main", caller=lambda *a, **k: {})["ok"]
+
+
+def test_loft_lights_by_the_quick_path_leave_the_printer_alone(monkeypatch, env):  # noqa: F811
+    monkeypatch.setattr(haact, "configured", lambda: True)
+    st = [{"entity_id": "light.the_loft_lamp", "state": "on", "attributes": {"friendly_name": "The Loft Lamp"}}, {"entity_id": "light.the_loft_k2_pro_light", "state": "on", "attributes": {"friendly_name": "The Loft K2 Pro Light"}}]
+    seen = []
+    monkeypatch.setattr(haact, "annotate", lambda s: seen.append([x["entity_id"] for x in s]) or s)
+    haact.fast(haact.classify("turn off the loft lights"), st=st, caller=lambda *a, **k: {}, device=PE, turn_id="t", transcript="x")
+    assert seen == [["light.the_loft_lamp"]]
+
+
+# --- guest mode and what was said before it ----------------------------------------------------------
+def test_guest_mode_forgets_the_private_answer(monkeypatch, env):  # noqa: F811
+    say = lambda q, a: (lambda gw: (room.run(PE, q, be=gw), gw.bodies[-1])[1])(Gateway(monkeypatch, a))  # noqa: E731
+    say("What did the physio say?", "Ten squats a day.")
+    assert "squats" in say("And until when?", "February. Anything else?")["message"]
+    guests.set_on(True, "telegram")
+    b = say("What was that about?", "I can't say.")
+    assert b["agentId"] == "voice-room" and not any(w in b["message"] for w in ("squats", "physio", "February"))
+    guests.set_on(False, "telegram")
+    assert "I can't say" not in say("Who painted the Mona Lisa?", "Da Vinci.")["message"]
+
+
+def test_guest_mode_is_not_announced_before_it_exists(monkeypatch, env):  # noqa: F811
+    for v in ("", "voice-pe-test", "omi-phone"):
+        monkeypatch.setenv("OMI_ONE_BRAIN", v)
+        assert guests.handle_command("guest mode on", "voice")["refused"] and not guests.on() and "does nothing yet" in env[-1]
+    monkeypatch.setenv("OMI_ONE_BRAIN", "voice-pe-test,voice-pe")
+    assert guests.handle_command("guest mode on", "voice")["on"]
+
+
+@pytest.mark.parametrize("t", ["It's bluebird77.", "Use 4829 at the door.", "Password: the blue horse", "Enter 4829 on the keypad."])
+def test_the_secrets_the_review_found(t):
+    assert spoken.secret(t)
+
+
+@pytest.mark.parametrize("t", ["It's 72 degrees.", "It's Christmas Eve.", "Use 1500 watts at most.", "Press 2 for the lab.", "It's the K2 at 80 percent.", "That's 2026 already.", "The door closes at 1030.", "Enter the loft and turn left.", "It's playing Blink182 now, track 4."])
+def test_normal_speech_is_not_held(t):
+    assert not spoken.secret(t)

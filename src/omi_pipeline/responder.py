@@ -136,11 +136,11 @@ class OpenClawAnswer:
                 f"2. {FINAL if mode.speech_allowed() else FINAL_SILENT} A real reply starts with who asked (\"{room.name(device)} speaker\").\n"
                 f"   An answer you may not say aloud: FIRST call memory_search for it (then sessions_history if needed), always, before you speak. "
                 f"Found: say \"I've put that in Telegram\" and write the answer itself in the final reply. You have no mailbox, only notes about some emails, so what "
-                + ("you can't find there stays unanswered: say \"I couldn't look that up\" and write in the final reply what was asked and "
+                + ("you can't find there stays unanswered: say \"I couldn't find that\" and nothing about Telegram; the final reply says what was asked and "
                    f"that you did not find it.\n" if room.is_test(device) else
                    f"you can't find there goes to main Bob (step 6): say \"I've asked for that, it will come in Telegram\", {'final reply NO_REPLY' if mode.speech_allowed() else 'and write that in the final reply'}. "
-                   f"If the hand-off fails, say so and write in the final reply that you did not find it.\n") +
-                f"   Never say something is in Telegram unless it is in your final reply.\n"
+                   f"If the hand-off fails, say \"I couldn't find that\", nothing about Telegram, and write in the final reply that you did not find it.\n") +
+                f"   \"I've put that in Telegram\" is only for an answer you really have and write in your final reply, never for \"not found\".\n"
                 f"3. If it depends on earlier conversation you may read the main Telegram session with sessions_history "
                 f"(sessionKey {MAIN_SESSION}), but follow the never-say-aloud list.\n"
                 f"4. Home control: use omi__ha_call with agent=\"voice\", device=\"{room.split(device)[0]}\" and the turn_id from a "

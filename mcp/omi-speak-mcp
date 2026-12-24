@@ -123,8 +123,8 @@ TELL_TOOL = {
 VOICE = os.environ.get("OMI_MCP_VOICE") == "1"
 VOICE_TOOLS = ("speak", "mode", "ha_call", "ha_search", "ha_actions", "music_move", "wallach_show", "tell_damon")
 VOICE_DOMAINS = {"light", "switch", "media_player", "climate", "fan", "scene", "script", "cover", "lock", "alarm_control_panel", "vacuum",
-                 "humidifier", "timer", "input_boolean", "input_number", "input_select", "input_button", "number", "select", "button", "remote",
-                 "music_assistant", "homeassistant"}
+                 "humidifier", "timer", "input_boolean", "input_number", "input_select", "input_button", "remote", "music_assistant",
+                 "homeassistant"}  # omi-ingest (hagate) checks again: homeassistant only to switch things, never a printer
 # the last thing the model reads before its final reply
 QUIET = ("If this came from a [ROOM SPEAKER REQUEST] or [VOICE REQUEST]: it was heard, and no copy is wanted in Telegram. Your final reply "
          "must be exactly NO_REPLY, unless something needs an OK (end with the APPROVAL NEEDED line), something failed or wasn't done, or you "

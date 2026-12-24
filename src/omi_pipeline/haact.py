@@ -77,7 +77,7 @@ def gate(domain: str, service: str, entities: list[str], states: list[dict] | No
     d, s = (domain or "").strip().lower(), (service or "").strip().lower()
     if agent == "main" and ((d, s) in MAIN_UNGATED or (d == "homeassistant" and s.startswith("reload"))):
         return None
-    return _service_gate(d, s) or hagate.check(d, s, entities, states, data, query=query, base=_service_gate)
+    return _service_gate(d, s) or hagate.check(d, s, entities, states, data, query=query, base=_service_gate, voice=agent != "main")
 
 
 # --- log ----------------------------------------------------------------------------------------
@@ -383,7 +383,7 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
             "session_key": session_key,
             "transcript": transcript, "domain": domain, "service": service, "entities": ents, "data": data}
     try:
-        st = states() if hagate.needs_states(domain) else None
+        st = states() if hagate.needs_states(domain) or agent != "main" and domain not in hagate.NO_PRINTER else None
     except Exception:
         st = None
     from . import garage
@@ -763,8 +763,9 @@ def fast(cmd: dict, *, device: str | None, turn_id: str | None, transcript: str 
     except Exception as e:
         return {"handled": False, "fallback_reason": f"states: {type(e).__name__}"}
     from . import garage
-    if hidden := garage.doors():  # its answer must be the real door state, so only the tool that watches it may move it
-        st = [s for s in st if s.get("entity_id") not in hidden]
+    hidden = garage.doors()  # its answer must be the real door state, so only the tool that watches it may move it
+    # and "loft lights off" means the lamps, not the light in the printer
+    st = [s for s in st if s.get("entity_id") not in hidden and not hagate.is_printer(str(s.get("entity_id")), s)]
     st = annotate(st)
     if cmd.get("targets"):
         return _fast_multi(cmd, device=device, turn_id=turn_id, transcript=transcript, caller=caller, st=st,

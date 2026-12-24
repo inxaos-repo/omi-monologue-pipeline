@@ -18,7 +18,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 CONF_FILE = os.path.expanduser(os.environ.get("BOB_ACTIONS_CONFIG", "~/.config/bob-actions.json"))
-PROTECTED = {"kube-system", "flux-system", "home-assistant", "omi-ingest", "cert-manager", "ingress", "storage"}
+PROTECTED = {"kube-system", "flux-system", "home-assistant", "omi-ingest", "cert-manager"}  # the house's own list goes in "protected"
 NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 SECRET = re.compile(r"(?i)((?:pass(?:word|wd)?|token|secret|api[_-]?key|authorization|cookie)[\"']?\s*[:=]\s*[\"']?(?:bearer\s+)?)[^\s\"',;]+|\beyJ[\w-]{10,}\.[\w.-]+")
 
@@ -329,7 +329,7 @@ def remind_cancel(a):
 
 def ask_ok(a):
     exe = os.environ.get("BOB_VOICE_OK", os.path.join(os.path.dirname(os.path.realpath(__file__)), "bob-voice-ok"))
-    p = subprocess.run([sys.executable, exe, "ask", "--device", str(a.get("device") or "unknown")], input=json.dumps({k: a.get(k) for k in ("request", "action")}),
+    p = subprocess.run([sys.executable, exe, "ask", "--device", str(a.get("device") or "")], input=json.dumps({k: a.get(k) for k in ("request", "action")}),
                        capture_output=True, text=True, timeout=100)
     if p.returncode:
         raise RuntimeError(p.stdout.strip() or "the card could not be sent")

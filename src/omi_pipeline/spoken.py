@@ -20,6 +20,9 @@ _RULES = [re.compile(x, re.I) for x in (
     rf"\b(?:{_WHAT}|codes?)\b[^.!?]{{0,40}}?\b(?:{_NUM}[ ,-]+){{2,}}{_NUM}\b",
     r"(?<!zip )(?<!area )(?<!postal )(?<!error )(?<!status )(?<!exit )(?<!country )(?<!response )\bcodes?\b[^.!?]{0,25}?(?:\d[ -]?){3,}",
     rf"(?:\d[ -]?){{3,}}[^.!?]{{0,15}}\b(?:is|was)\b[^.!?]{{0,25}}\b{_WHAT}\b",
+    rf"^\W*(?:\w+ ){{0,3}}{_WHAT}\s*:\s*\S",
+    r"\b(?:use|enter|type|punch|key|press)\s+(?:in\s+)?(?:\d[ -]?){4,8}\b[^.!?]{0,30}\b(?:door|gate|lock|key ?pad|alarm|safe)\b",
+    r"^\W*(?:it'?s|it is|that'?s)\s+[a-z]{4,}\d{2,}\W*$",
     r"\b(?:sk-|ghp_|gho_|github_pat_|xox[abp]-|AKIA|eyJ|AGE-SECRET-KEY-)[\w-]{8,}")]
 _RANDOM = re.compile(r"(?<![\w/.-])(?=[\w+=-]*[a-z])(?=[\w+=-]*[A-Z])(?=[\w+=-]*\d)[\w+=-]{16,}(?![\w/.-])")
 

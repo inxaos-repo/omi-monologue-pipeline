@@ -41,7 +41,7 @@ def test_named_satellite(monkeypatch):
 def test_without_a_name_the_one_that_listens(monkeypatch):
     assert room.from_satellite(PE, None) == PE  # no live view of HA
     for st, dev in (({"pe": "idle", "pinevoice": "processing"}, LOFT), ({"pe": "listening", "pinevoice": "idle"}, PE), ({"pe": "processing", "pinevoice": "listening"}, PE),
-                    ({"pe": "idle", "pinevoice": "idle"}, PE), ({"other": "processing"}, PE)):
+                    ({"pe": "idle", "pinevoice": "idle"}, PE), ({"other": "processing"}, "satellite-other"), ({"pe": "listening", "other": "listening"}, "satellite-other"), ({"pe": "listening", "pinevoice": "listening"}, PE)):
         live(monkeypatch, **st)
         assert room.from_satellite(PE, None) == dev, st
 
@@ -88,11 +88,11 @@ def test_line_without_an_address_is_not_guessed_between_two(monkeypatch):
 
 
 def test_both_hear_one_sentence_and_one_answers(monkeypatch, env):  # noqa: F811
-    for _ in range(5):
+    for n in ("office", "kitchen", "hall", "porch", "bedroom"):
         ledger.reset()
         got, go = [], threading.Barrier(2)
         def hear(d):
-            go.wait(); got.append(ledger.admit("omi-wake-pe", d, "turn off the office lights"))
+            go.wait(); got.append(ledger.admit("omi-wake-pe", d, f"turn off the {n} lights"))
         ts = [threading.Thread(target=hear, args=(d,)) for d in (PE, LOFT)]
         [t.start() for t in ts]; [t.join() for t in ts]
         assert sorted(g["act"] for g in got) == [False, True], got
@@ -207,3 +207,10 @@ def test_two_pods_dip_once(loft):
     duck._dips[RX]["timer"].cancel(); duck._dips.clear()  # the other pod knows nothing of this dip
     halisten.on_state(ev); halisten.on_state({**ev, "new_state": {**ev["new_state"], "state": "processing"}})
     assert not wait(lambda: len(loft[1]) > 1)
+
+
+def test_one_name_for_two_microphones_runs_a_command_once(env, monkeypatch):  # noqa: F811
+    say = lambda text, at, dev=PE: ledger.admit("omi-wake-pe", dev, text, key=f"{text}{at}{dev}", ts=at)["act"]  # noqa: E731
+    now = __import__("time").time()
+    assert say("Skip this track.", now) and not say("skip this track", now + 0.4) and not say("Skip this track", now + 1.9)
+    assert say("Skip this track.", now + 2.5) and say("Louder.", now + 2.6) and say("Lights on in the kitchen", now + 2.7)
