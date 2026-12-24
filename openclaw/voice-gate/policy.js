@@ -6,6 +6,7 @@ import path from "node:path";
 export const DEFAULTS = {
   laneAgents: ["voice"], jobAgents: ["voice-job"], freeServers: ["omi", "monitor"],
   sharedRooms: ["voice-pe"], scratch: "/tmp/voice-job/",
+  noShell: false,
   shellHost: "", // "node": the helper's shell runs as its own Unix user on a paired node, never as the gateway's user
 };
 const READ = new Set(["read", "ls", "view_image", "web_search", "web_fetch", "memory_search", "memory_get", "skills_read",
@@ -14,6 +15,13 @@ const READ = new Set(["read", "ls", "view_image", "web_search", "web_fetch", "me
 const PRIVATE = new Set(["sessions_history", "sessions_search"]);
 const JOB_CORE = new Set(["exec", "process"]); // the gateway's own exec policy decides (allowlist, reviewer, human)
 const FILES = new Set(["write", "edit", "apply_patch"]);
+// noShell mode: the whole list. No shell, files, chat history, other sessions or automations; the rest is one card (ask_ok).
+export const NO_SHELL = {
+  both: ["web_search", "web_fetch", "memory_search", "memory_get", "sessions_yield", "tool_search", "tool_describe", "actions__*", "calendar__*",
+    "monitor__status", "monitor__prom_query", "monitor__recent_changes", "monitor__suppressed", "monitor__kube_list"],
+  lane: ["house__*", "sessions_spawn"],
+};
+const listed = (tool, list) => list.some((x) => (x.endsWith("*") ? tool.startsWith(x.slice(0, -1)) : tool === x));
 export const PRIVATE_LINE = "I've put that in Telegram.";
 // A second net under the exec policy, not the gate itself: a command can always be written so this misses it.
 const AROUND_THE_GATE = /HASS_TOKEN|api\/services|hass\.|home-assistant|omi-ingest-secrets|ingest-token|hook-token|get\s+secrets?\b|\.config\/(arr|omi|wallach)|openclaw\.json|exec-approvals|voice-gate|crontab|systemctl|\bopenclaw\s+(config|gateway|plugins|agents|approvals|automations)/i;
@@ -58,11 +66,14 @@ export class Policy {
     const run = this.run(runId || sessionKey || agentId);
     if (tool === "dispatch_action") return { block: "Nested dispatch is not allowed." };
 
-    if (tool === "omi__speak") {
+    if (this.c.noShell && !listed(tool, [...NO_SHELL.both, ...(lane ? NO_SHELL.lane : [])]))
+      return { block: "Not available to spoken requests. If it has to be done, send one card with actions__ask_ok." };
+    if (tool === "omi__speak" || tool === "house__speak") {
       if (job) return { block: "A job does not speak. Return the result; the voice lane says it." };
       return this.speech(run, params);
     }
     if (PRIVATE.has(tool)) run.private = true;
+    if (this.c.noShell && tool !== "sessions_spawn") return;
     if (READ.has(tool) || (srv && this.c.freeServers.includes(srv))) return;
     if (tool === "sessions_spawn") {
       const to = params.agentId;

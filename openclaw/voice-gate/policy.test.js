@@ -79,3 +79,18 @@ test("room speech: private text and anything after reading history is held; phon
   assert.ok(say("He said he'd be late.", "voice-pe-test", p).block);
   assert.equal(say(PRIVATE_LINE, "voice-pe", p), undefined);
 });
+
+test("no shell: only the list, in lane and helper, direct or dispatched", () => {
+  const p = () => new Policy({ noShell: true });
+  for (const f of [lane, job]) {
+    for (const t of ["exec", "process", "read", "write", "edit", "apply_patch", "ls", "view_image", "message", "sessions_send", "sessions_history", "sessions_search", "sessions",
+      "automations", "gateway", "terminal", "nodes", "omi__ha_call", "monitor__loki_query", "monitor__maintenance", "gridcraft__save", "session_project", "new_tool", "actions"]) {
+      assert.ok(f(t, {}, p()).block, t); assert.ok(f("dispatch_action", { id: t, args: {} }, p()).block, t);
+    }
+    for (const t of ["actions__ask_ok", "calendar__calendar_add", "web_search", "memory_search", "monitor__status"]) assert.equal(f(t, {}, p()), undefined, t);
+  }
+  assert.equal(lane("house__ha_call", {}, p()), undefined); assert.ok(job("house__ha_call", {}, p()).block); assert.ok(job("house__speak", { text: "x" }, p()).block);
+  assert.equal(lane("sessions_spawn", { agentId: "voice-job" }, p()), undefined);
+  for (const a of [{ agentId: "main" }, {}, { agentId: "voice-job", runtime: "acp" }]) assert.ok(lane("sessions_spawn", a, p()).block);
+  assert.ok(lane("house__speak", { text: "Your code is 482913.", device: "voice-pe" }, p()).block);
+});

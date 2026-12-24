@@ -117,6 +117,13 @@ TELL_TOOL = {
         "text": {"type": "string"},
         "device": {"type": "string", "description": "the speaker the request came from"}}, "required": ["text", "device"]},
 }
+# With OMI_MCP_VOICE=1 (server "house", the one spoken requests get): the caller is always "voice", whatever it says,
+# and only these Home Assistant domains. notify, shell_command, rest_command, mqtt, automation and unknown ones need a card.
+VOICE = os.environ.get("OMI_MCP_VOICE") == "1"
+VOICE_TOOLS = ("speak", "mode", "ha_call", "ha_search", "ha_actions", "music_move", "wallach_show", "tell_damon")
+VOICE_DOMAINS = {"light", "switch", "media_player", "climate", "fan", "scene", "script", "cover", "lock", "alarm_control_panel", "vacuum",
+                 "humidifier", "timer", "input_boolean", "input_number", "input_select", "input_button", "number", "select", "button", "remote",
+                 "music_assistant", "homeassistant"}
 WALLACH_PANELS = ("health", "bob", "downloads", "jellyfin", "printers", "music")
 WALLACH_TOOL = {
     "name": "wallach_show",
@@ -220,6 +227,11 @@ def ha_tool(name, a):
                                                  if a.get(k) is not None})
         return json.dumps(r), not (r.get("ok") or r.get("dry"))
     if name == "ha_call":
+        if VOICE:
+            a = {k: v for k, v in a.items() if k != "session_key"} | {"agent": "voice"}
+            d = str(a.get("domain") or "").strip().lower()
+            if d not in VOICE_DOMAINS:
+                return f"APPROVAL NEEDED: {d}.{a.get('service')} is not something a spoken request may call. Use ask_ok.", True
         r = _ingest("POST", "/v1/ha/call", {k: a.get(k) for k in ("domain", "service", "entity_id", "data", "agent",
                                                                  "turn_id", "device", "transcript", "session_key")
                                            if a.get(k) is not None})
@@ -275,9 +287,13 @@ def main():
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "omi", "version": "0.3.0"}})
         elif method == "tools/list":
-            reply(id_, {"tools": [TOOL, MODE_TOOL, ASK_TOOL, *HA_TOOLS, WALLACH_TOOL, TELL_TOOL]})
+            reply(id_, {"tools": [t for t in (TOOL, MODE_TOOL, ASK_TOOL, *HA_TOOLS, WALLACH_TOOL, TELL_TOOL)
+                                  if not VOICE or t["name"] in VOICE_TOOLS]})
         elif method == "tools/call":
             p = m.get("params", {})
+            if VOICE and p.get("name") not in VOICE_TOOLS:
+                reply(id_, {"content": [{"type": "text", "text": "Not available to spoken requests."}], "isError": True})
+                continue
             if p.get("name") in ("ha_call", "ha_search", "ha_actions", "music_move"):
                 try:
                     text, err = ha_tool(p["name"], p.get("arguments") or {})
