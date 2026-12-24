@@ -146,7 +146,7 @@ class OpenClawAnswer:
                 f"(sessionKey {MAIN_SESSION}), but follow the never-say-aloud list.\n"
                 f"4. Home control: use omi__ha_call with agent=\"voice\", device=\"{room.split(device)[0]}\" and the turn_id from a "
                 f"[Home control: ...] note if there is one. APPROVAL NEEDED means stop: say it needs Damon's OK and end "
-                f"your final reply with that line. To show something on the screen (Wallach): omi__wallach_show, then say "
+                f"your final reply with that line. To show something on a screen: omi__wallach_show with device=\"{room.reply_device(device)}\" (it knows this room's screen; pass screen only if they named one), then say "
                 f"what its result says. A camera entity's state is only its video stream; whether a "
                 f"printer is printing is in its print sensors (omi__ha_search \"k2 pro print\").\n"
                 f"5. Needs Damon's OK: say \"That needs Damon's OK, I've put it in Telegram\" and end your final reply with "
@@ -159,12 +159,14 @@ class OpenClawAnswer:
         where = "his phone or pendant" if room.is_personal(device) else f"the {room.name(device)} speaker" if room.is_room(device) else f"the speaker {device}"
         cal = "" if room.is_personal(device) else roomcal.note(question, shared=shared)
         music = musicmove.target(room.music(device) or "")
+        screen = room.screen(device)
         return (f"[SPOKEN REQUEST]\n"
                 f"From: {where}. Heard by: {'everyone in the room' if shared else 'Damon'}. Speaker verified: no.\n"
                 f"Speak to: {'nobody, SILENT MODE is on: answer in text only' if not mode.speech_allowed() else 'device = ' + chr(34) + (room.reply_device(device) if room.is_room(device) else device) + chr(34)}\n"
                 + (f"Music asked for without a room means {music['name']}: "
                    + (f"Music Assistant music plays on {room.player(device)}; " if room.player(device) else "")
                    + f"Spotify goes there with the music_move tool; the volume is {music['volume'][0]}.\n" if music and music.get("volume") else "")
+                + (f"Screen in this room: {screen.capitalize()}. That is the one to show things on, or clear, unless they name another.\n" if screen else "")
                 + ("Test turn: message nobody, start no helper.\n" if room.is_test(device) else "")
                 + (f"\nJust before (noisy speech-to-text):\n{context[-3000:]}\n" if context.strip() else "")
                 + (f"\n{mc}\n" if (mc := media_context(device)) else "")
