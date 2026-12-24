@@ -99,6 +99,17 @@ def test_agent_turn_over_http(srv, monkeypatch, env):
     assert not speak._queues.get("omi-phone")
 
 
+def test_next_question_knows_the_last_answer(monkeypatch):
+    gw = Gateway(monkeypatch, "The capital of Peru is Lima.")
+    room.run(PE, "What's the capital of Peru?", be=gw)
+    assert "Just before" not in gw.bodies[0]["message"]
+    room.run(PE, "How many people live there?", be=gw)
+    assert 'you said: "The capital of Peru is Lima."' in gw.bodies[1]["message"]
+    room._last[PE]["at"] -= 200
+    room.run(PE, "Who painted the Mona Lisa?", be=gw)
+    assert "Just before" not in gw.bodies[2]["message"]
+
+
 def test_http_validation(srv, monkeypatch):
     u = f"{srv}/v1/voice/text-turn"
     assert post(u, {"device": PE, "text": "hi"}, tok="bad")[0] == 401

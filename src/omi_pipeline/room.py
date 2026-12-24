@@ -27,6 +27,7 @@ _TAG = re.compile(r"^(.+)-t([0-9a-f]{8})$")
 _cv = threading.Condition()
 _turns: dict[str, dict] = {}    # device -> newest turn
 _asked: dict[str, dict] = {}    # device -> last reply that asked something (follow-up context)
+_last: dict[str, dict] = {}     # device -> last question and answer ("how many people live there?")
 _NO = re.compile(r"^\W*no(?:pe|,? thanks?(?: you)?|,? thank you)?\W*$", re.I)
 LATE = "That's taking a while. The answer will be in Telegram."
 HA_DOMAINS = {"light", "switch", "climate", "fan", "humidifier", "media_player", "scene", "cover", "vacuum", "timer"}
@@ -160,6 +161,10 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         if not ev["act"]:
             return {**out, "kind": "duplicate"}
         wake["ledger"] = {"event_id": ev["event_id"], "reason": ev["reason"]}
+    prev = _last.get(device)
+    if not asked and prev and now - prev["at"] < 180:
+        wake["context"] = (f"[Just before, at this speaker they asked: \"{prev['q']}\" and you said: \"{prev['a']}\". "
+                           f"Words like 'it', 'there' or 'that one' most likely refer to this.]")
     if asked:
         wake.update(context=asked["text"], expects_reply=True,
                     followup={"parent_turn_id": asked["turn"], "conversation_id": asked["turn"], "depth": 1})
@@ -207,6 +212,8 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         out["text"] = "Okay."
     if not out["late"]:
         turns.end(device, "room-answered")
+    if out["text"] and not out["late"] and kind != "confirmation":
+        _last[device] = {"q": text, "a": out["text"], "at": time.time()}
     if out["text"].endswith("?") and kind not in ("confirmation", "media") and mode.followup_allowed():
         out["continue"] = True
         _asked[device] = {"text": out["text"], "turn": t["id"], "conv": conversation_id, "until": time.time() + 90}
@@ -217,3 +224,4 @@ def reset() -> None:  # tests
     with _cv:
         _turns.clear()
         _asked.clear()
+        _last.clear()
