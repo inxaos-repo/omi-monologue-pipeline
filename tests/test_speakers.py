@@ -142,6 +142,8 @@ def loft(monkeypatch, tmp_path):
     for k, v in {"OMI_DUCK": "1", "OMI_HASS_URL": "http://ha", "OMI_HASS_TOKEN": "t", "OMI_VOLUME_OF": json.dumps({MA: RX}),
                  "OMI_ROOM_SPEAKERS": json.dumps({LOFT: {"satellite": S_LOFT, "name": "Loft", "music": "loft", "player": MA}})}.items():
         monkeypatch.setenv(k, v)
+    from omi_pipeline import media
+    monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path)); media.remember(None)
     duck.reset(); duck._getter, duck._caller = one, call
     monkeypatch.setattr(haact, "_default_call", call); monkeypatch.setattr(haact, "states", lambda **k: [one(e) for e in st]); monkeypatch.setattr(haact, "state_of", one)
     yield st, calls
@@ -179,12 +181,324 @@ def test_phone_dips_the_receiver_when_the_loft_player_plays(loft, monkeypatch):
     assert calls == [(RX, "volume_set", 0.12)] and duck.restore("omi-phone") and st[RX][1] == 0.6
 
 
+FEED = "Music Assistant Playback"
+
+
+@pytest.fixture
+def fed(loft, monkeypatch):
+    """2026-12-24 14:13: Music Assistant plays on the Loft player and Spotify only feeds it. fed(entity, state, **attributes) changes one."""
+    from omi_pipeline import duck, ledger
+    st, calls = loft
+    more = {SP: {"source": FEED, "media_title": "Song A"}, MA: {"app_id": "music_assistant", "media_title": "Song A"}}
+    changed = {}
+    one = lambda e: {"entity_id": e, "state": st[e][0], "last_changed": changed.get(e, ""), "attributes": {"volume_level": st[e][1], **more.get(e, {})}}  # noqa: E731
+    duck._getter = one
+    monkeypatch.setattr(haact, "states", lambda **k: [one(e) for e in st]); monkeypatch.setattr(haact, "state_of", one)
+
+    def put(e=None, state=None, at="", **a):
+        if e:
+            st[e] = (state or st.get(e, ("", 0))[0], st.get(e, ("", 0.5))[1]); more[e] = {**more.get(e, {}), **a}; changed[e] = at
+        calls.clear(); ledger.reset(); duck._known.clear()
+        monkeypatch.setitem(haact._states_cache, "states", haact.states()); monkeypatch.setitem(haact._states_cache, "t", 9e12)
+    put()
+    return put, st, calls
+
+
+@pytest.mark.parametrize("q,svc,said", [("Next track", "media_next_track", "Skipped."), ("Go back.", "media_previous_track", "Going back."), ("Pause my music.", "media_pause", "Paused.")])
+@pytest.mark.parametrize("dev", [LOFT, PE])
+def test_music_assistant_gets_the_commands_while_spotify_feeds_it(fed, dev, q, svc, said):
+    put, _, calls = fed
+    assert room.run(dev, q)["text"] == said and calls == [(MA, svc, None)]
+
+
+@pytest.mark.parametrize("dev", [LOFT, PE])
+def test_resume_and_volume_go_there_too(fed, dev):
+    put, st, calls = fed
+    assert room.run(dev, "Turn it up.")["text"] == "Volume 65." and calls == [(RX, "volume_set", 0.65)]
+    put(SP, "paused"); put(MA, "paused")
+    assert room.run(dev, "Resume the music.")["text"] == "Playing." and calls == [(MA, "media_play", None)]
+
+
+@pytest.mark.parametrize("q,spoken,want", [
+    ("Next Track.", "Skipped.", (MA, "media_next_track", None)), ("Skip.", "Skipped.", (MA, "media_next_track", None)), ("Previous song.", "Going back.", (MA, "media_previous_track", None)),
+    ("Pause my music.", "Paused.", (MA, "media_pause", None)), ("Resume my music.", "Playing.", (MA, "media_play", None)), ("Volume 40 percent.", "Volume 40.", (RX, "volume_set", 0.4))])
+def test_the_phone_goes_straight_to_music_assistant_and_its_turn_has_a_result(fed, q, spoken, want, monkeypatch, tmp_path):
+    import time
+    from omi_pipeline import speak, turns
+    put, _, calls = fed
+    monkeypatch.setenv("OMI_TELEMETRY_DIR", str(tmp_path / "tel")); monkeypatch.setenv("OMI_ONE_BRAIN", ""); turns.reset()
+    if q.startswith("Resume"):
+        put(SP, "paused"); put(MA, "paused")
+    items = []
+    monkeypatch.setattr("omi_pipeline.mode.speech_allowed", lambda: True); monkeypatch.setattr(speak, "prerender", lambda i: items.append(i))
+    # 14:20: the answer had been heard, which closes the turn, while the Telegram copy was still on its way
+    monkeypatch.setattr(responder, "_tg", lambda *a, **k: turns.on_played(items[-1]["id"], time.time(), time.time()) and True)
+    responder.handle("omi-phone", {"question": q, "chunk": None, "detected_at": time.time(), "context": "", "endpoint_reason": "fast_intent"}, None)
+    assert calls == [want] and [i["text"] for i in items] == [spoken]
+    (r,) = [json.loads(x) for f in (tmp_path / "tel").glob("turns-*.jsonl") for x in f.read_text().splitlines()]
+    assert r["closed"] == "played" and r["kind"] == "media" and r["result"]["ok"] and r["result"]["entity"] == want[0]
+    turns.reset()
+
+
+@pytest.mark.parametrize("dev", [LOFT, PE])
+def test_direct_spotify_still_gets_them(fed, dev):
+    put, _, calls = fed
+    put(MA, "idle"); put(SP, "playing", source="Loft receiver")
+    assert room.run(dev, "Next track")["text"] == "Skipped." and calls == [(SP, "media_next_track", None)]
+
+
+def test_it_goes_by_what_plays_and_two_rooms_stay_as_before(fed):
+    from omi_pipeline import media
+    put, st, calls = fed
+    go = lambda c, **k: media.execute({"cmd": c}, device=PE, **k)  # noqa: E731
+    put("media_player.tv", "playing", at="9", app_id="youtube")
+    assert go("next")["entity"] == MA
+    put("media_player.kitchen_ma", "playing", at="8", app_id="music_assistant")  # two rooms
+    assert go("next")["entity"] == SP
+    put("media_player.kitchen_ma", "idle"); put("media_player.tv", "off"); put(MA, "paused")  # paused, and Spotify still says "playing"
+    r = go("pause")
+    assert not r["ok"] and r["spoken"] == "Nothing's playing." and calls == []
+
+
+def test_the_loft_speaker_under_the_other_ones_name(fed, monkeypatch):
+    """No speaker settings at all, as live today: it reports as voice-pe, and no player belongs to it."""
+    put, st, calls = fed
+    for k in ("OMI_ROOM_SPEAKERS", "OMI_ONE_BRAIN", "OMI_VOLUME_OF"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(responder, "_tg", lambda *a, **k: False)
+    for q, svc, v in (("Next track", "media_next_track", None), ("Go back.", "media_previous_track", None), ("Set the volume to 40 percent.", "volume_set", 0.4), ("Pause my music.", "media_pause", None)):
+        put(); room.run(PE, q)
+        assert calls == [(MA, svc, v)], q
+    put(SP, "paused"); put(MA, "paused"); room.run(PE, "Resume my music.")
+    assert calls == [(MA, "media_play", None)]
+
+
+TV = "media_player.tv"
+
+
+def ago(s):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(seconds=s)).isoformat()
+
+
+def pause_and_wait(put, spotify, **sp):
+    """Paused by voice; 30 s later Music Assistant has stopped the player."""
+    from omi_pipeline import media
+    r = media.execute({"cmd": "pause"}, device=PE)
+    assert r["ok"] and r["entity"] == MA
+    put(SP, spotify, **sp); put(MA, "idle", at=ago(0))
+
+
+@pytest.mark.parametrize("spotify,src", [("paused", FEED), ("idle", None), ("playing", FEED)])
+@pytest.mark.parametrize("own", [None, MA])
+@pytest.mark.parametrize("restart", [False, True])
+def test_resume_after_music_assistant_stopped_the_paused_player(fed, spotify, src, own, restart, monkeypatch):
+    from omi_pipeline import media
+    put, _, calls = fed
+    put(TV, "paused", at=ago(9000), app_id="youtube")  # paused long before
+    pause_and_wait(put, spotify, source=src)
+    if restart:
+        monkeypatch.setattr(media, "_paused", None)
+    r = media.execute({"cmd": "play"}, device="omi-phone", room_player=own)
+    assert r["spoken"] == "Playing." and calls == [(MA, "media_play", None)]
+    assert media.recall() is None
+
+
+def test_resume_does_not_bring_back_what_something_else_replaced(fed, monkeypatch):
+    import time
+    from omi_pipeline import media
+    put, st, calls = fed
+    play = lambda: media.execute({"cmd": "play"}, device=PE)  # noqa: E731
+    ev = lambda e, new, old="idle", **a: halisten.on_state({"entity_id": e, "old_state": {"state": old}, "new_state": {"entity_id": e, "state": new, "attributes": a}})  # noqa: E731
+    pause_and_wait(put, "idle", source=None)
+    put(TV, "playing"); assert play()["entity"] == TV and calls == []                     # plays now
+    put(TV, "paused", at=ago(-5)); assert play()["entity"] == TV                          # was paused later, so that is meant
+    put(TV, "off"); put(SP, "idle", source=None); put(MA, "playing"); pause_and_wait(put, "idle", source=None)
+    ev(SP, "playing", source=FEED); ev(SP, "playing"); ev(RX, "playing", "on"); ev(TV, "playing", "playing"); ev("light.x", "playing")
+    assert media.recall()["entity"] == MA                                                 # none of these is something else starting
+    ev(TV, "playing"); ev(TV, "off", "playing")                                           # came and went
+    assert media.recall() is None and not play()["ok"] and calls == []
+    put(MA, "playing"); pause_and_wait(put, "idle", source=None); ev(SP, "playing", source="Kitchen")
+    assert media.recall() is None
+    put(MA, "playing"); pause_and_wait(put, "idle", source=None)
+    now = time.time(); monkeypatch.setattr(media.time, "time", lambda: now + 2 * 3600 + 1)
+    assert not play()["ok"] and calls == []                                               # two hours are over
+
+
+def test_a_pause_by_the_voice_agent_is_remembered_and_the_last_pause_counts(fed):
+    from omi_pipeline import media
+    put, _, calls = fed
+    assert haact.call("media_player", "media_pause", {}, entities=[MA], device=PE)["ok"] and media.recall()["entity"] == MA
+    assert haact.call("media_player", "media_pause", {}, entities=[TV if TV in fed[1] else SP], device=PE)["ok"] and media.recall() is None
+
+
+@pytest.mark.parametrize("sp", ["playing", "paused"])
+def test_with_the_loft_paused_the_tv_is_meant(fed, sp):
+    from omi_pipeline import media
+    put, st, calls = fed
+    go = lambda c: media.execute({"cmd": c}, device=PE)  # noqa: E731
+    put(SP, sp); put(MA, "paused"); put(TV, "playing", app_id="youtube")
+    assert go("pause")["entity"] == TV and go("volume_up")["entity"] == TV and calls == [(TV, "media_pause", None), (TV, "volume_set", 0.6)]
+    assert st[RX][1] == 0.6
+    put(TV, "off")
+    assert go("play")["entity"] == MA
+
+
+@pytest.mark.parametrize("now,q,lvl,said", [
+    (0.775, "Turn it up.", 0.825, "Volume 82."), (0.98, "Louder.", 1.0, "Volume 100."), (0.775, "Volume 100.", 0.875, "I stopped at 88. Say it again to go higher."),
+    (0.3, "Set the volume to 80 percent.", 0.4, "I stopped at 40. Say it again to go higher."), (0.3, "Volume 40.", 0.4, "Volume 40."), (0.775, "Volume 20.", 0.2, "Volume 20."),
+    (0.95, "Volume 100.", 1.0, "Volume 100."), (0.775, "Turn it down.", 0.675, "Volume 68.")])
+@pytest.mark.parametrize("dev", [LOFT, PE])
+def test_no_big_jump_on_the_receiver(fed, now, q, lvl, said, dev):
+    put, st, calls = fed
+    st[RX] = ("on", now); put()
+    got = room.run(dev, q)["text"]
+    assert calls == [(RX, "volume_set", lvl)] and got == said
+
+
+def test_the_limit_counts_from_the_real_level_not_from_the_dip(fed):
+    from omi_pipeline import duck, media
+    put, st, calls = fed
+    duck.on_wake("omi-phone", 7).join(2)
+    assert st[RX][1] == 0.12
+    r = media.execute({"cmd": "volume_set", "level": 100}, device="omi-phone")
+    assert r["data"]["volume_level"] == 0.7 and st[RX][1] == 0.7
+
+
+def test_an_unknown_level_is_left_alone_and_other_players_keep_their_steps(fed, monkeypatch):
+    from omi_pipeline import media
+    put, st, calls = fed
+    st[RX] = ("on", None); put()
+    for c in ({"cmd": "volume_up"}, {"cmd": "volume_down"}, {"cmd": "volume_set", "level": 30}):
+        r = media.execute(c, device=PE)
+        assert not r["ok"] and "can't see" in r["spoken"]
+    assert calls == []
+    put(MA, "idle"); put(SP, "idle"); put(TV, "playing", app_id="youtube")
+    assert media.execute({"cmd": "volume_set", "level": 90}, device=PE)["data"]["volume_level"] == 0.9
+
+
+def test_the_voice_agent_cannot_jump_either_but_main_and_a_move_can(fed):
+    put, st, calls = fed
+    go = lambda e, v, **k: haact.call("media_player", "volume_set", {"volume_level": v}, entities=[e], device="omi-phone", **k)  # noqa: E731
+    r = go(RX, 1.0)
+    assert not r["ok"] and "it is at 60, so at most 70" in r["error"] and calls == []
+    st[MA] = ("playing", 0.5); put()
+    assert not go(MA, "1.0")["ok"] and calls == []  # the player on it counts too
+    assert go(RX, 0.7)["ok"] and go(RX, 0.2)["ok"] and not go(SP, 1.0)["ok"]
+    assert go(RX, 0.9, agent="main")["ok"] and go(RX, 0.2)["ok"] and go(RX, 0.7125, path="fast")["ok"]
+    assert [c[2] for c in calls if c[0] == RX] == [0.7, 0.2, 0.9, 0.2, 0.7125]
+
+
+@pytest.mark.parametrize("src", ["Loft receiver", "Pixel", None])
+@pytest.mark.parametrize("dev", [LOFT, PE, "omi-phone"])
+def test_direct_spotify_has_the_same_limits(fed, src, dev):
+    """09:58:48: Spotify, played directly on the receiver, dipped to 14 % and the receiver went to 13.75 %."""
+    from omi_pipeline import media
+    put, st, calls = fed
+    st[SP] = ("playing", 0.4); put(MA, "idle"); put(SP, source=src)
+    r = media.execute({"cmd": "volume_set", "level": 100}, device=dev)
+    assert calls == [(SP, "volume_set", 0.5)] and r["spoken"] == "I stopped at 50. Say it again to go higher."
+    assert media.execute({"cmd": "volume_up"}, device=dev)["data"]["volume_level"] == 0.55
+    st[SP] = ("playing", None); put()
+    assert not media.execute({"cmd": "volume_up"}, device=dev)["ok"] and calls == []
+
+
+def agent(service, ents=(), data=None, **k):
+    return haact.call(*service.split("."), data or {}, entities=list(ents), **{"device": "omi-phone", **k})
+
+
+FULL = {"volume_level": 1.0}
+
+
+@pytest.mark.parametrize("svc,ents,data", [
+    ("media_player.volume_set", [], {"area_id": "loft", **FULL}), ("media_player.volume_set", [], {"device_id": "d", **FULL}), ("media_player.volume_set", [RX], {"area_id": "loft", "volume_level": 0.6}),
+    ("media_player.volume_set", [], {"floor_id": "f", **FULL}), ("media_player.volume_set", [], {"label_id": "l", **FULL}), ("media_player.volume_set", [], {"target": {"entity_id": RX}, **FULL}),
+    ("media_player.volume_set", ["all"], FULL), ("media_player.volume_set", [], {"entity_id": "all", **FULL}), ("media_player.volume_set", ["0123456789abcdef0123456789abcdef"], FULL), ("media_player.volume_set", [], FULL),
+    ("media_player.volume_set", ["media_player.not_there"], {"volume_level": 0.1}), ("media_player.volume_set", ["group.all_players"], {"volume_level": 0.1}), ("media_player.volume_set", ["{{ x }}"], {"volume_level": 0.1}),
+    ("media_player.volume_set", ["media_player.g1"], {"volume_level": 0.1}), ("media_player.volume_set", ["media_player.g2"], {"volume_level": 0.1}), ("media_player.volume_set", ["media_player.g3"], {"volume_level": 0.1}),
+    *[("media_player.volume_set", [RX], {"volume_level": v}) for v in ("nan", float("nan"), "inf", float("inf"), -1, 5, None, True, "loud", [0.1])], ("media_player.volume_set", [RX], {}),
+    ("media_player.volume_set", [TV, RX], FULL), ("media_player.volume_set", [SP], FULL), ("Media_Player.Volume_Set", [f"{TV}, {RX}"], FULL),
+    ("scene.apply", [], {"entities": {RX: {"state": "on", "volume_level": 1.0}}}), ("scene.apply", [], {"entities": {SP: {"state": "playing", "VOLUME_LEVEL": 1.0}}}), ("scene.create", [], {"scene_id": "x", "entities": {RX: FULL}}),
+    ("music_assistant.play_announcement", [MA], {"url": "http://x/a.mp3", "announce_volume": 100}), ("music_assistant.play_announcement", [TV], {"url": "http://x/a.mp3", "announce_volume": 5}),
+])
+def test_the_voice_agent_has_one_way_to_set_a_volume(fed, svc, ents, data):
+    put, st, calls = fed
+    put(TV, "playing"); put("media_player.g1", "off", group_members=[MA, TV]); put("media_player.g2", "on", entity_id=[RX]); put("media_player.g3", "on", mass_player_type="group")
+    r = agent(svc, ents, data)
+    assert not r["ok"] and calls == [] and (r.get("gated") or r["error"].startswith("NOT DONE"))
+
+
+def test_what_the_voice_agent_may_still_do(fed):
+    put, st, calls = fed
+    put(TV, "playing", group_members=[TV]); put(MA, "playing", group_members=[])
+    for ents, v in (([TV], 1.0), ([RX], 0.7), ([RX], 0.2), ([TV, RX], 0.25), ([SP], 0.8), ([TV], "0.3")):
+        assert agent("media_player.volume_set", ents, {"volume_level": v})["ok"], ents
+    for svc, d in (("media_player.volume_mute", {"is_volume_muted": True}), ("media_player.volume_down", {}), ("media_player.media_pause", {})):
+        assert agent(svc, [RX], d)["ok"]
+
+
+def test_a_player_is_compared_with_its_receiver(fed):
+    put, st, calls = fed
+    st[MA] = ("playing", 0.75); st[RX] = ("on", 0.35); put()
+    assert "it is at 35, so at most 45" in agent("media_player.volume_set", [MA], {"volume_level": 0.85})["error"] and calls == []
+    assert agent("media_player.volume_set", [MA], {"volume_level": 0.45})["ok"]
+    st[RX] = ("unavailable", None); put()
+    assert "unknown" in agent("media_player.volume_set", [MA], {"volume_level": 0.2})["error"] and calls == []
+
+
+def test_main_is_not_limited(fed, monkeypatch):
+    put, st, calls = fed
+    for svc, ents, d in (("media_player.volume_set", [RX], FULL), ("media_player.volume_set", [], {"area_id": "loft", **FULL}), ("music_assistant.play_announcement", [MA], {"url": "u", "announce_volume": 100})):
+        n = []
+        assert agent(svc, ents, d, agent="main", device=None, caller=lambda *a: n.append(a) or {})["ok"] and n
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_guest_mode_forgets_what_was_paused(fed, on, monkeypatch):
+    from omi_pipeline import guests, media
+    put, _, calls = fed
+    pause_and_wait(put, "idle", source=None)
+    assert media.recall()
+    guests.set_on(on, "telegram"); monkeypatch.setattr(media, "_paused", None)  # not in the file either
+    assert media.recall() is None and not media.execute({"cmd": "play"}, device=PE)["ok"] and calls == []
+
+
+def test_phone_dips_the_receiver_not_the_feed(fed, monkeypatch):
+    from omi_pipeline import duck
+    put, st, calls = fed
+    duck.on_wake("omi-phone", 1).join(2)
+    assert calls == [(RX, "volume_set", 0.12)] and duck.restore("omi-phone") and st[RX][1] == 0.6
+    put(MA, "idle"); monkeypatch.setitem(haact._states_cache, "t", 0)
+    duck.on_wake("omi-phone", 2).join(2)
+    assert calls == []
+
+
+@pytest.mark.parametrize("dev", [LOFT, "omi-phone"])
+def test_skipped_is_said_only_when_the_call_worked(fed, dev, monkeypatch):
+    import time
+    said = []
+    monkeypatch.setattr(responder, "_say", lambda d, t, s: said.append(t)); monkeypatch.setattr(responder, "_tg", lambda *a, **k: False)
+
+    def slow(ok):
+        def call(*a):
+            time.sleep(0.5)  # longer than the 0.3 s after which "Skipped." used to be said
+            assert said == []
+            if not ok:
+                raise OSError("HTTP 500")
+            return {}
+        return call
+    for ok, text in ((False, "Couldn't reach the player."), (True, "Skipped.")):
+        fed[0](); said.clear(); monkeypatch.setattr(haact, "_default_call", slow(ok))
+        responder.handle(dev, {"question": "Next track", "chunk": None, "detected_at": time.time(), "context": "", "endpoint_reason": "eou"}, None)
+        assert said == [text]
+
+
 def test_loft_controls_its_own_player_first(loft):
     from omi_pipeline import media
     st, calls = loft
     go = lambda c: media.execute({"cmd": c}, device=LOFT, room_player=MA, volume_player=RX)  # noqa: E731
     go("pause"); go("volume_up")
-    assert calls == [(MA, "media_pause", None), (RX, "volume_set", 0.7)]
+    assert calls == [(MA, "media_pause", None), (RX, "volume_set", 0.65)]
     st[MA] = ("idle", 1.0); go("pause")
     assert calls[-1] == (SP, "media_pause", None)
     st[MA] = ("paused", 1.0); go("play")

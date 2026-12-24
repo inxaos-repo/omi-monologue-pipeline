@@ -412,14 +412,21 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         return {"ok": False, "gated": True, "approval": msg}
     if not configured():
         return {"ok": False, "error": "no HA config"}
+    if path != "fast" and agent != "main":
+        from . import media
+        if why := media.agent_volume(domain, service, ents, data, device):
+            write({**base, "result": "refused: volume"})
+            return {"ok": False, "error": why}
+
     def send():
         if domain != "media_player":
             return _send(base, domain, service, data, ents, caller, src)
-        from . import duck
+        from . import duck, media
         duck.on_volume_call(ents, service, data, before=True, device=device)
         r = _send(base, domain, service, data, ents, caller, src)
         if r.get("ok"):
             duck.on_volume_call(ents, service, data, before=False)
+            media.on_call(ents, service)
         return r
 
     if door:

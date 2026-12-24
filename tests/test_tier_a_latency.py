@@ -87,12 +87,6 @@ def test_no_provisional_waits_for_result(said):
     assert [t for _, t, _ in said] == ["Volume 40."]
 
 
-def test_media_provisional():
-    assert media.provisional({"cmd": "pause"}) == "Paused."
-    assert media.provisional({"cmd": "volume_set", "level": 30}) == "Volume 30."
-    assert media.provisional({"cmd": "volume_up"}) is None
-
-
 def test_hold_skipped_on_eou_without_telegram(monkeypatch):
     monkeypatch.setenv("OMI_DICTATION_HOLD_S", "0.5")
     ledger._reset_dictation()

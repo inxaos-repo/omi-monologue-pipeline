@@ -16,7 +16,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.request
+from datetime import datetime
+from pathlib import Path
 
 PREFERRED = "media_player.spotify_damon"
 
@@ -146,10 +149,175 @@ def _ha(method: str, path: str, body: dict | None = None):
     return json.loads(raw) if raw else None
 
 
+def is_feed(state: dict | None) -> bool:
+    """Spotify that Music Assistant only uses to fetch its own music (OMI_MUSIC_FEED: the source it shows then). It is no player: pausing
+    it stops Music Assistant's queue, and its volume is not what the room hears."""
+    src = str(((state or {}).get("attributes") or {}).get("source") or "")
+    return bool(src) and src == os.environ.get("OMI_MUSIC_FEED", "Music Assistant Playback")
+
+
+def _fed(players: list[dict], cmd: str) -> tuple[bool, dict | None]:
+    """While Spotify only feeds Music Assistant: -> (decided, the Music Assistant player that is meant). It goes by what really plays,
+    not by who asked. Not decided when two of them play (or none is known): then it is as if there were no feed. A paused one is only
+    meant while nothing else plays: with the TV on, "pause" and "louder" are for the TV."""
+    if not any(is_feed(p) and p.get("state") in ("playing", "paused") for p in players):
+        return False, None
+    ma = [p for p in players if (p.get("attributes") or {}).get("app_id") == "music_assistant"]
+    on, held = ([p for p in ma if p.get("state") == st] for st in ("playing", "paused"))
+    if on:
+        return len(on) == 1, on[0]
+    others = [p for p in players if p.get("state") == "playing" and not is_feed(p)]
+    if held and others:
+        return True, max(others, key=lambda p: p.get("last_changed") or "")
+    if held and cmd == "pause":
+        return True, None  # paused already; Spotify can say "playing" a little longer
+    return len(held) == 1, held[0] if held else None
+
+
+# --- what was paused by voice. Music Assistant stops a paused player after 30 s; HA then says "idle", but "resume" still works on it.
+REMEMBER_S = 2 * 3600
+_paused: dict | None = None  # {entity, t}; also in $OMI_INTAKE_DIR/paused.json, for a restart
+
+
+def _paused_file() -> Path | None:
+    d = os.environ.get("OMI_INTAKE_DIR")
+    return Path(d) / "paused.json" if d else None
+
+
+def remember(entity: str | None) -> None:
+    global _paused
+    _paused = {"entity": entity, "t": time.time()} if entity else None
+    try:
+        if p := _paused_file():
+            if not entity:
+                p.unlink(missing_ok=True)
+                return
+            tmp = p.with_suffix(f".tmp{os.getpid()}")
+            tmp.write_text(json.dumps(_paused))
+            os.replace(tmp, p)
+    except OSError:
+        pass  # then it is only forgotten at a restart
+
+
+def recall() -> dict | None:
+    m = _paused
+    if not m:
+        try:
+            m = json.loads(p.read_text()) if (p := _paused_file()) else None
+            m = {"entity": str(m["entity"]), "t": float(m["t"])} if m else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+    return m if m and 0 <= time.time() - m["t"] < REMEMBER_S else None
+
+
+def on_call(entities: list[str], service: str) -> None:
+    """haact.call tells about every media_player call by Bob that worked."""
+    if service == "media_pause":
+        from . import haact
+        try:
+            ma = [e for e in entities if ((haact.state_of(e) or {}).get("attributes") or {}).get("app_id") == "music_assistant"]
+        except Exception:  # noqa: BLE001 - the pause itself worked
+            ma = []
+        remember(ma[0] if len(ma) == 1 else None)
+    elif service == "media_play":
+        remember(None)
+
+
+def _other(s: dict, entity: str) -> bool:
+    """A player of its own: not that one, not its feed, not a receiver that only makes it loud."""
+    eid = str(s.get("entity_id") or "")
+    silent = eid == PREFERRED and not (s.get("attributes") or {}).get("source")  # Spotify between two songs names no source
+    return eid.startswith("media_player.") and eid != entity and not is_feed(s) and not silent and eid not in _loud()[1]
+
+
+def on_state(data: dict) -> None:
+    """Something else was started: "resume" no longer means what was paused before."""
+    new, old = data.get("new_state") or {}, data.get("old_state") or {}
+    if (new.get("state") == "playing" and old.get("state") != "playing" and str(new.get("entity_id")).startswith("media_player.")
+            and (m := recall()) and _other(new, m["entity"])):
+        remember(None)
+
+
+def _since(s: dict, t: float) -> bool:
+    try:
+        return datetime.fromisoformat(str(s.get("last_changed"))).timestamp() > t
+    except ValueError:
+        return False
+
+
+def resumable(states: list[dict]) -> dict | None:
+    """The Music Assistant player paused by voice, if nothing plays now and nothing else was paused later."""
+    m = recall()
+    if not m or any(s.get("state") == "playing" and not is_feed(s) and str(s.get("entity_id")).startswith("media_player.") for s in states):
+        return None
+    if any(s.get("state") == "paused" and _other(s, m["entity"]) and _since(s, m["t"]) for s in states):
+        return None
+    return next((s for s in states if s.get("entity_id") == m["entity"] and s.get("state") in ("paused", "idle")), None)
+
+
+# --- a receiver plays through real speakers: no big jumps by voice (a misheard "volume 100")
+STEP, JUMP = 0.05, 0.10
+
+
+def _loud() -> tuple[set, set]:
+    """-> (players whose loudness a receiver makes, those receivers), from OMI_VOLUME_OF."""
+    try:
+        m = json.loads(os.environ.get("OMI_VOLUME_OF") or "{}")
+        return set(m), {str(v) for v in m.values()}
+    except (ValueError, AttributeError, TypeError):
+        return set(), set()
+
+
+def on_receiver(entity: str) -> bool:
+    """Spotify counts wherever it plays: played directly on a receiver, its volume is the receiver's (2026-12-24)."""
+    return entity == PREFERRED or any(entity in x for x in _loud())
+
+
+def _volume_keys(v) -> bool:
+    if isinstance(v, dict):
+        return any("volume" in str(k).lower() and str(k).lower() != "is_volume_muted" or _volume_keys(x) for k, x in v.items())
+    return isinstance(v, (list, tuple)) and any(map(_volume_keys, v))
+
+
+def agent_volume(domain: str, service: str, entities: list[str], data: dict, device: str | None = None) -> str | None:
+    """For the voice agent's own calls: why this one may not run, or None. The only way it can set a volume is media_player.volume_set
+    with a number, on single players named by their entity id; at most 10 % louder than now where a receiver may be behind it."""
+    if (domain, service) != ("media_player", "volume_set"):
+        return ("NOT DONE: a volume can only be set with media_player.volume_set. Leave it out of this call."
+                if domain != "siren" and _volume_keys(data) else None)
+    from . import duck, haact
+    plain = "NOT DONE: name each player by its media_player entity id (no area, device, group or 'all'), with volume_level from 0 to 1 and nothing else."
+    try:
+        want = float(data["volume_level"]) if set(data) == {"volume_level"} and not isinstance(data["volume_level"], bool) else -1
+    except (TypeError, ValueError):
+        want = -1
+    if not entities or not 0 <= want <= 1 or not all(re.fullmatch(r"media_player\.[a-z0-9_]+", e) for e in entities):  # NaN fails too
+        return plain
+    duck.release_for_volume(device)  # compare with the real level, not with the dip
+    for e in entities:
+        try:
+            st = haact.state_of(e)
+            real = haact.state_of(duck.volume_of(e)) if on_receiver(e) else None
+        except Exception:  # noqa: BLE001
+            st = real = None
+        a = (st or {}).get("attributes") or {}
+        if not st or a.get("entity_id") or a.get("mass_player_type") == "group" or set(a.get("group_members") or []) - {e}:
+            return plain
+        if on_receiver(e):
+            cur = duck.level(real)
+            if cur is None or want > cur + JUMP + 0.001:
+                top = "its level now is unknown" if cur is None else f"it is at {cur * 100:.0f}, so at most {(cur + JUMP) * 100:.0f} in one go"
+                return f"NOT DONE: too big a jump, {top}. Tell him the level it is at; go higher only when he asks again."
+    return None
+
+
 def resolve(states: list[dict], cmd: str) -> dict | None:
     """Active media_player: 'playing' first (fallback 'paused' for play/resume and also for
-    previous/stop/volume/mute); several -> spotify_damon, then most recently changed."""
+    previous/stop/volume/mute); several -> spotify_damon, then most recently changed. See _fed for Music Assistant."""
     players = [s for s in states if s.get("entity_id", "").startswith("media_player.")]
+    decided, player = _fed(players, cmd)
+    if decided:
+        return player
     order = ["playing"] + (["paused"] if cmd != "pause" else [])
     for st in order:
         cands = [p for p in players if p.get("state") == st]
@@ -163,13 +331,20 @@ def resolve(states: list[dict], cmd: str) -> dict | None:
 
 
 def plan(cmd: dict, player: dict) -> tuple[str, dict, str]:
-    """-> (service, data, spoken confirmation). Volume: 0-100 -> 0-1; up/down nudge 10 %."""
+    """-> (service, data, spoken confirmation). Volume: 0-100 -> 0-1; up/down nudge 10 %. On a receiver or Spotify: up 5 %, and never more than
+    10 % louder in one go."""
     eid = player["entity_id"]
     c = cmd["cmd"]
     if c in SERVICES:
         svc, extra = SERVICES[c]
         return svc, {"entity_id": eid, **extra}, SPOKEN[c]
     cur = (player.get("attributes") or {}).get("volume_level")
+    if on_receiver(eid):
+        cur = float(cur)
+        lvl = cmd["level"] / 100 if c == "volume_set" else cur + (STEP if c == "volume_up" else -0.1)
+        lvl, short = round(min(1.0, max(0.0, lvl), cur + JUMP), 3), lvl > cur + JUMP + 0.001
+        return "volume_set", {"entity_id": eid, "volume_level": lvl}, (
+            f"I stopped at {lvl * 100:.0f}. Say it again to go higher." if short else f"Volume {lvl * 100:.0f}.")
     if c == "volume_set":
         lvl = cmd["level"] / 100
     else:
@@ -177,16 +352,6 @@ def plan(cmd: dict, player: dict) -> tuple[str, dict, str]:
         lvl = cur + (0.1 if c == "volume_up" else -0.1)
     lvl = round(min(1.0, max(0.0, lvl)), 2)
     return "volume_set", {"entity_id": eid, "volume_level": lvl}, f"Volume {round(lvl * 100)}."
-
-
-def provisional(cmd: dict) -> str | None:
-    """Ack spoken while the HA call is still running (exact volume unknown until it resolves)."""
-    c = cmd.get("cmd")
-    if c in SPOKEN:
-        return SPOKEN[c]
-    if c == "volume_set" and cmd.get("level") is not None:
-        return f"Volume {int(cmd['level'])}."
-    return None  # up/down: the spoken level needs the player state; wait for the result
 
 
 def track(state: dict | None) -> str | None:
@@ -227,12 +392,16 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
                 player = duck.corrected(v if duck.awake(v) else player)
         else:
             own = by.get(room_player) or {}
-            player = own if own.get("state") in (("playing", "paused") if cmd["cmd"] == "play" else ("playing",)) else resolve(st, cmd["cmd"])
+            player = own if own.get("state") in (("playing", "paused") if cmd["cmd"] == "play" else ("playing",)) else (
+                cmd["cmd"] == "play" and resumable(st) or resolve(st, cmd["cmd"]))
         if not player:
             return {"ok": False, "error": "no active player", "spoken": "Nothing's playing."}
         if cmd["cmd"] == "play" and player.get("state") == "playing":  # ledger: already true -> no-op
             return {"ok": True, "already": f"{player['entity_id']} already playing", "entity": player["entity_id"],
                     "spoken": "It's already playing.", "track_before": track(player)}
+        if cmd["cmd"] in ("volume_up", "volume_down", "volume_set") and on_receiver(player["entity_id"]) and (
+                (player.get("attributes") or {}).get("volume_level") is None):
+            return {"ok": False, "error": "receiver level unknown", "entity": player["entity_id"], "spoken": "I can't see how loud it is now, so I left it."}
         svc, data, spoken = plan(cmd, player)
         from . import haact  # logged + context-attributed as bob_voice_fast
         d = {k: v for k, v in data.items() if k != "entity_id"}

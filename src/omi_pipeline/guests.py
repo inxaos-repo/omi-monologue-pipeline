@@ -36,6 +36,8 @@ def set_on(value: bool, source: str) -> bool:
     tmp = p.with_suffix(f".tmp{os.getpid()}")
     tmp.write_text(json.dumps({"on": bool(value), "at": time.time(), "source": source}))
     os.replace(tmp, p)
+    from . import media
+    media.remember(None)  # "resume" must not bring back what was paused before the guests came, or by them
     return on()
 
 

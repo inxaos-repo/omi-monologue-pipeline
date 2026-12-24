@@ -42,7 +42,7 @@ def ha(monkeypatch, tmp_path):
     duck.reset(); haact.reset()
     h = Late()
     h.file = tmp_path / "ducks.json"
-    monkeypatch.setattr(haact, "_default_call", h.call)
+    monkeypatch.setattr(haact, "_default_call", h.call); monkeypatch.setattr(haact, "state_of", h.get)
     duck._getter, duck._caller = h.get, h.call
     monkeypatch.setattr(duck, "RETRY_S", (0.05, 0.05, 0.05)); monkeypatch.setattr(duck, "RETRY_LATE_S", 0.05); monkeypatch.setattr(duck, "LOOK_S", (0.1, 0.1, 0.1))
     yield h
@@ -154,7 +154,7 @@ def test_louder_starts_from_the_real_level(ha, monkeypatch):
     dip(); time.sleep(0.35)  # HA shows the dip now, and still does right after the restore
     monkeypatch.setattr(haact, "states", lambda **k: [ha.get(SP)])
     r = media.execute({"cmd": "volume_up"}, device="omi-phone")
-    assert r["ok"] and ha.real == pytest.approx(0.79)
+    assert r["ok"] and ha.real == pytest.approx(0.74)
 
 
 def test_room_change_restores_the_old_room_first(ha, monkeypatch):
