@@ -386,8 +386,11 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         st = states() if hagate.needs_states(domain) else None
     except Exception:
         st = None
-    g = gate(domain, service, ents, st, agent=agent if path != "fast" else "voice", data=data)
-    if not g and agent != "main" and room.is_room(device):
+    from . import garage
+    door = garage.allowed(domain, service, ents, data, agent, device)
+    g = None if door else gate(domain, service, ents, st, agent=agent if path != "fast" else "voice", data=data)
+    mine = room.one_brain(device) and room.is_private(device)  # house__ha_call has its own list of domains for these
+    if not g and not door and agent != "main" and (device == "shared" or room.is_room(device) and not mine):
         g = room.ha_gate(domain, service, ents, data)
     if g:
         msg = f"APPROVAL NEEDED: {g} for {', '.join(ents) or 'no entity'}. Bob does not run this without Damon's explicit OK."
@@ -395,6 +398,25 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         return {"ok": False, "gated": True, "approval": msg}
     if not configured():
         return {"ok": False, "error": "no HA config"}
+    def send():
+        if domain != "media_player":
+            return _send(base, domain, service, data, ents, caller, src)
+        from . import duck
+        duck.on_volume_call(ents, service, data, before=True, device=device)
+        r = _send(base, domain, service, data, ents, caller, src)
+        if r.get("ok"):
+            duck.on_volume_call(ents, service, data, before=False)
+        return r
+
+    if door:
+        r = garage.move(service, ents[0], send)
+        write({**base, "result": "door: " + r["message"], "door": r.get("door")})
+        return r
+    return send()
+
+
+def _send(base: dict, domain: str, service: str, data: dict, ents: list[str], caller, src: str) -> dict:
+    path, agent, turn_id, device, session_key = (base[k] for k in ("path", "agent", "turn_id", "device", "session_key"))
     try:
         ctx = (caller or _default_call)(domain, service, data, {"entity_id": ents} if ents else None)
         c = (ctx.get("context") or {}) if isinstance(ctx, dict) else {}
@@ -740,6 +762,9 @@ def fast(cmd: dict, *, device: str | None, turn_id: str | None, transcript: str 
         st = st if st is not None else states()
     except Exception as e:
         return {"handled": False, "fallback_reason": f"states: {type(e).__name__}"}
+    from . import garage
+    if hidden := garage.doors():  # its answer must be the real door state, so only the tool that watches it may move it
+        st = [s for s in st if s.get("entity_id") not in hidden]
     st = annotate(st)
     if cmd.get("targets"):
         return _fast_multi(cmd, device=device, turn_id=turn_id, transcript=transcript, caller=caller, st=st,

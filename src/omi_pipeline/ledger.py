@@ -132,7 +132,15 @@ def _shared(now: float, horizon: float) -> list[dict]:
     return rows + [r for r in _recent if r["event_id"] not in seen and now - r["ts"] <= horizon]
 
 
-def admit(source: str, device: str | None, text: str, *, key: str | None = None, ts: float | None = None,
+_admitting = threading.Lock()  # two speakers can hear one sentence in the same moment: look and write in one go
+
+
+def admit(*a, **kw) -> dict:
+    with _admitting:
+        return _admit(*a, **kw)
+
+
+def _admit(source: str, device: str | None, text: str, *, key: str | None = None, ts: float | None = None,
           intent: str | None = None, turn_id: str | None = None) -> dict:
     now = ts or time.time()
     ev = {"event_id": uuid.uuid4().hex[:16], "ts": now, "source": source, "device": device,

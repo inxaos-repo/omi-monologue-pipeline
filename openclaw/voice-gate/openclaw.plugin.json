@@ -1,0 +1,18 @@
+{
+  "id": "voice-gate",
+  "name": "Voice gate",
+  "description": "Limits what a spoken request can do without Damon's OK in Telegram.",
+  "activation": {"onStartup": true},
+  "configSchema": {
+    "type": "object", "additionalProperties": false,
+    "properties": {
+      "laneAgents": {"type": "array", "items": {"type": "string"}, "default": ["voice", "voice-room"]},
+      "sharedAgents": {"type": "array", "items": {"type": "string"}, "default": ["voice-room"]},
+      "jobAgents": {"type": "array", "items": {"type": "string"}, "default": ["voice-job"]},
+      "freeServers": {"type": "array", "items": {"type": "string"}, "default": ["omi", "monitor"]},
+      "noShell": {"type": "boolean", "default": false},
+      "shellHost": {"type": "string", "enum": ["", "node"], "default": ""},
+      "scratch": {"type": "string", "default": "/tmp/voice-job/"}
+    }
+  }
+}

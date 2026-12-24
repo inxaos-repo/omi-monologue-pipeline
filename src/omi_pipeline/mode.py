@@ -277,7 +277,9 @@ def _fuzzy(core: str) -> str | None:
 
 def handle_command(text: str, source: str, device: str | None = None) -> dict | None:
     """Apply a parsed command. Confirmation goes to Telegram only (never spoken). None = not a command."""
-    from . import surfaces
+    from . import guests, surfaces
+    if g := guests.handle_command(text, source):
+        return g
     try:
         sc = surfaces.handle_command(text, source)
     except ValueError as e:

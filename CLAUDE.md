@@ -23,6 +23,10 @@ Turns the owner's **solo monologues** (recorded on the Omi pendant or phone) int
 - `src/omi_pipeline/retention.py` — 7-day raw-audio retention (`purge`, `Periodic` hourly).
 - `src/omi_pipeline/ingest.py` — stdlib HTTP ingest server.
 - `mcp/omi-speak-mcp` — the `omi` stdio MCP server Bob's agents use (speak, ask, mode, HA, music, `wallach_show`). Runs on the gateway host as `~/.local/bin/omi-speak-mcp`; copy it there after a merge. Addresses come from `~/.config/omi/mcp.json`, never from this repo.
+- `mcp/bob-actions-mcp` — named, credentialed actions (apps, logs, restart, file search), so a spoken job's shell needs no credentials.
+- `mcp/bob-calendar-mcp` — Damon's own calendar (Exchange): read, add, move, rename. Cannot invite, delete or reach another calendar.
+- `mcp/bob-voice-ok` — one tap in Telegram for a spoken request no tool may do; main Bob carries it out and the result is spoken.
+- `openclaw/voice-gate/` — OpenClaw plugin: what a spoken request may do without a tap in Telegram. `node --test` there.
 - `tests/` — pytest for pure code (core, protocol, watcher, ingest); no network/BLE.
 
 Key flags:

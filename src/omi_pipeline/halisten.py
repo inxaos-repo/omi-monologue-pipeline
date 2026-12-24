@@ -18,7 +18,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from . import haact, hawire, ledger
+from . import haact, hawire, ledger, room
 
 IGNORE_DOMAINS = {"system_log", "logbook", "persistent_notification", "recorder", "frontend", "browser_mod"}
 _status = {"connected": False, "events": 0, "logged": 0, "errors": 0, "last_error": None, "token_user": None}
@@ -34,6 +34,14 @@ def enabled() -> bool:
 
 def status() -> dict:
     return dict(_status)
+
+
+def on_state(data: dict) -> None:
+    for f in (haact.apply_state_event, room.on_satellite):
+        try:
+            f(data)
+        except Exception as e:  # noqa: BLE001 - never stop listening
+            log(f"{f.__name__}: {type(e).__name__}: {e}")
 
 
 class Classifier:
@@ -118,10 +126,7 @@ def _session(cl: Classifier) -> None:
             _status["events"] += 1
             ev = m.get("event") or {}
             if ev.get("event_type") == "state_changed":
-                try:
-                    haact.apply_state_event(ev.get("data") or {})
-                except Exception:
-                    pass
+                on_state(ev.get("data") or {})
             rec = cl.on_event(ev)
             if rec and rec.get("context_id") and not ledger.admit(
                     "ha-event", rec.get("device"), f"{rec.get('domain')}.{rec.get('service')}",

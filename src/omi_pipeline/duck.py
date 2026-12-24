@@ -3,20 +3,41 @@
 on_wake() fires on the first wake-turn chunk the server sees: it never blocks (background thread),
 uses only the cached HA states (or one single-entity GET of the preferred player; never a full
 /api/states fetch), lowers volume to OMI_DUCK_RATIO (0.2) x current and remembers the original.
-on_turn_end() (turn closed: played / timeout) or the OMI_DUCK_MAX_S (20 s) timer restores it.
-Restore sets volume_level only (never play/resume), and skips when the level moved away from the
-ducked value (someone/the command changed it). release_for_volume(): a volume command in this turn
-restores synchronously first, then the command runs on the real level and no restore follows.
+
+There is one dip per player, held by every device that is talking; the last one to finish restores it. Restored on every end
+of a turn: played, timed out, failed, or over without speech. OMI_DUCK_MAX_S (20 s, 60 s in all) is the net under that. A
+restore that fails is tried again, and dips are kept in $OMI_INTAKE_DIR/ducks.json so a restart doesn't leave the music low.
+
+HA is slow to show a new volume (Spotify: seconds), so its reading is not trusted blindly: a state older than Bob's own last
+volume command, or one that still shows the level from before it, says nothing. Only a level that is neither the dip nor the
+original means that someone else changed it, and then it is left alone. The volume never goes above the level before the dip.
+
+A player whose loudness is set elsewhere (a receiver behind a Music Assistant player) is named in OMI_VOLUME_OF:
+{"media_player.<plays>": "media_player.<has the volume>"}.
+
+A volume, source or room change in a turn restores first and then runs (haact.call -> release_for_volume), so it starts from
+the real level and nothing undoes it afterwards.
 """
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
+from datetime import datetime
+from pathlib import Path
 
-_lock = threading.Lock()
-_ducks: dict[str, dict] = {}        # device -> {entity, orig, level, wake_ms, t, timer}
+NEAR = 0.03                         # HA rounds, and a group reports an average
+RETRY_S = (2, 5, 15, 30, 60)
+OWNS_VOLUME = {"volume_set", "volume_up", "volume_down", "volume_mute", "select_source", "join", "unjoin"}
+
+_lock = threading.RLock()           # the tables below
+_io = threading.RLock()             # one volume change at a time, so a restore can't overtake its dip
+_dips: dict[str, dict] = {}         # entity -> {entity, orig, level, holders, t, timer}
+_owed: dict[str, dict] = {}         # entity -> dip whose restore has not worked yet
+_known: dict[str, dict] = {}        # entity -> {level, prev, at}: Bob's last volume command
 _seen: dict[str, int] = {}          # device -> last wake_ms handled (one duck per wake)
+_own = threading.local()            # .on while duck itself calls HA
 _caller = None                      # tests: haact caller override
 _getter = None                      # tests: entity state getter override
 
@@ -25,24 +46,22 @@ def enabled() -> bool:
     return os.environ.get("OMI_DUCK", "1") not in ("0", "false", "no", "off")
 
 
+def _env(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
 def _ratio() -> float:
-    try:
-        return min(1.0, max(0.0, float(os.environ.get("OMI_DUCK_RATIO", "0.2"))))
-    except ValueError:
-        return 0.2
-
-
-def _max_s() -> float:
-    try:
-        return float(os.environ.get("OMI_DUCK_MAX_S", "20"))
-    except ValueError:
-        return 20.0
+    return min(1.0, max(0.0, _env("OMI_DUCK_RATIO", 0.2)))
 
 
 def _log(m: str) -> None:
     print(f"[duck] {m}", flush=True)
 
 
+# --- what the volume really is ------------------------------------------------------------------
 def _get(entity: str) -> dict | None:
     if _getter:
         return _getter(entity)
@@ -53,28 +72,134 @@ def _get(entity: str) -> dict | None:
         return None
 
 
-def _playing() -> dict | None:
-    """Playing media_player from the cached states (any age <= 10 min) or one entity GET."""
+def _reported(state: dict | None) -> float | None:
+    v = ((state or {}).get("attributes") or {}).get("volume_level")
+    return float(v) if isinstance(v, (int, float)) else None
+
+
+def level(state: dict | None) -> float | None:
+    """The player's volume: what HA shows, unless that is older than Bob's own last volume command."""
+    v = _reported(state)
+    with _lock:
+        k = _known.get((state or {}).get("entity_id") or "")
+    if v is None or not k or time.time() - k["at"] > 120:
+        return v
+    try:
+        updated = datetime.fromisoformat(str(state.get("last_updated"))).timestamp()
+    except ValueError:
+        updated = None
+    old = updated is not None and updated < k["at"]
+    lagging = k["prev"] is not None and abs(v - k["prev"]) <= 0.015 and time.time() - k["at"] < 15
+    return k["level"] if old or lagging else v
+
+
+def corrected(state: dict) -> dict:
+    """The same state with the real volume, for 'louder' and 'quieter'."""
+    v = level(state)
+    return state if v is None else {**state, "attributes": {**(state.get("attributes") or {}), "volume_level": v}}
+
+
+def on_volume_call(entities: list[str], service: str, data: dict, before: bool, device: str | None = None) -> None:
+    """haact.call tells about every media_player call by Bob, before and after it ran."""
+    if before:
+        if service in OWNS_VOLUME and not getattr(_own, "on", False):
+            release_for_volume(device)
+        return
+    v = data.get("volume_level")
+    if service != "volume_set" or not isinstance(v, (int, float)):
+        return
+    for e in entities:
+        with _lock:
+            _known[e] = {"level": float(v), "prev": (_known.get(e) or {}).get("level"), "at": time.time()}
+
+
+def volume_of(entity: str) -> str:
+    """The entity that really sets this player's loudness."""
+    try:
+        return str(json.loads(os.environ.get("OMI_VOLUME_OF") or "{}").get(entity) or entity)
+    except (ValueError, AttributeError):
+        return entity
+
+
+def awake(state: dict | None) -> bool:
+    return bool(state) and state.get("state") not in ("off", "standby", "unavailable", "unknown", None)
+
+
+def _playing(player: str | None = None) -> dict | None:
+    """What to turn down: `player` (a room's own) while it is on, else the playing media_player from the cached states
+    (any age <= 10 min) or one entity GET."""
     from . import haact, media
+    if player:
+        s = _get(volume_of(player))
+        return s if awake(s) else None
     st = haact._states_cache.get("states") or []
     if st and time.time() - haact._states_cache.get("t", 0) < 600:
         p = media.resolve(st, "pause")  # 'pause' -> playing players only
         if p:
+            if (v := volume_of(p["entity_id"])) != p["entity_id"]:
+                s = _get(v)
+                return s if awake(s) else None
             fresh = _get(p["entity_id"])  # confirm + current volume (single entity, cheap)
             return fresh if fresh and fresh.get("state") == "playing" else None
     s = _get(media.PREFERRED)
     return s if s and s.get("state") == "playing" else None
 
 
-def _set(entity: str, level: float, device: str | None, why: str) -> bool:
+def _set(entity: str, lvl: float, device: str | None, why: str) -> bool:
     from . import haact
-    r = haact.call("media_player", "volume_set", {"volume_level": level}, entities=[entity], path="fast",
-                   device=device, transcript=f"[duck {why}]", caller=_caller)
-    return bool(r.get("ok"))
+    _own.on = True
+    try:
+        r = haact.call("media_player", "volume_set", {"volume_level": lvl}, entities=[entity], path="fast",
+                       device=device, transcript=f"[duck {why}]", caller=_caller)
+        return bool(r.get("ok"))
+    except Exception:
+        return False
+    finally:
+        _own.on = False
 
 
-def on_wake(device: str | None, wake_ms) -> threading.Thread | None:
-    """Fire-and-forget duck for a new wake turn. Returns the thread (tests) or None."""
+# --- dips that must survive a restart -----------------------------------------------------------
+def _file() -> Path | None:
+    d = os.environ.get("OMI_INTAKE_DIR")
+    return Path(d) / "ducks.json" if d else None
+
+
+def _save() -> None:  # under _lock
+    p = _file()
+    if not p:
+        return
+    try:
+        o = {e: {k: d[k] for k in ("orig", "level", "t")} for e, d in {**_owed, **_dips}.items()}
+        if not o:
+            p.unlink(missing_ok=True)
+            return
+        tmp = p.with_suffix(f".tmp{os.getpid()}")
+        tmp.write_text(json.dumps(o))
+        os.replace(tmp, p)
+    except OSError as e:
+        _log(f"not saved: {e}")
+
+
+def recover() -> int:
+    """At start: undo what the last process left low."""
+    p = _file()
+    try:
+        old = json.loads(p.read_text()) if p else {}
+    except (OSError, ValueError):
+        return 0
+    n = 0
+    for e, d in old.items():
+        if isinstance(d, dict) and time.time() - float(d.get("t", 0)) < 1800:
+            n += 1
+            _undo({"entity": e, "orig": float(d["orig"]), "level": float(d["level"]), "t": d["t"]}, None, "restart")
+    with _lock:
+        _save()
+    return n
+
+
+# --- dip and restore ----------------------------------------------------------------------------
+def on_wake(device: str | None, wake_ms, player: str | None = None) -> threading.Thread | None:
+    """Fire-and-forget duck for a new wake turn; `player` = the room's own. Returns the thread (tests) or None."""
     if not enabled() or not device or not wake_ms:
         return None
     from . import haact
@@ -84,96 +209,135 @@ def on_wake(device: str | None, wake_ms) -> threading.Thread | None:
         if _seen.get(device) == wake_ms:
             return None
         _seen[device] = wake_ms
-    th = threading.Thread(target=_duck, args=(device, wake_ms), daemon=True, name="duck")
+    th = threading.Thread(target=_duck, args=(device, wake_ms, player), daemon=True, name="duck")
     th.start()
     return th
 
 
-def _duck(device: str, wake_ms) -> None:
+def _join(device: str, entity: str | None = None) -> bool:
+    with _lock:
+        d = _dips.get(entity) if entity else next((d for d in _dips.values() if device in d["holders"]), None)
+        if not d:
+            return False
+        d["holders"].add(device)
+        _arm(d)
+        return True
+
+
+def _duck(device: str, wake_ms, player: str | None = None) -> None:
     try:
-        with _lock:
-            if device in _ducks:  # still ducked from a previous turn: keep its original
-                d = _ducks[device]
-                d["wake_ms"] = wake_ms
-                _arm(device, d)
-                return
-        p = _playing()
+        if _join(device):  # still ducked from a previous turn: keep its original
+            return
+        p = _playing(player)
         if not p:
             return
-        vol = (p.get("attributes") or {}).get("volume_level")
-        if vol is None or float(vol) <= 0.05:
-            return
-        orig = float(vol)
-        lvl = round(orig * _ratio(), 2)
-        if not _set(p["entity_id"], lvl, device, "down"):
-            return
-        with _lock:
-            d = {"entity": p["entity_id"], "orig": orig, "level": lvl, "wake_ms": wake_ms, "t": time.time()}
-            _ducks[device] = d
-            _arm(device, d)
-        _log(f"{device}: {p['entity_id']} {orig:.2f} -> {lvl:.2f}")
+        entity = p["entity_id"]
+        with _io:
+            if _join(device, entity):
+                return
+            with _lock:
+                owed = _owed.pop(entity, None)
+                orig = owed["orig"] if owed else level(p)
+                if orig is None or orig <= 0.05:
+                    return
+                lvl = round(orig * _ratio(), 2)
+                # known before it happens: a turn that ends right now still finds it, and so does a restart
+                d = _dips[entity] = {"entity": entity, "orig": orig, "level": lvl, "holders": {device}, "t": time.time(), "timer": None}
+                _arm(d)
+                _save()
+                _known.setdefault(entity, {"level": orig, "prev": None, "at": 0.0})["level"] = orig
+            ok = _set(entity, lvl, device, "down")
+        _log(f"{device}: {entity} {orig:.2f} -> {lvl:.2f}" + ("" if ok else " failed"))
+        if not ok:  # it may still have arrived
+            _finish(entity, device, "dip failed")
     except Exception as e:
         _log(f"duck failed: {type(e).__name__}: {e}")
 
 
-def _arm(device: str, d: dict) -> None:  # under _lock
+def _arm(d: dict) -> None:  # under _lock
     if d.get("timer"):
         d["timer"].cancel()
-    t = threading.Timer(_max_s(), restore, args=(device, "timeout"))
+    left = min(_env("OMI_DUCK_MAX_S", 20.0), d["t"] + 60 - time.time())
+    d["timer"] = _later(left, _finish, d["entity"], None, "timeout")
+
+
+def _later(s: float, fn, *a) -> threading.Timer:
+    t = threading.Timer(max(0.05, s), fn, args=a)
     t.daemon = True
-    d["timer"] = t
     t.start()
+    return t
 
 
 def ducked(device: str) -> dict | None:
     with _lock:
-        d = _ducks.get(device)
-        return dict(d) if d else None
+        return next(({k: v for k, v in d.items() if k != "timer"} for d in _dips.values() if device in d["holders"]), None)
 
 
 def on_turn_end(device: str | None) -> None:
-    """Turn closed: restore in the background (never blocks the caller; may hold turns._lock)."""
-    if not device:
-        return
-    with _lock:
-        if device not in _ducks:
-            return
-    threading.Thread(target=restore, args=(device, "turn_end"), daemon=True, name="unduck").start()
+    """Turn over: restore in the background (never blocks the caller; may hold turns._lock)."""
+    if device and ducked(device):
+        threading.Thread(target=restore, args=(device, "turn_end"), daemon=True, name="unduck").start()
 
 
 def restore(device: str, why: str = "turn_end") -> bool:
+    """This device is done. True if the volume was put back."""
     with _lock:
-        d = _ducks.pop(device, None)
+        d = next((d for d in _dips.values() if device in d["holders"]), None)
+        if not d:
+            return False
+        d["holders"].discard(device)
+        if d["holders"]:
+            return False  # someone else is still talking
+    return _finish(d["entity"], device, why)
+
+
+def _finish(entity: str, device: str | None, why: str) -> bool:
+    with _lock:
+        d = _dips.pop(entity, None)
         if d and d.get("timer"):
             d["timer"].cancel()
-    if not d:
-        return False
-    try:
-        cur = _get(d["entity"])
-        lvl = ((cur or {}).get("attributes") or {}).get("volume_level")
-        if lvl is not None and abs(float(lvl) - d["level"]) > 0.015:
-            _log(f"{device}: {d['entity']} volume moved to {lvl} ({why}); not restoring")
-            return False
-        ok = _set(d["entity"], d["orig"], device, "restore")  # volume only: never resumes a paused player
-        _log(f"{device}: {d['entity']} restore {d['orig']:.2f} ({why}) ok={ok}")
-        return ok
-    except Exception as e:
-        _log(f"restore failed: {type(e).__name__}: {e}")
-        return False
+        if d:
+            _owed[entity] = d  # until it worked
+    return _undo(d, device, why) if d else False
 
 
-def release_for_volume(device: str | None) -> None:
-    """A volume command is about to run: put the real level back now (sync) so it nudges from that."""
-    if device:
-        restore(device, "volume_cmd")
+def _undo(d: dict, device: str | None, why: str, n: int = 0) -> bool:
+    e = d["entity"]
+    with _io:
+        with _lock:
+            if n and _owed.get(e) is not d:
+                return False  # a new dip or a volume command took over
+            _owed[e] = d
+        now = level(_get(e))
+        moved = now is not None and abs(now - d["level"]) > NEAR and abs(now - d["orig"]) > NEAR
+        ok = not moved and _set(e, d["orig"], device, "restore")  # volume only: never resumes a paused player
+        with _lock:
+            if moved or ok or n >= len(RETRY_S):
+                _owed.pop(e, None)
+            else:
+                _later(RETRY_S[n], _undo, d, device, why, n + 1)
+            _save()
+    _log(f"{device}: {e} volume moved to {now} ({why}); not restoring" if moved else f"{device}: {e} restore {d['orig']:.2f} ({why}) ok={ok}")
+    return ok
+
+
+def release_for_volume(device: str | None = None) -> None:
+    """A volume, source or room command is about to run: put the real level back now (sync), and never again after it."""
+    with _lock:
+        entities = list(_dips)
+    for e in entities:
+        _finish(e, device, "volume_cmd")
+    with _lock:
+        _owed.clear()
+        _save()
 
 
 def reset() -> None:  # tests
     global _caller, _getter
     with _lock:
-        for d in _ducks.values():
+        for d in _dips.values():
             if d.get("timer"):
                 d["timer"].cancel()
-        _ducks.clear()
-        _seen.clear()
+        for t in (_dips, _owed, _known, _seen):
+            t.clear()
     _caller = _getter = None

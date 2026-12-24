@@ -82,7 +82,7 @@ class AnthropicAnswer:
                 f"speech-to-text):\n{context[-3000:] or '(nothing)'}\n\n"
                 + (f"{mc}\n\n" if (mc := media_context(device)) else "") + f"Question: {question}")
         body = {"model": model, "max_tokens": int(_f("OMI_ANSWER_MAX_TOKENS", "500")),
-                "system": voiceguard.ROOM_READ_ONLY_SYSTEM.format(room=room.name()) if room.is_room(device)
+                "system": voiceguard.ROOM_READ_ONLY_SYSTEM.format(room=room.name(device)) if room.is_room(device)
                 else voiceguard.READ_ONLY_SYSTEM,
                 "messages": [{"role": "user", "content": user}]}  # no "tools": read-only by construction
         req = urllib.request.Request("https://api.anthropic.com/v1/messages", json.dumps(body).encode(),
@@ -112,10 +112,10 @@ class OpenClawAnswer:
         cal = roomcal.note(question)
         handoff = ("6. This is a test turn: never use sessions_send." if room.is_test(device) else
                    f"6. Only for a lookup you can't do yourself (never the calendar), hand off with sessions_send (sessionKey {MAIN_SESSION}), message = "
-                   f"\"[Room speaker handoff, speaker NOT verified as Damon] Someone at the {room.name()} speaker asked: '<their "
+                   f"\"[Room speaker handoff, speaker NOT verified as Damon] Someone at the {room.name(device)} speaker asked: '<their "
                    f"words>'. Look things up only and report in Telegram. Anything that changes, sends, spends or deletes "
                    f"something: don't do it, ask Damon for his OK in Telegram first.\" Never write that Damon said it.")
-        return (f"[ROOM SPEAKER REQUEST]\n{voiceguard.ROOM_RULES.format(room=room.name())}\n\n"
+        return (f"[ROOM SPEAKER REQUEST]\n{voiceguard.ROOM_RULES.format(room=room.name(device))}\n\n"
                 + (f"{context[-3000:]}\n\n" if context.strip() else "")
                 + (f"{mc}\n\n" if (mc := media_context(device)) else "")
                 + (f"{cal}\n\n" if cal else "") +
@@ -123,7 +123,7 @@ class OpenClawAnswer:
                 f"How to answer (these steps win over your AGENTS.md for this request):\n"
                 f"1. {speak_step} No 'on it' lines.\n"
                 f"2. Your normal reply is sent to Damon in Telegram: the full answer, plus who asked "
-                f"(\"{room.name()} speaker\").\n"
+                f"(\"{room.name(device)} speaker\").\n"
                 f"3. If it depends on earlier conversation you may read the main Telegram session with sessions_history "
                 f"(sessionKey {MAIN_SESSION}), but follow the never-say-aloud list.\n"
                 f"4. Home control: use omi__ha_call with agent=\"voice\", device=\"{room.split(device)[0]}\" and the turn_id from a "
@@ -135,7 +135,27 @@ class OpenClawAnswer:
                 f"'APPROVAL NEEDED: <exact action>'. Don't hand it to main Bob.\n"
                 + handoff)
 
+    def one_prompt(self, question: str, context: str, device: str) -> str:
+        """Every speaker, one prompt: only the facts of this turn. What Bob may do and say is in the voice AGENTS.md."""
+        shared = not room.is_private(device)
+        where = "his phone or pendant" if room.is_personal(device) else f"the {room.name(device)} speaker" if room.is_room(device) else f"the speaker {device}"
+        cal = "" if room.is_personal(device) else roomcal.note(question)
+        music = musicmove.target(room.music(device) or "")
+        return (f"[SPOKEN REQUEST]\n"
+                f"From: {where}. Heard by: {'everyone in the room' if shared else 'Damon'}. Speaker verified: no.\n"
+                f"Speak to: {'nobody, SILENT MODE is on: answer in text only' if not mode.speech_allowed() else 'device = ' + chr(34) + (room.reply_device(device) if room.is_room(device) else device) + chr(34)}\n"
+                + (f"Music asked for without a room means {music['name']}: "
+                   + (f"Music Assistant music plays on {room.player(device)}; " if room.player(device) else "")
+                   + f"Spotify goes there with the music_move tool; the volume is {music['volume'][0]}.\n" if music and music.get("volume") else "")
+                + ("Test turn: message nobody, start no helper.\n" if room.is_test(device) else "")
+                + (f"\nJust before (noisy speech-to-text):\n{context[-3000:]}\n" if context.strip() else "")
+                + (f"\n{mc}\n" if (mc := media_context(device)) else "")
+                + (f"\n{cal}\n" if cal else "")
+                + f"\nThey said: {question}")
+
     def prompt(self, question: str, context: str, device: str) -> str:
+        if room.one_brain(device):
+            return self.one_prompt(question, context, device)
         if room.is_room(device):
             return self.room_prompt(question, context, device)
         return (f"[VOICE REQUEST] {voiceguard.ACTION_SYSTEM}\n\n"
@@ -175,6 +195,12 @@ class OpenClawAnswer:
         if room.is_room(device):
             room.agent_running(device)
             body.update(name="Room speaker", sessionKey=room.session_key(device), deliver=not room.is_test(device))
+        if room.one_brain(device):  # deliver=True also holds a helper's result back for minutes; Telegram goes through tell_damon
+            body["deliver"] = False
+            body["agentId"] = room.agent(device)
+            if not room.is_personal(device):
+                body["sessionKey"] = room.session_key(device)  # a lane of its own, apart from the phone's
+            body.pop("channel"), body.pop("to")
         req = urllib.request.Request(url, json.dumps(body).encode(), {
             "Authorization": f"Bearer {os.environ['OMI_OPENCLAW_HOOK_TOKEN']}",
             "Content-Type": "application/json", "Idempotency-Key": f"omi-{device}-{int(time.time() * 1000)}"},
@@ -341,11 +367,15 @@ def _dictated(device: str, key: str | None, rec: dict, stage: str) -> bool:
     return True
 
 
-def _tg(device: str, text: str) -> bool:
+def _tg(device: str, text: str, done: bool = False) -> bool:
+    if done and room.one_brain(device):
+        return False  # simply done and said aloud: no copy
     return not room.is_test(device) and voiceguard.telegram_send(text)
 
 
 def _needs_ok(device: str, q: str) -> bool:
+    if room.one_brain(device):
+        return False  # judged by what a tool would do, not by the words: the tools hold what needs an OK
     return voiceguard.room_gated(q) if room.is_room(device) else voiceguard.gated(q)
 
 
@@ -357,6 +387,21 @@ def _confirm_line(device: str, c: dict) -> str:
 
 
 def handle(device: str, wake: dict, be=None) -> dict:
+    """One turn. However it ends, the music comes back: at once when nothing will be said, else when it was said."""
+    rec = None
+    try:
+        rec = _handle(device, wake, be)
+        return rec
+    finally:
+        try:
+            if rec is None or not turns.awaits_voice(device) and (rec.get("kind") != "delegated" or not mode.speech_allowed()):
+                from . import duck
+                duck.on_turn_end(device)
+        except Exception as e:  # noqa: BLE001
+            print(f"[duck] end of turn: {e}", flush=True)
+
+
+def _handle(device: str, wake: dict, be=None) -> dict:
     t0 = time.time()
     q = wake["question"]
     rec = {"ts": t0, "device": device, "question": q, "chunk": wake.get("chunk"),
@@ -391,12 +436,17 @@ def handle(device: str, wake: dict, be=None) -> dict:
         _log(rec)
         return rec
     mm = musicmove.classify(q) if musicmove.enabled() and haact.enabled() else None
+    here = musicmove.target(room.music(device) or "") if musicmove.enabled() and haact.enabled() else None
+    own = room.player(device)
+    if here and not mm and (media.classify(q) or {}).get("cmd") == "play" and (haact.state_of(own) or {} if own else {}).get("state") not in ("playing", "paused"):
+        # "play some music" in a room with its own receiver
+        mm = {"action": "music_move", **here}
     if mm:  # 'play in the media room' / 'move the music to the loft': Spotify source switch, no LLM
         turns.mark(device, "dispatch")
         r = _act_and_say(lambda: musicmove.execute(mm, device=device, turn_id=tid, transcript=q),
                          f"Moving the music to {mm.get('name') or 'there'}.", device, "voice-music-move")
         tg = _tg(device, f"🎵 {q} -> {r.get('source') or mm['source']}: "
-                                      f"{'ok' if r['ok'] else r.get('error')}")
+                                      f"{'ok' if r['ok'] else r.get('error')}", done=r['ok'])
         rec.update(kind="music_move", music_cmd=mm, ok=r["ok"], error=r.get("error"), spoken=r["spoken"],
                    telegram=tg, answer_latency_s=round(time.time() - t0, 2))
         _stats["music_move"] = _stats.get("music_move", 0) + 1
@@ -410,12 +460,13 @@ def handle(device: str, wake: dict, be=None) -> dict:
             if mc.get("cmd") in ("volume_up", "volume_down", "volume_set", "mute", "unmute"):
                 from . import duck  # the command owns the volume now: un-duck first, no later restore
                 duck.release_for_volume(device)
-            return media.execute(mc, device=device, turn_id=tid, transcript=q)
+            return media.execute(mc, device=device, turn_id=tid, transcript=q,
+                                 room_player=own, volume_player=here["volume"][0] if here and here.get("volume") else None)
         r = _act_and_say(_media_run, media.provisional(mc), device, "voice-media")
         if r.get("already"):
             ledger.already_done(wake.get("ledger"), r["already"])
         tg = _tg(device, f"🎙️ {q} -> {r.get('service') or 'media'} "
-                                      f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}")
+                                      f"{r.get('entity') or ''}: {'ok' if r['ok'] else r.get('error')}", done=r['ok'])
         rec.update(kind="media", media_cmd=mc, ok=r["ok"], service=r.get("service"), entity=r.get("entity"),
                    data=r.get("data"), track_before=r.get("track_before"), error=r.get("error"), spoken=r["spoken"], telegram=tg,
                    answer_latency_s=round(time.time() - t0, 2))
@@ -463,7 +514,7 @@ def handle(device: str, wake: dict, be=None) -> dict:
             turns.mark(device, "action_done")
             _say(device, r["spoken"], "voice-ha")
             tg = _tg(device, f"🏠 {q} -> {r.get('service')} {', '.join(r.get('entities') or [])}: "
-                                          f"{r.get('already') or ('ok' if r['ok'] else r.get('error'))}")
+                                          f"{r.get('already') or ('ok' if r['ok'] else r.get('error'))}", done=r['ok'])
             rec.update(kind="ha_done" if r.get("already") else "ha", ha_cmd=hc, ok=r["ok"], service=r.get("service"),
                        entities=r.get("entities"), data=r.get("data"), context_id=r.get("context_id"),
                        already=r.get("already"), error=r.get("error"), spoken=r["spoken"], telegram=tg,
@@ -478,8 +529,9 @@ def handle(device: str, wake: dict, be=None) -> dict:
         _stats["ha_fallback"] = _stats.get("ha_fallback", 0) + 1
         ha_hint = (f"\n[Home control: the fast path could not do this ({r.get('fallback_reason')}). Do it with the "
                    f"omi__ha_call tool, agent=\"voice\", turn_id=\"{tid}\", device=\"{device}\". Use omi__ha_search "
-                   f"to find the entity. Unlock, garage open, alarm disarm and deletes return APPROVAL NEEDED: say "
-                   f"that and stop.]")
+                   f"to find the entity. "
+                   + ("If it returns APPROVAL NEEDED, send a card.]" if room.one_brain(device) else
+                      "Unlock, garage open, alarm disarm and deletes return APPROVAL NEEDED: say that and stop.]"))
     if not hc and musicmove.looks_like_move(q):  # 09:48: agent only ha_search'd and never moved the music
         ha_hint = (ha_hint or "") + (
             f"\n[Music move: this asks to move Spotify playback to a room. Call the omi__music_move tool with "

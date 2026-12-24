@@ -162,3 +162,19 @@ def test_after_reading_the_failure_it_may_speak(show):
     show.st["fail"] = (400, {"problem": "no"})
     session(show, K2, 0.5, ("speak", {"text": "That did not work.", "device": "voice-pe-test"}))
     assert show.st["said"] == ["That did not work."]
+
+
+def test_voice_server_forces_the_caller_and_the_domains(show):
+    import os
+    def run(voice, name, args):
+        m = {"jsonrpc": "2.0", "id": 1, "method": "tools/call" if name else "tools/list", "params": {"name": name, "arguments": args}}
+        r = subprocess.run([sys.executable, str(SCRIPT)], input=json.dumps(m) + "\n", capture_output=True, text=True, timeout=20,
+                           env={"OMI_MCP_CONFIG": str(show.env / "c.json"), "OMI_INGEST_TOKEN_FILE": str(show.env / "tok"), **({"OMI_MCP_VOICE": "1"} if voice else {})})
+        return json.loads(r.stdout)["result"]
+    assert "ask" not in [t["name"] for t in run(True, None, {})["tools"]] and "ask" in [t["name"] for t in run(False, None, {})["tools"]]
+    run(True, "ha_call", {"domain": "homeassistant", "service": "restart", "agent": "main", "session_key": "agent:main:main"})
+    assert show.st["calls"][-1][1] == {"domain": "homeassistant", "service": "restart", "agent": "voice"}
+    n = len(show.st["calls"])
+    for d in ("notify", "shell_command", "rest_command", "mqtt", "automation", "hassio", "", "Notify "):
+        assert run(True, "ha_call", {"domain": d, "service": "x", "agent": "main"})["isError"]
+    assert run(True, "ask", {"text": "x"})["isError"] and len(show.st["calls"]) == n

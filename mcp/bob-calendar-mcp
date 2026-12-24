@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""bob-calendar: Damon's own calendar as named tools (stdio MCP, no deps). Read, add, move, rename.
+
+Talks to the Exchange mailbox that ews-radicale-bridge reads, default calendar folder only. It cannot invite anyone, delete,
+or reach another calendar: there is no parameter for it, and every write says SendToNone. Meetings with other people, repeating
+events and events marked as work answer APPROVAL NEEDED and stay as they are.
+
+~/.config/bob-calendar.json (600): {"url", "user", "password", "work_words": [...], "ca": optional path}
+The password goes to curl on stdin (NTLM), never on a command line.
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta, timezone
+from xml.sax.saxutils import escape
+from zoneinfo import ZoneInfo
+
+CONF_FILE = os.path.expanduser(os.environ.get("BOB_CALENDAR_CONFIG", "~/.config/bob-calendar.json"))
+TZ = ZoneInfo(os.environ.get("OMI_TZ", "America/Los_Angeles"))
+WINTZ = "Pacific Standard Time"
+T, M = "{http://schemas.microsoft.com/exchange/services/2006/types}", "{http://schemas.microsoft.com/exchange/services/2006/messages}"
+WORK = ["work"]
+FIELDS = ["item:Subject", "item:Categories", "item:Sensitivity", "calendar:Start", "calendar:End", "calendar:IsAllDayEvent", "calendar:Location",
+          "calendar:CalendarItemType", "calendar:IsMeeting", "calendar:MyResponseType", "calendar:Organizer"]
+SHAPE = ("<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>" + "".join(f'<t:FieldURI FieldURI="{f}"/>' for f in FIELDS)
+         + "</t:AdditionalProperties></m:ItemShape>")
+
+
+class Stop(ValueError):
+    """Said to the model as it is; nothing was changed."""
+
+
+def conf():
+    with open(CONF_FILE) as f:
+        return json.load(f)
+
+
+def soap(body):
+    c = conf()
+    xml = ('<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" '
+           f'xmlns:t="{T[1:-1]}" xmlns:m="{M[1:-1]}"><soap:Header><t:RequestServerVersion Version="Exchange2016"/>'
+           f'<t:TimeZoneContext><t:TimeZoneDefinition Id="{WINTZ}"/></t:TimeZoneContext></soap:Header><soap:Body>{body}</soap:Body></soap:Envelope>')
+    q = lambda s: '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'  # noqa: E731
+    k = ["silent", "show-error", "ntlm", "max-time = 25", f"url = {q(c['url'])}", f"user = {q(c['user'] + ':' + c['password'])}",
+         'header = "Content-Type: text/xml; charset=utf-8"', f"data-binary = {q(xml)}", 'write-out = "\\n%{http_code}"']
+    if c.get("ca"):
+        k.append(f"cacert = {q(c['ca'])}")
+    p = subprocess.run(["curl", "-q", "-K", "-"], input="\n".join(k), capture_output=True, text=True, timeout=40)
+    text, _, code = p.stdout.rpartition("\n")
+    if p.returncode or code != "200":
+        raise RuntimeError(f"the calendar server did not answer properly ({code or p.stderr.strip()[:120]})")
+    root = ET.fromstring(text)
+    for r in root.iter():
+        if r.get("ResponseClass") == "Error":
+            raise RuntimeError("the calendar server refused: " + (r.findtext(f"{M}MessageText") or r.findtext(f"{M}ResponseCode") or "?")[:200])
+    return root
+
+
+def z(d):
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def item(el):
+    g = lambda n: el.findtext(f"{T}{n}") or ""  # noqa: E731
+    i = el.find(f"{T}ItemId")
+    s, e = (datetime.fromisoformat(g(n).replace("Z", "+00:00")).astimezone(TZ) for n in ("Start", "End"))
+    org = el.find(f"{T}Organizer/{T}Mailbox")
+    return {"raw": (i.get("Id"), i.get("ChangeKey")), "id": hashlib.sha256(i.get("Id").encode()).hexdigest()[:10],
+            "title": g("Subject"), "start": s, "end": e, "all_day": g("IsAllDayEvent") == "true", "place": g("Location"),
+            "type": g("CalendarItemType") or "Single", "meeting": g("IsMeeting") == "true", "reply": g("MyResponseType"),
+            "private": g("Sensitivity") in ("Private", "Confidential"), "cats": [c.text or "" for c in el.findall(f"{T}Categories/{T}String")],
+            "organizer": (org.findtext(f"{T}EmailAddress") or org.findtext(f"{T}Name") or "") if org is not None else ""}
+
+
+def between(a, b):
+    r = soap(f'<m:FindItem Traversal="Shallow">{SHAPE}<m:CalendarView MaxEntriesReturned="300" StartDate="{z(a)}" EndDate="{z(b)}"/>'
+             '<m:ParentFolderIds><t:DistinguishedFolderId Id="calendar"/></m:ParentFolderIds></m:FindItem>')
+    return sorted((item(x) for x in r.iter(f"{T}CalendarItem")), key=lambda x: x["start"])
+
+
+def get(raw):
+    return item(next(soap(f'<m:GetItem>{SHAPE}<m:ItemIds><t:ItemId Id="{escape(raw[0])}"/></m:ItemIds></m:GetItem>').iter(f"{T}CalendarItem")))
+
+
+def clock(d):
+    return d.strftime("%-I:%M %p").replace(":00 ", " ")
+
+
+def say(e):
+    s, x = e["start"], e["end"]
+    day = f"{s:%A}, {s:%B} {s.day}" + (f", {s.year}" if s.year != datetime.now(TZ).year else "")
+    if e["all_day"]:
+        last = x - timedelta(days=1)
+        return f"{day}, all day" + (f", until {last:%A}, {last:%B} {last.day}" if last.date() > s.date() else "")
+    return f"{day}, {clock(s)} to {clock(x)}" + (f" on {x:%A}" if x.date() != s.date() else "")
+
+
+def held(e):
+    """Why an event may not be changed by voice, or None."""
+    me = conf()["user"].lower()
+    words = [w.lower() for w in conf().get("work_words", WORK)]
+    if e["meeting"] or e["reply"] in ("Accept", "Tentative", "Decline", "NoResponseReceived") or (e["organizer"] and "@" in e["organizer"] and e["organizer"].lower() != me):
+        return "other people are in it"
+    if e["type"] != "Single":
+        return "it is part of a repeating series"
+    if any(re.search(rf"\b{re.escape(w)}\b", " ".join([e["title"], e["place"], *e["cats"]]).lower()) for w in words):
+        return "it is marked as work"
+    return None
+
+
+def when(s, name="start"):
+    s = str(s or "").strip()
+    if re.fullmatch(r"\d{4}-\d\d-\d\d", s):
+        return datetime.combine(date.fromisoformat(s), datetime.min.time(), TZ), True
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:00)?", s):
+        raise Stop(f"{name} must be YYYY-MM-DDTHH:MM in local time, or YYYY-MM-DD for all day. Nothing was changed.")
+    d = datetime.fromisoformat(s).replace(tzinfo=TZ)
+    if d.astimezone(timezone.utc).astimezone(TZ).replace(tzinfo=None) != d.replace(tzinfo=None):
+        raise Stop(f"{clock(d)} does not exist that day (the clocks change). Nothing was changed.")
+    return d, False
+
+
+def span(a, start, all_day, length=timedelta(hours=1)):
+    if a.get("end"):
+        e, d = when(a["end"], "end")
+        if d != all_day:
+            raise Stop("start and end must both have a time, or neither. Nothing was changed.")
+        e = e + timedelta(days=1) if all_day else e
+    else:
+        e = start + (timedelta(days=1) if all_day else length)
+    if not start < e <= start + timedelta(days=31):
+        raise Stop("the end must be after the start, and within a month. Nothing was changed.")
+    if start < datetime.now(TZ) - timedelta(days=1):
+        raise Stop(f"{start:%A, %B} {start.day}, {start.year} is in the past. Nothing was changed.")
+    return start, e
+
+
+def text(v, what, n):
+    v = re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f]", " ", str(v or ""))).strip()
+    if len(v) > n:
+        raise Stop(f"{what} is too long. Nothing was changed.")
+    return v
+
+
+def saved(e, lead):
+    near = [x for x in between(e["start"], e["end"]) if x["id"] != e["id"] and not x["all_day"] and not e["all_day"]]
+    return json.dumps({"saved": lead, "title": e["title"], "when": say(e), "place": e["place"], "id": e["id"],
+                       "same_time": [("a private event" if x["private"] else x["title"]) + ", " + say(x) for x in near[:3]],
+                       "say": f"Say the day and time that was saved: {say(e)}."})
+
+
+def calendar_list(a):
+    s = when(a["from"], "from")[0] if a.get("from") else datetime.now(TZ)
+    e = when(a["to"], "to")[0] + timedelta(days=1) if a.get("to") else s + timedelta(days=7)
+    if not s < e <= s + timedelta(days=120):
+        raise Stop("to must be after from, at most 120 days.")
+    ev = [x for x in between(s, e) if not a.get("words") or all(w in x["title"].lower() for w in str(a["words"]).lower().split())]
+    return json.dumps({"events": [{"id": x["id"], "title": "a private event" if x["private"] else x["title"], "when": say(x), "place": "" if x["private"] else x["place"],
+                                   **({"change_needs_ok": held(x)} if held(x) else {})} for x in ev[:60]], "more": len(ev) > 60})
+
+
+def calendar_add(a):
+    title, place = text(a.get("title"), "title", 200), text(a.get("place"), "place", 200)
+    if not title:
+        raise Stop("a title is needed. Nothing was added.")
+    if re.search(r"[\w.+-]+@[\w-]+\.\w+", title + " " + place):
+        raise Stop("APPROVAL NEEDED: this tool cannot invite people. Nothing was added.")
+    s, day = when(a.get("start"))
+    s, e = span(a, s, day)
+    for x in between(s, e):
+        if x["title"].lower() == title.lower() and x["start"] == s:
+            return json.dumps({"saved": "already there, not added again", "title": x["title"], "when": say(x), "id": x["id"]})
+    r = soap('<m:CreateItem SendMeetingInvitations="SendToNone"><m:SavedItemFolderId><t:DistinguishedFolderId Id="calendar"/></m:SavedItemFolderId><m:Items><t:CalendarItem>'
+             f"<t:Subject>{escape(title)}</t:Subject><t:ReminderIsSet>{'false' if day else 'true'}</t:ReminderIsSet>"
+             + ("" if day else "<t:ReminderMinutesBeforeStart>60</t:ReminderMinutesBeforeStart>")
+             + f"<t:Start>{z(s)}</t:Start><t:End>{z(e)}</t:End><t:IsAllDayEvent>{'true' if day else 'false'}</t:IsAllDayEvent>"
+             f"<t:LegacyFreeBusyStatus>{'Free' if day else 'Busy'}</t:LegacyFreeBusyStatus>" + (f"<t:Location>{escape(place)}</t:Location>" if place else "")
+             + f'<t:StartTimeZone Id="{WINTZ}"/><t:EndTimeZone Id="{WINTZ}"/></t:CalendarItem></m:Items></m:CreateItem>')
+    e2 = get((next(r.iter(f"{T}ItemId")).get("Id"), ""))
+    if (e2["start"], e2["end"], e2["title"]) != (s, e, title):
+        return json.dumps({"saved": "WITH A DIFFERENCE, tell Damon", "title": e2["title"], "when": say(e2), "id": e2["id"]})
+    return saved(e2, "added")
+
+
+def calendar_change(a):
+    if not re.fullmatch(r"[0-9a-f]{10}", str(a.get("id") or "")):
+        raise Stop("id must come from calendar_list. Nothing was changed.")
+    now = datetime.now(TZ)
+    e = next((x for k in range(4) for x in between(now - timedelta(days=1) + timedelta(days=100 * k), now + timedelta(days=99 + 100 * k)) if x["id"] == a["id"]), None)
+    if not e:
+        raise Stop("no such event in the next year; look it up again with calendar_list. Nothing was changed.")
+    if why := held(e):
+        raise Stop(f"APPROVAL NEEDED: change \"{'a private event' if e['private'] else e['title']}\", {say(e)} ({why}). Nothing was changed.")
+    f, title = [], text(a.get("title"), "title", 200)
+    s, x = e["start"], e["end"]
+    fld = lambda uri, el, v: f'<t:SetItemField><t:FieldURI FieldURI="{uri}"/><t:CalendarItem><t:{el}>{v}</t:{el}></t:CalendarItem></t:SetItemField>'  # noqa: E731
+    if title and title != e["title"]:
+        f.append(fld("item:Subject", "Subject", escape(title)))
+    if a.get("start") or a.get("end"):
+        s, day = when(a["start"]) if a.get("start") else (e["start"], e["all_day"])
+        if day != e["all_day"]:
+            raise Stop("it is " + ("an all-day event: give a date only" if e["all_day"] else "at a set time: give a time too") + ". Nothing was changed.")
+        s, x = span(a, s, day, e["end"] - e["start"])
+        f += [fld("calendar:Start", "Start", z(s)), fld("calendar:End", "End", z(x))]
+    if not f:
+        raise Stop("give a new title, start or end. Nothing was changed.")
+    soap('<m:UpdateItem ConflictResolution="NeverOverwrite" MessageDisposition="SaveOnly" SendMeetingInvitationsOrCancellations="SendToNone"><m:ItemChanges><t:ItemChange>'
+         f'<t:ItemId Id="{escape(e["raw"][0])}" ChangeKey="{escape(e["raw"][1])}"/><t:Updates>{"".join(f)}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>')
+    n = get(e["raw"])
+    ok = (n["start"], n["end"], n["title"]) == (s, x, title or e["title"])
+    return saved(n, f"changed; before: {e['title']}, {say(e)}" if ok else "WITH A DIFFERENCE, tell Damon")
+
+
+def O(req, **p):  # noqa: N802
+    return {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in p.items()}, "required": req}
+
+
+T1, T2 = "YYYY-MM-DDTHH:MM local time, or YYYY-MM-DD for all day", "same form as start; default one hour, or one day"
+TOOLS = {
+    "calendar_list": (calendar_list, "Damon's own calendar. Work calendars are not in it.", O([], **{"from": "YYYY-MM-DD, default now", "to": "YYYY-MM-DD, default a week", "words": "words in the title"})),
+    "calendar_add": (calendar_add, "Add a plain event for Damon himself. No OK needed. Cannot invite anyone. Afterwards say the day and time from the result, not from the request.",
+                     O(["title", "start"], title="short name", start=T1, end=T2, place="where, if he said so")),
+    "calendar_change": (calendar_change, "Move or rename one of Damon's own events; the length stays unless end is given. Look the id up with calendar_list first; if two fit, ask which. "
+                        "Afterwards say the day and time from the result.", O(["id"], id="from calendar_list", title="new name", start="new start, " + T1, end="new end")),
+}
+
+
+def main():
+    for line in sys.stdin:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if m.get("id") is None:
+            continue
+        r, p = {}, m.get("params") or {}
+        if m.get("method") == "initialize":
+            r = {"protocolVersion": p.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "calendar", "version": "0.1.0"}}
+        elif m.get("method") == "tools/list":
+            r = {"tools": [{"name": n, "description": d, "inputSchema": s} for n, (_, d, s) in TOOLS.items()]}
+        elif m.get("method") == "tools/call":
+            try:
+                r = {"content": [{"type": "text", "text": TOOLS[p.get("name")][0](p.get("arguments") or {})}]}
+            except Stop as e:
+                r = {"content": [{"type": "text", "text": str(e)}], "isError": True}
+            except Exception as e:  # noqa: BLE001
+                r = {"content": [{"type": "text", "text": f"Failed, not known to be saved: {type(e).__name__}: {e}. Look with calendar_list before trying again."}], "isError": True}
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

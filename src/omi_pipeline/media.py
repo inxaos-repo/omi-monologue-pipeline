@@ -51,6 +51,7 @@ SERVICES = {
     "pause": ("media_pause", {}), "play": ("media_play", {}), "stop": ("media_stop", {}),
     "mute": ("volume_mute", {"is_volume_muted": True}), "unmute": ("volume_mute", {"is_volume_muted": False}),
 }
+VOLUME = ("volume_up", "volume_down", "volume_set", "mute", "unmute")
 SPOKEN = {"next": "Skipped.", "previous": "Going back.", "pause": "Paused.", "play": "Playing.",
           "stop": "Stopped.", "mute": "Muted.", "unmute": "Unmuted."}
 
@@ -207,13 +208,26 @@ def now_playing(entity: str) -> tuple[str | None, str | None]:
         return None, None
 
 
-def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, transcript: str | None = None) -> dict:
-    """Run cmd on the active player. -> {ok, service, entity, spoken[, error]}. Never raises."""
+def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, transcript: str | None = None,
+            volume_player: str | None = None, room_player: str | None = None) -> dict:
+    """Run cmd on the active player; a room's own `room_player` comes first while it plays, and its
+    `volume_player` (receiver) for volume and mute while that is on. -> {ok, service, entity, spoken[, error]}. Never raises."""
     try:
         if not os.environ.get("OMI_HASS_URL") or not os.environ.get("OMI_HASS_TOKEN"):
             return {"ok": False, "error": "no HA config", "spoken": "Media control isn't set up."}
-        from . import haact
-        player = resolve(haact.states(max_age=0) or [], cmd["cmd"])  # live mirror, else a fresh fetch
+        from . import duck, haact
+        if cmd["cmd"] in VOLUME:
+            duck.release_for_volume(device)  # "louder" counts from the real level, not from the dip
+        st = haact.states(max_age=0) or []  # live mirror, else a fresh fetch
+        by = {s.get("entity_id"): s for s in st}
+        if cmd["cmd"] in VOLUME:
+            player = by.get(volume_player) if duck.awake(by.get(volume_player)) else resolve(st, cmd["cmd"])
+            if player:
+                v = by.get(duck.volume_of(player["entity_id"]))
+                player = duck.corrected(v if duck.awake(v) else player)
+        else:
+            own = by.get(room_player) or {}
+            player = own if own.get("state") in (("playing", "paused") if cmd["cmd"] == "play" else ("playing",)) else resolve(st, cmd["cmd"])
         if not player:
             return {"ok": False, "error": "no active player", "spoken": "Nothing's playing."}
         if cmd["cmd"] == "play" and player.get("state") == "playing":  # ledger: already true -> no-op

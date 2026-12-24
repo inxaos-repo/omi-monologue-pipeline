@@ -155,6 +155,9 @@ def ask(text: str, urgency: str = "normal", source: str = "main", device: str = 
         raise ValueError("empty text")
     if urgency not in ("normal", "urgent"):
         raise ValueError("urgency must be normal|urgent")
+    from . import room, spoken
+    if room.one_brain(device) and spoken.secret(text):
+        raise ValueError(spoken.REFUSED)
     now = now or time.time()
     oid = uuid.uuid4().hex[:12]
     rec = {"id": oid, "turn_id": "out-" + oid, "ts": round(now, 3), "text": text[:600], "urgency": urgency,
@@ -273,7 +276,7 @@ def answer(parent_turn_id: str, text: str, device: str, score: float | None = No
     from . import followup, voiceguard
     t0 = rec.get("played_at") or rec.get("spoken_at") or rec["ts"]
     with _cond:
-        rec.update(status="answered", answered=True, answer=text[:1000], answered_at=round(time.time(), 3),
+        rec.update(status="answered", answered=True, answer_device=device, answer=text[:1000], answered_at=round(time.time(), 3),
                    latency_s=round(time.time() - t0, 2), answer_score=score)
         rec["_done"] = True
         _cond.notify_all()
@@ -295,7 +298,10 @@ def _hook(rec: dict) -> None:
            f"\"{rec['text']}\"\nHe answered out loud: \"{rec['answer']}\"\n"
            f"A spoken approval does not bypass gated actions: if this needs a gated action, reply "
            f"\"Queued for your OK\" and ask for the OK in Telegram.")
-    body = {"message": msg, "name": "Bob outreach reply", "agentId": os.environ.get("OMI_OPENCLAW_AGENT", "voice"),
+    from . import room
+    dev = rec.get("answer_device") or rec.get("device")
+    body = {"message": msg, "name": "Bob outreach reply",
+            "agentId": room.agent(dev) if room.one_brain(dev) else os.environ.get("OMI_OPENCLAW_AGENT", "voice"),
             "sessionKey": to, "sessionMode": "persistent", "deliver": True,
             "channel": os.environ.get("OMI_OPENCLAW_CHANNEL", "telegram"), "to": os.environ.get("OMI_OPENCLAW_TO", "321403065")}
     req = urllib.request.Request(url.rstrip("/") + "/hooks/agent", json.dumps(body).encode(),
