@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Tiny stdio MCP server 'omi' -> omi-ingest. Tools:
+  speak(text, device)                         POST /v1/speak
+  ha_call(domain, service, entity_id, data, agent, ...)  POST /v1/ha/call  (Bob's ONLY Home Assistant write
+      path: gated for unlock/garage open/alarm disarm/deletes, every call lands in the HA action log)
+  ha_search(q, domain)                        GET /v1/ha/search
+  ha_actions(hours, source, limit)            GET /v1/ha/actions  (who did what in HA, incl. Damon/HA voice)
+  wallach_show(what, minutes)                 the dashboard's /api/wallach/spotlight: fixed names only
+
+Runs on the gateway host as ~/.local/bin/omi-speak-mcp (a copy of mcp/omi-speak-mcp in omi-monologue-pipeline).
+Addresses: ~/.config/omi/mcp.json {"ingest_url", "wallach_url", "screen_lights": [entity ids]}; OMI_SPEAK_URL and
+WALLACH_URL win. Tokens: ~/.config/omi/ingest-token and ~/.config/wallach/token (mode 600). No deps.
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+
+def _conf():
+    try:
+        with open(os.path.expanduser(os.environ.get("OMI_MCP_CONFIG", "~/.config/omi/mcp.json"))) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+CONF = _conf()
+BASE = (os.environ.get("OMI_SPEAK_URL") or CONF.get("ingest_url") or "http://127.0.0.1:8080").rstrip("/")
+WALLACH = (os.environ.get("WALLACH_URL") or CONF.get("wallach_url") or "").rstrip("/")
+WALLACH_TOKEN_FILE = os.path.expanduser(os.environ.get("WALLACH_TOKEN_FILE", "~/.config/wallach/token"))
+TOKEN_FILE = os.path.expanduser(os.environ.get("OMI_INGEST_TOKEN_FILE", "~/.config/omi/ingest-token"))
+TOOL = {
+    "name": "speak",
+    "description": "Speak a short answer (1-2 sentences, plain words, no markdown) aloud to Damon "
+                   "through his Omi phone app. Queues TTS; returns the queue id. In SILENT mode it refuses "
+                   "(returns 'SILENT MODE: not spoken'): then give the answer in your text reply only.",
+    "inputSchema": {"type": "object", "properties": {
+        "text": {"type": "string", "description": "What to say aloud. Keep it under ~260 chars."},
+        "device": {"type": "string", "default": "omi-phone", "description": "Target device id."}},
+        "required": ["text"]},
+}
+
+MODE_TOOL = {
+    "name": "mode",
+    "description": "Read or change Bob's shared communication mode (normal = voice + Telegram, silent = text only, "
+                   "nothing spoken) and per-surface toggles (e.g. glasses off). Same state as the phone app's "
+                   "voice-replies toggle. Pass command = Damon's words or '/mode silent|normal' / '/surface X off|on'; "
+                   "omit it to read the current mode. The confirmation is posted to Telegram by omi-ingest.",
+    "inputSchema": {"type": "object", "properties": {
+        "command": {"type": "string", "description": "e.g. 'silent for an hour', '/mode normal', 'no glasses'"},
+        "source": {"type": "string", "description": "who is asking: telegram, voice, main"}}},
+}
+
+ASK_TOOL = {
+    "name": "ask",
+    "description": ("Bring something up with Damon by voice and wait for his spoken answer (voice outreach). "
+                    "Use only for notifications he would want to know now: say a one-sentence summary, then ask "
+                    "what to do. Mode/quiet-hours/throttle aware: may go to Telegram instead (status telegram). "
+                    "Returns {id, turn_id, status: queued|spoken|answered|no-answer|telegram|dropped, answer}. "
+                    "If not answered within wait_s, call again with id to check. A spoken yes does NOT bypass "
+                    "gated-action approval rules: reply 'Queued for your OK' where voice approval is not allowed."),
+    "inputSchema": {"type": "object", "properties": {
+        "text": {"type": "string", "description": "Short message to speak (summary first, then the question)."},
+        "urgency": {"type": "string", "enum": ["normal", "urgent"], "default": "normal"},
+        "source": {"type": "string", "description": "Trigger, e.g. main or automation:<jobId>."},
+        "ref": {"type": "string", "description": "Stable item id for dedupe (same item is never asked twice)."},
+        "id": {"type": "string", "description": "Existing outreach id to check instead of asking."},
+        "wait_s": {"type": "number", "default": 40, "description": "Wait up to this long for the answer (max 50)."}}},
+}
+
+HA_TOOLS = [
+    {"name": "ha_call",
+     "description": "Call a Home Assistant service (lights, switches, climate, scenes, covers, media...). This is Bob's "
+                    "only way to change Home Assistant: every call is logged with source and context id. Unlock, "
+                    "garage-door open, alarm disarm and delete/overwrite services are refused with 'APPROVAL NEEDED: "
+                    "...' -- relay that line to Damon and do not retry another way. Find entity ids with ha_search.",
+     "inputSchema": {"type": "object", "properties": {
+         "domain": {"type": "string", "description": "e.g. light"},
+         "service": {"type": "string", "description": "e.g. turn_on"},
+         "entity_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+         "data": {"type": "object", "description": "Extra service data, e.g. {\"brightness_pct\": 40}"},
+         "agent": {"type": "string", "enum": ["voice", "main"], "description": "Which Bob is calling: 'voice' for "
+                   "the Hey Bob voice agent, 'main' for main Bob (Telegram etc.)."},
+         "turn_id": {"type": "string", "description": "Voice turn id from the [Home control] note, if any."},
+         "device": {"type": "string"}, "transcript": {"type": "string", "description": "What Damon asked."},
+         "session_key": {"type": "string"}},
+         "required": ["domain", "service", "agent"]}},
+    {"name": "ha_search",
+     "description": "Find Home Assistant entities by words in their name/id. Returns entity_id, name, state.",
+     "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}, "domain": {"type": "string"}},
+                     "required": ["q"]}},
+    {"name": "ha_actions",
+     "description": "Read the Home Assistant action log: who did what and when (Voice Bob fast/agent, main Bob, other "
+                    "users of Bob's token, HA users, HA voice satellite, voice-triggered automations).",
+     "inputSchema": {"type": "object", "properties": {
+         "hours": {"type": "number", "default": 24}, "source": {"type": "string"},
+         "limit": {"type": "integer", "default": 30}}}},
+    {"name": "music_move",
+     "description": "Move Damon's Spotify playback to a room/speaker group (downstairs, whole house, bedroom, house and "
+                    "patio, loft, media room). Use this for 'move/put/send my music to X'; no entity search needed. "
+                    "dry=true only previews.",
+     "inputSchema": {"type": "object", "properties": {
+         "target": {"type": "string"}, "turn_id": {"type": "string"}, "device": {"type": "string"},
+         "transcript": {"type": "string"}, "dry": {"type": "boolean"}}, "required": ["target"]}},
+]
+
+WALLACH_PANELS = ("health", "bob", "downloads", "jellyfin", "printers", "music")
+WALLACH_TOOL = {
+    "name": "wallach_show",
+    "description": "Show something on Wallach, the big screen behind Damon's desk in the living room, for a few minutes. "
+                   "Use it for 'show me the K2 / printer camera', 'show the downloads on Wallach', 'clear the screen'. "
+                   "The normal page comes back by itself. Say it is showing only if the result says showing; if the "
+                   "result says the screen may be asleep, say that too.",
+    "inputSchema": {"type": "object", "properties": {
+        "what": {"type": "string", "description": "k2-camera (live video of the K2 Pro printer), one of the panels "
+                 + ", ".join(WALLACH_PANELS) + ", or: clear (back to the normal page), status (what is showing now). "
+                 "saturn-camera is refused."},
+        "minutes": {"type": "number", "default": 5, "description": "How long, above 0 and at most 30."}},
+        "required": ["what"]},
+}
+SATURN = ("Not shown: the Saturn camera is off on purpose. Each look can use up one of the printer's two video slots, "
+          "so its stream must not be opened.")
+
+
+def _spotlight(method, body=None):
+    with open(WALLACH_TOKEN_FILE) as f:
+        token = f.read().strip()
+    req = urllib.request.Request(WALLACH + "/api/wallach/spotlight", json.dumps(body).encode() if body else None, {
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json"}, method=method)
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def screen_state():
+    """The screen follows these lights: dark 5 minutes after the last one goes off. Nothing reports the panel itself."""
+    lights = CONF.get("screen_lights") or []
+    states = []
+    for e in lights:
+        try:
+            q = urllib.parse.urlencode({"q": e.split(".")[-1].replace("_", " "), "domain": e.split(".")[0]})
+            found = _ingest("GET", f"/v1/ha/search?{q}", timeout=3).get("entities") or []
+        except Exception:  # noqa: BLE001
+            found = []
+        states.append(next((x.get("state") for x in found if x.get("entity_id") == e), None))
+        if states[-1] == "on":
+            return "on (its room lights are on)"
+    if states and all(s == "off" for s in states):
+        return ("asleep, or about to be: its room lights are off. It wakes when a living room light is turned on; "
+                "this tool does not wake it")
+    return "unknown (could not check whether the screen is awake)"
+
+
+def wallach_show(a):
+    """-> (text, is_error). Only the fixed names; no cards, URLs or free text."""
+    what = "-".join(str(a.get("what") or "").lower().replace("_", " ").replace("-", " ").split())
+    if "saturn" in what:
+        return SATURN, True
+    if what not in ("k2-camera", "clear", "status", *WALLACH_PANELS):
+        return "Not shown: use k2-camera, " + ", ".join(WALLACH_PANELS) + ", clear or status.", True
+    try:
+        minutes = float(5 if a.get("minutes") is None else a["minutes"])
+    except (TypeError, ValueError):
+        minutes = 0
+    if not 0 < minutes <= 30:
+        return "Not shown: minutes must be above 0 and at most 30.", True
+    try:
+        if what == "clear":
+            _spotlight("DELETE")
+        elif what != "status":
+            _spotlight("POST", {"camera": "k2", "minutes": minutes} if what == "k2-camera"
+                       else {"panel": what, "minutes": minutes})
+        s = _spotlight("GET").get("showing")  # what the dashboard has now, not what was asked for
+    except urllib.error.HTTPError as e:
+        try:
+            why = json.loads(e.read()).get("problem")
+        except (ValueError, AttributeError):
+            why = None
+        return f"Failed: {why or f'the dashboard answered {e.code}'}.", True
+    except (OSError, ValueError) as e:
+        return f"Failed: the dashboard cannot be reached ({e}).", True
+    if what == "clear":
+        return ("Failed: something is still showing.", True) if s else ("Cleared: the normal page is back.", False)
+    if not s:
+        return ("Nothing special is showing, just the normal page.", False) if what == "status" else \
+            ("Failed: the dashboard took the request but is not showing it.", True)
+    if what != "status" and (s.get("camera") != "k2" if what == "k2-camera" else s.get("panel") != what):
+        return "Failed: the dashboard is showing something else.", True
+    name = (f"live video, {s.get('title')}" if s.get("camera") else f"the {s['panel']} panel" if s.get("panel")
+            else "a card from Bob")
+    return json.dumps({"showing": name, "seconds_left": s.get("secondsLeft"), "screen": screen_state()}), False
+
+
+def _ingest(method, path, body=None, timeout=15):
+    token = open(TOKEN_FILE).read().strip()
+    req = urllib.request.Request(BASE + path, json.dumps(body).encode() if body is not None else None, {
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json"}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"HTTP {e.code}: {e.read()[:300].decode(errors='replace')}"}
+
+
+def ha_tool(name, a):
+    if name == "music_move":
+        r = _ingest("POST", "/v1/ha/music_move", {k: a.get(k) for k in ("target", "turn_id", "device", "transcript", "dry")
+                                                 if a.get(k) is not None})
+        return json.dumps(r), not (r.get("ok") or r.get("dry"))
+    if name == "ha_call":
+        r = _ingest("POST", "/v1/ha/call", {k: a.get(k) for k in ("domain", "service", "entity_id", "data", "agent",
+                                                                 "turn_id", "device", "transcript", "session_key")
+                                           if a.get(k) is not None})
+        if r.get("gated"):
+            return r["approval"], False
+        return json.dumps(r), not r.get("ok")
+    if name == "ha_search":
+        q = urllib.parse.urlencode({k: v for k, v in (("q", a.get("q", "")), ("domain", a.get("domain"))) if v})
+        return json.dumps(_ingest("GET", f"/v1/ha/search?{q}")), False
+    q = urllib.parse.urlencode({"hours": a.get("hours", 24), "limit": a.get("limit", 30),
+                                **({"source": a["source"]} if a.get("source") else {})})
+    r = _ingest("GET", f"/v1/ha/actions?{q}")
+    return "\n".join(r.get("lines") or []) or json.dumps(r), False
+
+
+def speak(text, device="omi-phone"):
+    token = open(TOKEN_FILE).read().strip()
+    url = f"{BASE}/v1/speak?device={urllib.parse.quote(device or 'omi-phone')}"
+    req = urllib.request.Request(url, json.dumps({"text": text}).encode(), {
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.status, r.read().decode()[:500]
+
+
+def reply(id_, result=None, error=None):
+    msg = {"jsonrpc": "2.0", "id": id_}
+    if error:
+        msg["error"] = error
+    else:
+        msg["result"] = result
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        method, id_ = m.get("method"), m.get("id")
+        if id_ is None:
+            continue  # notification
+        if method == "initialize":
+            reply(id_, {"protocolVersion": m.get("params", {}).get("protocolVersion", "2024-11-05"),
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "omi", "version": "0.3.0"}})
+        elif method == "tools/list":
+            reply(id_, {"tools": [TOOL, MODE_TOOL, ASK_TOOL, *HA_TOOLS, WALLACH_TOOL]})
+        elif method == "tools/call":
+            p = m.get("params", {})
+            if p.get("name") in ("ha_call", "ha_search", "ha_actions", "music_move"):
+                try:
+                    text, err = ha_tool(p["name"], p.get("arguments") or {})
+                    reply(id_, {"content": [{"type": "text", "text": text}], **({"isError": True} if err else {})})
+                except Exception as e:  # noqa: BLE001
+                    reply(id_, {"content": [{"type": "text", "text": f"{p['name']} failed: {e}"}], "isError": True})
+                continue
+            if p.get("name") == "wallach_show":
+                try:
+                    text, err = wallach_show(p.get("arguments") or {})
+                except Exception as e:  # noqa: BLE001
+                    text, err = f"Failed: {type(e).__name__}: {e}", True
+                reply(id_, {"content": [{"type": "text", "text": text}], **({"isError": True} if err else {})})
+                continue
+            if p.get("name") == "ask":
+                a = p.get("arguments") or {}
+                try:
+                    wait = max(0.0, min(float(a.get("wait_s", 40)), 50.0))
+                    oid = a.get("id")
+                    if not oid:
+                        if not str(a.get("text") or "").strip():
+                            raise ValueError("empty text")
+                        r = _ingest("POST", "/v1/outreach", {k: a[k] for k in ("text", "urgency", "source", "ref") if a.get(k)})
+                        oid = r.get("id")
+                        if not oid or r.get("status") in ("telegram", "dropped"):
+                            reply(id_, {"content": [{"type": "text", "text": json.dumps(r)}]})
+                            continue
+                    r = _ingest("GET", f"/v1/outreach/{oid}?wait={wait:g}", timeout=wait + 10)
+                    reply(id_, {"content": [{"type": "text", "text": json.dumps(r)}]})
+                except Exception as e:  # noqa: BLE001
+                    reply(id_, {"content": [{"type": "text", "text": f"ask failed: {e}"}], "isError": True})
+                continue
+            if p.get("name") == "mode":
+                a = p.get("arguments") or {}
+                try:
+                    if a.get("command"):
+                        r = _ingest("POST", "/v1/mode/command", {"text": a["command"], "source": a.get("source") or "agent"})
+                    else:
+                        r = _ingest("GET", "/v1/mode")
+                    reply(id_, {"content": [{"type": "text", "text": json.dumps(r)}]})
+                except Exception as e:  # noqa: BLE001
+                    reply(id_, {"content": [{"type": "text", "text": f"mode failed: {e}"}], "isError": True})
+                continue
+            if p.get("name") != "speak":
+                reply(id_, error={"code": -32602, "message": "unknown tool"})
+                continue
+            a = p.get("arguments") or {}
+            text = str(a.get("text", "")).strip()
+            if not text:
+                reply(id_, {"content": [{"type": "text", "text": "error: empty text"}], "isError": True})
+                continue
+            try:
+                status, body = speak(text, a.get("device") or "omi-phone")
+                if '"suppressed": true' in body:
+                    reply(id_, {"content": [{"type": "text", "text": "SILENT MODE: not spoken. Do not retry; answer "
+                                             "in your text (Telegram) reply only."}]})
+                else:
+                    reply(id_, {"content": [{"type": "text", "text": f"queued ({status}): {body}"}]})
+            except Exception as e:  # noqa: BLE001
+                reply(id_, {"content": [{"type": "text", "text": f"speak failed: {e}"}], "isError": True})
+        elif method == "ping":
+            reply(id_, {})
+        else:
+            reply(id_, error={"code": -32601, "message": "method not found"})
+
+
+if __name__ == "__main__":
+    main()

@@ -128,7 +128,9 @@ class OpenClawAnswer:
                 f"(sessionKey {MAIN_SESSION}), but follow the never-say-aloud list.\n"
                 f"4. Home control: use omi__ha_call with agent=\"voice\", device=\"{room.split(device)[0]}\" and the turn_id from a "
                 f"[Home control: ...] note if there is one. APPROVAL NEEDED means stop: say it needs Damon's OK and end "
-                f"your text reply with that line.\n"
+                f"your text reply with that line. To show something on the screen (Wallach): omi__wallach_show, then say "
+                f"what its result says, with a one-line text reply. A camera entity's state is only its video stream; whether a "
+                f"printer is printing is in its print sensors (omi__ha_search \"k2 pro print\").\n"
                 f"5. Needs Damon's OK: say \"That needs Damon's OK, I've put it in Telegram\" and end your text reply with "
                 f"'APPROVAL NEEDED: <exact action>'. Don't hand it to main Bob.\n"
                 + handoff)
