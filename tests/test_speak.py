@@ -140,7 +140,7 @@ def test_ha_endpoints(env, monkeypatch):
     monkeypatch.setenv("OMI_HASS_URL", "http://ha"), monkeypatch.setenv("OMI_HASS_TOKEN", "t")
     monkeypatch.setattr(haact, "_default_call", lambda d, s, data, tgt: {"context": {"id": "ctxH"}})
     assert _req(f"{env}/v1/ha/call", "POST", {"domain": "lock", "service": "unlock"}, auth=False)[0] == 401
-    st, body, _ = _req(f"{env}/v1/ha/call", "POST", {"domain": "lock", "service": "unlock", "entity_id": "lock.front"})
+    st, body, _ = _req(f"{env}/v1/ha/call", "POST", {"domain": "lock", "service": "unlock", "entity_id": "lock.front", "agent": "main"})
     r = json.loads(body)
     assert st == 200 and r["gated"] and r["approval"].startswith("APPROVAL NEEDED")
     st, body, _ = _req(f"{env}/v1/ha/call", "POST", {"domain": "light", "service": "turn_off",

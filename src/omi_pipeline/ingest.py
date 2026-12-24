@@ -580,7 +580,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                         None if _turns.open_turn(None) else room.recent())
                 ot = _turns.open_turn(j.get("device"))
                 if agent not in ("voice", "main"):
-                    agent = "voice" if ot else "main"
+                    agent = "voice"  # main Bob says so; a call that names nobody gets no extra rights
                 tid = j.get("turn_id") or (ot or {}).get("turn_id") if agent == "voice" else j.get("turn_id")
                 ents = j.get("entity_id") or j.get("entities") or []
                 r = haact.call(str(j["domain"]), str(j["service"]), j.get("data") or {},

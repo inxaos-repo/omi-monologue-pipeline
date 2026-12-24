@@ -44,7 +44,7 @@ def ha(monkeypatch, tmp_path):
     h.file = tmp_path / "ducks.json"
     monkeypatch.setattr(haact, "_default_call", h.call)
     duck._getter, duck._caller = h.get, h.call
-    monkeypatch.setattr(duck, "RETRY_S", (0.05, 0.05, 0.05))
+    monkeypatch.setattr(duck, "RETRY_S", (0.05, 0.05, 0.05)); monkeypatch.setattr(duck, "RETRY_LATE_S", 0.05); monkeypatch.setattr(duck, "LOOK_S", (0.1, 0.1, 0.1))
     yield h
     duck.reset()
 
@@ -188,3 +188,91 @@ def test_an_answer_still_to_come_keeps_the_music_low(ha, monkeypatch):
     assert ha.real == 0.14
     turns.start("omi-phone", {"detected_at": time.time(), "chunk": "c"}, time.time()); turns.end("omi-phone", "played")
     assert until(lambda: ha.real == 0.69)
+
+
+def sets(ha): return [c[2] for c in ha.calls]  # noqa: E704
+
+
+def test_a_player_that_ignores_the_restore_gets_it_once_more(ha, capsys):
+    dip()
+    real, n = ha.call, []
+    def deaf(domain, service, data, target):  # HA says yes, the player does nothing the first time
+        n.append(1)
+        return {} if len(n) == 1 else real(domain, service, data, target)
+    duck._caller = deaf
+    assert duck.restore("omi-phone") and ha.real == 0.14
+    assert until(lambda: ha.real == 0.69) and not time.sleep(0.3) and "is back at 0.69" in capsys.readouterr().out
+    assert len(n) == 2
+
+
+def test_a_player_that_never_comes_back_is_reported_not_hammered(ha, capsys):
+    dip()
+    n = []
+    duck._caller = lambda *a: n.append(1) or {}
+    duck.restore("omi-phone"); time.sleep(1.2)
+    assert len(n) == 2 and "NOT confirmed back" in capsys.readouterr().out
+
+
+def test_slow_ha_is_not_told_twice(ha):
+    ha.lag = 0.2
+    dip(); time.sleep(0.25); duck.restore("omi-phone"); time.sleep(0.8)
+    assert sets(ha) == [0.14, 0.69]
+
+
+@pytest.mark.parametrize("by_hand", [0.16, 0.12, 0.3])
+def test_a_small_change_by_hand_during_the_dip_stays(ha, by_hand):
+    dip()
+    ha.real = ha.shown = by_hand; ha.updated = time.time() + 1
+    assert not duck.restore("omi-phone") and ha.real == by_hand
+
+
+def test_down_by_hand_to_the_dip_level_after_a_restore_stays_down(ha):
+    dip(); duck.restore("omi-phone")
+    assert until(lambda: duck._known[SP]["seen"])
+    ha.real = ha.shown = 0.14; ha.updated = time.time() + 1
+    time.sleep(0.4)
+    assert ha.real == 0.14
+    duck._known[SP]["at"] -= 16  # sooner than that it can't be told from a stale reading
+    dip(n=2)
+    assert duck.ducked("omi-phone")["orig"] == 0.14
+    duck.restore("omi-phone")
+    assert ha.real == 0.14
+
+
+def test_volume_command_right_after_a_restore_is_not_touched_by_the_check(ha):
+    dip(); duck.restore("omi-phone")
+    haact.call("media_player", "volume_set", {"volume_level": 0.14}, entities=[SP], agent="voice", device="omi-phone")
+    time.sleep(0.5)
+    assert sets(ha) == [0.14, 0.69, 0.14]
+
+
+def test_ha_down_for_long_keeps_the_dip(ha):
+    dip()
+    ha.fail = 12  # far more than RETRY_S
+    duck.restore("omi-phone"); time.sleep(0.35)
+    assert SP in json.loads(ha.file.read_text())
+    assert until(lambda: ha.real == 0.69, 3) and until(lambda: not ha.file.exists())
+
+
+def test_player_missing_after_ha_came_back_is_waited_for(ha):
+    dip(); ha.state = "unavailable"
+    assert not duck.restore("omi-phone") and SP in json.loads(ha.file.read_text())
+    ha.state = "playing"
+    assert until(lambda: ha.real == 0.69)
+
+
+def test_an_old_dip_is_given_up(ha):
+    dip(); duck._dips[SP]["t"] -= 3700; ha.fail = 99
+    duck.restore("omi-phone"); time.sleep(0.2)
+    assert not ha.file.exists() and len(ha.calls) == 2
+
+
+def test_a_brief_return_to_the_dip_level_is_not_taken_for_normal(ha):
+    dip(); duck.restore("omi-phone")
+    assert until(lambda: duck._known[SP]["seen"])
+    ha.shown = 0.14; ha.updated = time.time() + 1  # the player is at 0.69; HA shows the old level once more
+    dip(n=2)
+    assert duck.ducked("omi-phone")["orig"] == 0.69
+    ha.shown = ha.real
+    duck.restore("omi-phone")
+    assert ha.real == 0.69

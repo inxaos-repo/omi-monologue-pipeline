@@ -105,18 +105,21 @@ def on_satellite(data: dict) -> None:
 def from_satellite(device: str, satellite: str | None) -> str:
     """Which speaker is this? HA's bob_voice names one fixed device for all of them, plus the satellite it came from. Without
     that name (bob_voice before 1.1) it is the one satellite that HA shows as listening right now. A satellite that isn't
-    listed becomes a speaker of its own, which counts as shared."""
+    listed, named or seen listening, becomes a speaker of its own, which counts as shared."""
     by = {c["satellite"]: d for d, c in speakers().items() if c.get("satellite")}
+    unknown = lambda e: UNKNOWN + re.sub(r"[^a-z0-9]+", "-", e.split(".")[-1].lower()).strip("-")[:40]  # noqa: E731
     if is_test(device) or not by:
         return device
     if satellite:
-        return by.get(satellite) or UNKNOWN + re.sub(r"[^a-z0-9]+", "-", satellite.split(".")[-1].lower()).strip("-")[:40]
+        return by.get(satellite) or unknown(satellite)
     from . import haact
     if not haact._states_cache["live"]:
         return device
     on = [s["entity_id"] for s in haact._states_cache["states"] or [] if str(s.get("entity_id")).startswith("assist_satellite.")
           and s.get("state") in ("listening", "processing")]
-    return by.get(on[0], device) if len(on) == 1 else device
+    if other := next((e for e in on if e not in by), None):
+        return unknown(other)
+    return by[on[0]] if len(on) == 1 else device
 
 
 def split(device: str | None) -> tuple[str, str | None]:
@@ -269,6 +272,10 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     now, test = time.time(), is_test(device)
     t = {"id": uuid.uuid4().hex[:8], "device": device, "at": now, "open": True, "lines": [], "rec": None, "done": False}
     out = {"text": "", "continue": False, "kind": None, "turn_id": t["id"], "late": False}
+    who = agent(device)  # changes with guest mode: nothing said to Damon alone may reach the shared agent
+    for memory in (_asked, _last):
+        if (memory.get(device) or {}).get("agent", who) != who:
+            memory.pop(device)
     asked = _asked.pop(device, None)
     if asked and (now > asked["until"] or (conversation_id and asked["conv"] and asked["conv"] != conversation_id)):
         asked = None
@@ -328,14 +335,14 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     elif kind == "error" and not out["text"]:
         out["text"] = "Sorry, something went wrong." if mode.speech_allowed() else ""
     elif kind == "mode" and not out["text"] and mode.speech_allowed():
-        out["text"] = "Okay."
+        out["text"] = (t["rec"] or {}).get("mode_refused") or "Okay."
     if not out["late"]:
         turns.end(device, "room-answered")
     if out["text"] and not out["late"] and kind != "confirmation":
-        _last[device] = {"q": text, "a": out["text"], "at": time.time()}
+        _last[device] = {"q": text, "a": out["text"], "at": time.time(), "agent": who}
     if out["text"].endswith("?") and kind not in ("confirmation", "media") and mode.followup_allowed():
         out["continue"] = True
-        _asked[device] = {"text": out["text"], "turn": t["id"], "conv": conversation_id, "until": time.time() + 90}
+        _asked[device] = {"text": out["text"], "turn": t["id"], "conv": conversation_id, "until": time.time() + 90, "agent": who}
     return out
 
 

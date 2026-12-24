@@ -17,9 +17,12 @@ const JOB_CORE = new Set(["exec", "process"]); // the gateway's own exec policy 
 const FILES = new Set(["write", "edit", "apply_patch"]);
 // noShell mode: the whole list. No shell, files, chat history, other sessions or automations; the rest is one card (ask_ok).
 export const NO_SHELL = {
-  both: ["web_search", "web_fetch", "sessions_yield", "tool_search", "tool_describe", "actions__*", "calendar__*",
+  both: ["web_search", "web_fetch", "sessions_yield", "tool_search", "tool_describe",
     "monitor__status", "monitor__prom_query", "monitor__recent_changes", "monitor__suppressed", "monitor__kube_list"],
-  lane: ["house__*", "omi__speak", "sessions_spawn"], // omi__speak: the name in prompts from before the switch
+  // The helper reads web pages, so it gets nothing that changes or sends anything. A new tool is not in here until added.
+  job: ["actions__app_list", "actions__app_logs", "actions__files_find", "actions__cluster_read", "actions__github_read", "actions__wiki_read",
+    "actions__downloads", "actions__media_search", "actions__todo_list", "actions__remind_list", "calendar__calendar_list"],
+  lane: ["actions__*", "calendar__*", "house__*", "omi__speak", "sessions_spawn"], // omi__speak: the name in prompts from before the switch
   privateLane: ["memory_search", "memory_get", "sessions_list", "sessions_history", "sessions_search"], // Damon's notes and chats: only where he alone listens, never in a helper
 };
 const listed = (tool, list) => list.some((x) => (x.endsWith("*") ? tool.startsWith(x.slice(0, -1)) : tool === x));
@@ -70,8 +73,9 @@ export class Policy {
     const shared = this.c.sharedAgents.includes(agentId);
     if (shared && (/^memory_|^sessions_(list|history|search)$/.test(tool) || ["read", "ls", "view_image"].includes(tool)))
       return { block: "Damon's notes and chats are not available on a shared speaker. Offer to send the answer to his Telegram (actions__ask_ok)." };
-    if (this.c.noShell && !listed(tool, [...NO_SHELL.both, ...(lane ? NO_SHELL.lane : []), ...(lane && !shared ? NO_SHELL.privateLane : [])]))
-      return { block: "Not available to spoken requests. If it has to be done, send one card with actions__ask_ok." };
+    if (this.c.noShell && !listed(tool, [...NO_SHELL.both, ...(lane ? NO_SHELL.lane : NO_SHELL.job), ...(lane && !shared ? NO_SHELL.privateLane : [])]))
+      return { block: lane ? "Not available to spoken requests. If it has to be done, send one card with actions__ask_ok."
+        : "A helper only looks things up. Return what you found, and say what would have to be done." };
     if (tool === "omi__speak" || tool === "house__speak") {
       if (job) return { block: "A job does not speak. Return the result; the voice lane says it." };
       return this.speech(run, params, shared);

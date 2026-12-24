@@ -144,7 +144,15 @@ FREE = [
 
 @pytest.mark.parametrize("case", FREE, ids=lambda c: f"{c[0]}-{str(c[1:])[:50]}")
 def test_free(case):
-    assert g(*case) is None
+    if case in MAIN_ONLY:
+        assert "asked by voice" in g(*case) and g(*case, agent="main") is None
+    else:
+        assert g(*case) is None and g(*case, agent="main") is None
+
+
+# free for main Bob, a card for anyone who only spoke
+MAIN_ONLY = [("script.reload", []), ("homeassistant.turn_off", ["all"]), ("automation.trigger", ["automation.lights"]), ("automation.turn_off", ["automation.leave"]),
+             ("notify.phone", [], {"message": "garage door open"}), ("mqtt.publish", [], {"topic": "garage/light", "payload": "ON"})]
 
 
 def boom(msg):
@@ -160,7 +168,9 @@ def test_fails_closed_without_ha(case):
 
 
 def test_plain_services_need_no_lookup():
-    assert g("light.turn_on", [], {"area_id": "garage"}, states=None, query=boom) is None
+    assert g("light.turn_on", [], {"area_id": "garage"}, states=None, query=boom, agent="main") is None
+    assert g("light.turn_on", ["light.office"], states=None, query=boom) is None
+    assert "name the entities" in g("light.turn_on", [], {"area_id": "garage"}, states=None, query=boom)
     assert g("cover.close_cover", [], {"area_id": "garage"}, states=None, query=boom) is None
     assert not hagate.needs_states("light") and not hagate.needs_states("media_player")
     assert hagate.needs_states("homeassistant") and hagate.needs_states("myq")

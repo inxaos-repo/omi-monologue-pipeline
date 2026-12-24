@@ -46,6 +46,10 @@ def handle_command(text: str, source: str) -> dict | None:
     if not m:
         return None
     want = m[1] or m[2]
+    from . import room
+    if want == "on" and not any(room.one_brain(d) for d in room.speakers()):  # nothing would change, so don't say it did
+        voiceguard.telegram_send("👥 Guest mode does nothing yet: the house speakers aren't on the new setup. Not turned on.")
+        return {"action": "guests", "on": on(), "refused": "not in use yet"}
     if want in ("on", "off"):
         try:
             set_on(want == "on", source)

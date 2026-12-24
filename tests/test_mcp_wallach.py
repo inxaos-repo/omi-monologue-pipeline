@@ -164,7 +164,7 @@ def test_after_reading_the_failure_it_may_speak(show):
     assert show.st["said"] == ["That did not work."]
 
 
-def test_voice_server_forces_the_caller_and_the_domains(show):
+def test_voice_server_forces_the_caller(show):
     import os
     def run(voice, name, args):
         m = {"jsonrpc": "2.0", "id": 1, "method": "tools/call" if name else "tools/list", "params": {"name": name, "arguments": args}}
@@ -175,6 +175,8 @@ def test_voice_server_forces_the_caller_and_the_domains(show):
     run(True, "ha_call", {"domain": "homeassistant", "service": "restart", "agent": "main", "session_key": "agent:main:main"})
     assert show.st["calls"][-1][1] == {"domain": "homeassistant", "service": "restart", "agent": "voice"}
     n = len(show.st["calls"])
-    for d in ("notify", "shell_command", "rest_command", "mqtt", "automation", "hassio", "", "Notify "):
-        assert run(True, "ha_call", {"domain": d, "service": "x", "agent": "main"})["isError"]
     assert run(True, "ask", {"text": "x"})["isError"] and len(show.st["calls"]) == n
+
+
+def test_there_is_one_domain_list_and_it_is_not_here():
+    assert "mqtt" not in SCRIPT.read_text().replace("mqtt broker", "") and "VOICE_DOMAINS" not in SCRIPT.read_text()

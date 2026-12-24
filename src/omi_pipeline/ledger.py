@@ -135,6 +135,10 @@ def _shared(now: float, horizon: float) -> list[dict]:
 _admitting = threading.Lock()  # two speakers can hear one sentence in the same moment: look and write in one go
 
 
+def _same(a: str, b: str) -> bool:
+    return re.sub(r"\W+", " ", a.lower()).strip() == re.sub(r"\W+", " ", b.lower()).strip()
+
+
 def admit(*a, **kw) -> dict:
     with _admitting:
         return _admit(*a, **kw)
@@ -157,6 +161,10 @@ def _admit(source: str, device: str | None, text: str, *, key: str | None = None
             prior.sort(key=lambda r: r.get("ts", 0), reverse=True)
             if source.startswith("omi-wake"):
                 for r in prior:
+                    if (source == "omi-wake-pe" and r.get("act") and r.get("source") == source and r.get("device") == device
+                            and 0 <= now - r["ts"] <= _f("OMI_LEDGER_REPEAT_S", "2") and _same(r.get("text", ""), text)):
+                        act, reason, ref = False, "duplicate", r["event_id"]  # two microphones under one name: "skip" runs once
+                        break
                     if (r.get("act") and r.get("source", "").startswith("omi-wake")
                             and now - r["ts"] <= _f("OMI_LEDGER_DUP_S", "20")
                             and (r.get("device") != device) and similar(r.get("text", ""), text)):

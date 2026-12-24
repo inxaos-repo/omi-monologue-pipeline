@@ -118,13 +118,10 @@ TELL_TOOL = {
         "text": {"type": "string"},
         "device": {"type": "string", "description": "the speaker the request came from"}}, "required": ["text", "device"]},
 }
-# With OMI_MCP_VOICE=1 (server "house", the one spoken requests get): the caller is always "voice", whatever it says,
-# and only these Home Assistant domains. notify, shell_command, rest_command, mqtt, automation and unknown ones need a card.
+# With OMI_MCP_VOICE=1 (server "house", the one spoken requests get) the caller is always "voice", whatever it says. What that may do in
+# Home Assistant, and from which speaker, is decided in one place: omi-ingest (hagate.py).
 VOICE = os.environ.get("OMI_MCP_VOICE") == "1"
 VOICE_TOOLS = ("speak", "mode", "ha_call", "ha_search", "ha_actions", "music_move", "wallach_show", "tell_damon")
-VOICE_DOMAINS = {"light", "switch", "media_player", "climate", "fan", "scene", "script", "cover", "lock", "alarm_control_panel", "vacuum",
-                 "humidifier", "timer", "input_boolean", "input_number", "input_select", "input_button", "number", "select", "button", "remote",
-                 "music_assistant", "homeassistant"}
 # the last thing the model reads before its final reply
 QUIET = ("If this came from a [ROOM SPEAKER REQUEST] or [VOICE REQUEST]: it was heard, and no copy is wanted in Telegram. Your final reply "
          "must be exactly NO_REPLY, unless something needs an OK (end with the APPROVAL NEEDED line), something failed or wasn't done, or you "
@@ -234,9 +231,6 @@ def ha_tool(name, a):
     if name == "ha_call":
         if VOICE:
             a = {k: v for k, v in a.items() if k != "session_key"} | {"agent": "voice"}
-            d = str(a.get("domain") or "").strip().lower()
-            if d not in VOICE_DOMAINS:
-                return f"APPROVAL NEEDED: {d}.{a.get('service')} is not something a spoken request may call. Use ask_ok.", True
         r = _ingest("POST", "/v1/ha/call", {k: a.get(k) for k in ("domain", "service", "entity_id", "data", "agent",
                                                                  "turn_id", "device", "transcript", "session_key")
                                            if a.get(k) is not None}, timeout=50)

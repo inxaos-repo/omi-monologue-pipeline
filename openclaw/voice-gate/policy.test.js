@@ -84,7 +84,7 @@ test("no shell: only the list, in lane and helper, direct or dispatched", () => 
       "automations", "gateway", "terminal", "nodes", "omi__ha_call", "monitor__loki_query", "monitor__maintenance", "gridcraft__save", "session_project", "new_tool", "actions"]) {
       assert.ok(f(t, {}, p()).block, t); assert.ok(f("dispatch_action", { id: t, args: {} }, p()).block, t);
     }
-    for (const t of ["actions__ask_ok", "actions__wiki_read", "calendar__calendar_add", "web_search", "monitor__status"]) assert.equal(f(t, {}, p()), undefined, t);
+    for (const t of ["actions__wiki_read", "actions__app_logs", "calendar__calendar_list", "web_search", "monitor__status"]) assert.equal(f(t, {}, p()), undefined, t);
   }
   assert.equal(lane("omi__speak", { text: "Hi" }, p()), undefined); assert.ok(job("omi__speak", { text: "Hi" }, p()).block);
   assert.equal(lane("house__ha_call", {}, p()), undefined); assert.ok(job("house__ha_call", {}, p()).block); assert.ok(job("house__speak", { text: "x" }, p()).block);
@@ -107,4 +107,13 @@ test("a shared speaker never gets Damon's notes or chats; his phone keeps them; 
 test("speech is filtered for the shared agent only, whatever address it names", () => {
   const p = new Policy({ noShell: true }), say = (agentId, device) => p.decide({ agentId, runId: "r", tool: "house__speak", params: { text: "The invoice is $42.", device } });
   for (const d of ["voice-pe-t1a2b3c4d", "omi-phone", "kitchen-pi", ""]) { assert.ok(say("voice-room", d).block, d); assert.equal(say("voice", d), undefined, d); }
+});
+
+test("the lookup helper can change and send nothing; the lane can", () => {
+  const p = () => new Policy({ noShell: true });
+  for (const t of ["actions__app_restart", "actions__media_request", "actions__todo_add", "actions__note_add", "actions__remind_add", "actions__remind_cancel", "actions__ask_ok",
+    "calendar__calendar_add", "calendar__calendar_change", "actions__something_new"]) {
+    assert.match(job(t, {}, p()).block, /only looks things up/, t); assert.ok(job("dispatch_action", { id: t, args: {} }, p()).block, t); assert.ok(job("dispatch_action", { id: `mcp:actions:${t}`, args: {} }, p()).block, t);
+    assert.equal(lane(t, {}, p()), undefined, t);
+  }
 });
