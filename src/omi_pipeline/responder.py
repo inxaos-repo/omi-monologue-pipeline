@@ -191,6 +191,9 @@ class OpenClawAnswer:
         if room.is_room(device):
             room.agent_running(device)
             body.update(name="Room speaker", sessionKey=room.session_key(device), deliver=not room.is_test(device))
+        if room.one_brain(device):  # deliver=True also holds a helper's result back for minutes; Telegram goes through tell_damon
+            body["deliver"] = False
+            body.pop("channel"), body.pop("to")
         req = urllib.request.Request(url, json.dumps(body).encode(), {
             "Authorization": f"Bearer {os.environ['OMI_OPENCLAW_HOOK_TOKEN']}",
             "Content-Type": "application/json", "Idempotency-Key": f"omi-{device}-{int(time.time() * 1000)}"},

@@ -50,10 +50,18 @@ test("job: commands near a gate or a secret always ask", () => {
 });
 test("KNOWN LIMIT: a rewritten command gets past the word list; only the exec policy is left", () =>
   assert.equal(job("exec", { command: "python3 /tmp/x.py" }), undefined));
-test("job: new files are fine, existing ones need a tap, links do not help", () => {
+test("job on its own user: the shell cannot be moved back", () => {
+  const p = () => new Policy({ shellHost: "node" });
+  assert.deepEqual(job("exec", { command: "ls" }, p()).params, { command: "ls", host: "node" });
+  assert.equal(job("exec", { command: "kubectl get secret", host: "node" }, p()), undefined);
+  for (const x of [{ host: "gateway" }, { host: "auto" }, { elevated: true }, { host: "node", node: "other" }]) assert.ok(job("exec", { command: "ls", ...x }, p()).block);
+  assert.ok(job("dispatch_action", { id: "exec", args: { command: "ls", host: "gateway" } }, p()).block);
+});
+test("job: files only in scratch without a tap, links do not help", () => {
   const d = mkdtempSync("/tmp/vg-"), p = new Policy({ scratch: d + "/s/" });
   writeFileSync(d + "/old", "x");
-  assert.equal(job("write", { path: d + "/new" }, p), undefined);
+  assert.equal(job("write", { path: d + "/s/new" }, p), undefined);
+  assert.ok(job("write", { path: d + "/new" }, p).ask); // a new unit or start-up file is not harmless
   assert.ok(job("write", { path: d + "/old" }, p).ask);
   assert.ok(job("edit", { path: d + "/old" }, p).ask);
   assert.ok(job("apply_patch", { input: "*** Begin Patch" }, p).ask);

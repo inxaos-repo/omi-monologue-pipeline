@@ -81,3 +81,9 @@ def test_old_behaviour_is_untouched_when_off(srv, env, monkeypatch):  # noqa: F8
     monkeypatch.setenv("OMI_ONE_BRAIN", "")
     assert post(f"{srv}/v1/speak?device={PE}", {"text": "x"})[1]["dropped"] == "late" and env == []
     assert responder.OpenClawAnswer().prompt("x", "", PE).startswith("[ROOM SPEAKER REQUEST]")
+
+
+def test_nothing_reaches_telegram_by_itself(monkeypatch):
+    gw = Gateway(monkeypatch, "Lima.")
+    room.run(PE, "What is the capital of Peru?", be=gw)
+    assert gw.bodies and all(b["deliver"] is False and "to" not in b for b in gw.bodies)

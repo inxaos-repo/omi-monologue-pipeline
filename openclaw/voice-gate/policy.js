@@ -6,6 +6,7 @@ import path from "node:path";
 export const DEFAULTS = {
   laneAgents: ["voice"], jobAgents: ["voice-job"], freeServers: ["omi", "monitor"],
   sharedRooms: ["voice-pe"], scratch: "/tmp/voice-job/",
+  shellHost: "", // "node": the helper's shell runs as its own Unix user on a paired node, never as the gateway's user
 };
 const READ = new Set(["read", "ls", "view_image", "web_search", "web_fetch", "memory_search", "memory_get", "skills_read",
   "skills_search", "tool_search", "tool_describe", "sessions_list", "sessions_history", "sessions_search", "sessions_yield",
@@ -76,6 +77,11 @@ export class Policy {
     if (lane) return { block: `Not done in the voice lane. Start a ${this.c.jobAgents[0]} helper for it and say you're on it.` };
 
     if (JOB_CORE.has(tool)) {
+      const h = this.c.shellHost;
+      if (tool === "exec" && (params.elevated || (h && params.host && params.host !== h) || (h && params.node && params.node !== "voice-helper")))
+        return { block: "A spoken job's shell stays on its own user. Use a named tool for what that user may not do." };
+      if (tool === "exec" && h && params.host !== h) return { params: { ...params, host: h } };
+      if (h) return; // no credentials there: nothing for the word list to protect
       const cmd = String(params.command ?? params.data ?? params.text ?? "");
       // Plugin cards are not offered for exec in a helper; ask=always makes the gateway show its own card and skips the reviewer.
       if (AROUND_THE_GATE.test(cmd)) return tool === "exec" ? { params: { ...params, ask: "always" }, human: true } : { block: "Not through a running process." };
@@ -84,7 +90,7 @@ export class Policy {
     if (FILES.has(tool)) {
       const all = [params.path, ...paths].filter(Boolean).map(String);
       if (tool === "apply_patch" && !paths.length) return this.ask(run, "files", "Voice job: change files", String(params.input ?? ""));
-      const outside = all.filter((p) => !real(p).startsWith(this.c.scratch) && (tool !== "write" || existsSync(p)));
+      const outside = all.filter((p) => !real(p).startsWith(this.c.scratch) && true);
       if (all.length && !outside.length) return;
       return this.ask(run, "files", "Voice job: change existing files", outside.join(", "));
     }
