@@ -333,7 +333,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     self._mode_headers()
                     self.end_headers()
                     return None
-                from . import outreach
+                from . import duck, outreach
+                duck.on_answer(item["device"], item)
                 return self._reply(200, {**speak.public(item), **outreach.speak_meta(item["id"])})
             if u.path == "/v1/speak/result":
                 try:
@@ -371,6 +372,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                             self.wfile.flush()
                             n += len(chunk)
                 except (OSError, ValueError) as e:
+                    speak.broke(item, n)
                     log(f"speak {item['id']} stream aborted after {n} B: {e}")
                 else:
                     if n and not getattr(up, "broken", False):
@@ -465,6 +467,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             metrics.inc("omi_speak_queued_total", device=device)
             log(f"speak queued {item['id']} for {device} ({len(item['text'])} chars, {item['source']})")
             return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"]), "next": speak.NEXT,
+                                     **({"shortened": "Too long: the first part is said, and the whole text goes to Damon's Telegram. Don't send it again."} if item.get("whole_sent") else {}),
                                      **({"confirm": True} if speak.managed(device) else {})})
 
         def _text_turn(self, body: bytes):

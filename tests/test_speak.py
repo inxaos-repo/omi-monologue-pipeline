@@ -82,7 +82,7 @@ def test_speak_auth_and_validation(env):
     assert _req(f"{env}/v1/speak/test?device=p", "POST", {}, auth=False)[0] == 401
     assert _req(f"{env}/v1/speak/next?device=p&wait=0", auth=False)[0] == 401
     assert _req(f"{env}/v1/speak?device=p", "POST", {"text": ""})[0] == 400
-    assert _req(f"{env}/v1/speak?device=p", "POST", {"text": "x" * 5000})[0] == 400
+    assert _req(f"{env}/v1/speak?device=p", "POST", {"text": "word " * 1000})[0] == 202  # shortened, not refused: test_long_speech.py
     assert _req(f"{env}/v1/speak/test?device=p", "POST", {})[0] == 202
     assert _req(f"{env}/v1/speak/next?device=other&wait=0")[0] == 204
     assert _req(f"{env}/v1/speak/next?device=p&wait=0")[0] == 200

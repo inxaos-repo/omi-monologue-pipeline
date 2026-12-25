@@ -5,7 +5,7 @@ uses only the cached HA states (or one single-entity GET of the preferred player
 /api/states fetch), lowers volume to OMI_DUCK_RATIO (0.2) x current and remembers the original.
 
 There is one dip per player, held by every device that is talking; the last one to finish restores it. Restored on every end
-of a turn: played, timed out, failed, or over without speech. OMI_DUCK_MAX_S (20 s, 60 s in all) is the net under that. A
+of a turn: played, timed out, failed, or over without speech. OMI_DUCK_MAX_S (20 s, 60 s in all) is the net under that; it waits while an answer is still being said. A
 restore that fails is tried again, and dips are kept in $OMI_INTAKE_DIR/ducks.json so a restart doesn't leave the music low.
 
 HA is slow to show a new volume (Spotify: seconds), so its reading is not trusted blindly: a state older than Bob's own last
@@ -244,26 +244,29 @@ def on_wake(device: str | None, wake_ms, player: str | None = None) -> threading
     return th
 
 
-def _join(device: str, entity: str | None = None) -> bool:
+def _join(device: str, entity: str | None = None, asked: bool = True) -> bool:
     with _lock:
         d = _dips.get(entity) if entity else next((d for d in _dips.values() if device in d["holders"]), None)
         if not d:
             return False
         d["holders"].add(device)
+        if asked:
+            d.setdefault("woke", {})[device] = time.time()
         _arm(d)
         return True
 
 
 def _duck(device: str, wake_ms, player: str | None = None) -> None:
+    asked = not isinstance(wake_ms, str)  # else Bob starts talking: no new question
     try:
-        if _join(device):  # still ducked from a previous turn: keep its original
+        if _join(device, None, asked):  # still ducked from a previous turn: keep its original
             return
         p = _playing(player)
         if not p:
             return
         entity = p["entity_id"]
         with _io:
-            if _join(device, entity):
+            if _join(device, entity, asked):
                 return
             with _lock:
                 owed = _owed.pop(entity, None)
@@ -272,7 +275,7 @@ def _duck(device: str, wake_ms, player: str | None = None) -> None:
                     return
                 lvl = round(orig * _ratio(), 2)
                 # known before it happens: a turn that ends right now still finds it, and so does a restart
-                d = _dips[entity] = {"entity": entity, "orig": orig, "level": lvl, "holders": {device}, "t": time.time(), "timer": None}
+                d = _dips[entity] = {"entity": entity, "orig": orig, "level": lvl, "holders": {device}, "t": time.time(), "timer": None, "woke": {device: time.time()} if asked else {}}
                 _arm(d)
                 _save()
                 _known.setdefault(entity, {"level": orig, "prev": None, "at": 0.0})["level"] = orig
@@ -287,8 +290,39 @@ def _duck(device: str, wake_ms, player: str | None = None) -> None:
 def _arm(d: dict) -> None:  # under _lock
     if d.get("timer"):
         d["timer"].cancel()
-    left = min(_env("OMI_DUCK_MAX_S", 20.0), d["t"] + 60 - time.time())
-    d["timer"] = _later(left, _finish, d["entity"], None, "timeout")
+    since = d.get("said") or d["t"]  # a new question after a long answer has its own minute
+    left = min(_env("OMI_DUCK_MAX_S", 20.0), since + 60 - time.time(), d["t"] + _env("OMI_DUCK_TALK_S", 180.0) - time.time())
+    d["timer"] = _later(left, _timeout, d["entity"])
+
+
+def _talking(device: str) -> bool:
+    """Bob's answer is still being said there."""
+    from . import room, speak
+    if speak.playing(device):
+        return True
+    sat = room.speakers().get(room.split(device)[0], {}).get("satellite")
+    return bool(sat) and (_get(sat) or {}).get("state") == "responding"
+
+
+def _timeout(entity: str) -> None:
+    """The net: nothing ended the turn. A long answer isn't that case; the music stays down until it is over, at most OMI_DUCK_TALK_S."""
+    with _lock:
+        d = _dips.get(entity)
+        holders = list(d["holders"]) if d else []
+    if not d:
+        return
+    try:
+        talking = time.time() - d["t"] < _env("OMI_DUCK_TALK_S", 180.0) and any(_talking(h) for h in holders)
+    except Exception:  # noqa: BLE001
+        talking = False
+    with _lock:
+        if _dips.get(entity) is not d:
+            return  # over in the meantime
+        if talking:
+            d["said"] = time.time()
+            d["timer"] = _later(min(2.0, _env("OMI_DUCK_MAX_S", 20.0), d["t"] + _env("OMI_DUCK_TALK_S", 180.0) - time.time()), _timeout, entity)
+            return
+    _finish(entity, None, "timeout")
 
 
 def _later(s: float, fn, *a) -> threading.Timer:
@@ -301,6 +335,19 @@ def _later(s: float, fn, *a) -> threading.Timer:
 def ducked(device: str) -> dict | None:
     with _lock:
         return next(({k: v for k, v in d.items() if k != "timer"} for d in _dips.values() if device in d["holders"]), None)
+
+
+def woke_since(device: str | None, t: float | None) -> bool:
+    """He has started a new question there since t: the dip is that one's now."""
+    with _lock:
+        return bool(t) and any(d.get("woke", {}).get(device, 0) > t for d in _dips.values() if device in d["holders"])
+
+
+def on_answer(device: str, item: dict) -> None:
+    """A long answer starts now. It can take longer than the net to write, and then the music is back already: down again for this one."""
+    from . import turns
+    if len(item.get("text", "")) >= 200 and item.get("source") != "voice-ack" and not ducked(device) and turns.open_turn(device):
+        on_wake(device, f"say:{item.get('id')}")
 
 
 def on_turn_end(device: str | None) -> None:

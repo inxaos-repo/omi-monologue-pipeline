@@ -196,7 +196,8 @@ def _slow_call(domain: str, service: str, data: dict, target: dict | None) -> di
     req = urllib.request.Request(os.environ["OMI_HASS_URL"].rstrip("/") + f"/api/services/{domain}/{service}",
                                  json.dumps({**data, **(target or {})}).encode(),
                                  {"Authorization": f"Bearer {os.environ['OMI_HASS_TOKEN']}", "Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=float(os.environ.get("OMI_MOVE_CALL_S", "40"))) as r:
+    said = len(str(data.get("message") or "")) / 12  # an announcement is answered when it has been said
+    with urllib.request.urlopen(req, timeout=float(os.environ.get("OMI_MOVE_CALL_S", "40")) + (said if said > 25 else 0)) as r:
         r.read()
     return {}
 
