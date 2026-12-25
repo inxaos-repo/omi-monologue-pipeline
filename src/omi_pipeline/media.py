@@ -394,6 +394,8 @@ def _other(s: dict, entity: str) -> bool:
 def on_state(data: dict) -> None:
     """Something else was started: "resume" no longer means what was paused before."""
     new, old = data.get("new_state") or {}, data.get("old_state") or {}
+    from . import volumes
+    volumes.on_state({**data, "entity_id": data.get("entity_id") or new.get("entity_id")})
     _note_last(new, old)
     if (new.get("state") == "playing" and old.get("state") != "playing" and str(new.get("entity_id")).startswith("media_player.")
             and (m := recall()) and _other(new, m["entity"])):
