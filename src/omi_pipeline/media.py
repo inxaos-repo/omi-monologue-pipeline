@@ -319,6 +319,71 @@ def on_call(entities: list[str], service: str) -> None:
         remember(None)
 
 
+# --- what he listened to last, for "play my music in the media room" some time after a pause (by voice, in the app or anywhere)
+_last: dict | None = None  # {kind: ma | spotify, entity, t: last seen playing}; also in $OMI_INTAKE_DIR/last-music.json
+
+
+def _last_file() -> Path | None:
+    d = os.environ.get("OMI_INTAKE_DIR")
+    return Path(d) / "last-music.json" if d else None
+
+
+def last_music() -> dict | None:
+    global _last
+    if _last is None:
+        try:
+            m = json.loads(p.read_text()) if (p := _last_file()) else None
+            _last = {"kind": str(m["kind"]), "entity": str(m["entity"]), "t": float(m["t"])} if m else {}
+        except (OSError, ValueError, KeyError, TypeError):
+            _last = {}
+    return _last or None
+
+
+def _played(kind: str, entity: str) -> None:
+    global _last
+    old, now = last_music(), time.time()
+    _last = {"kind": kind, "entity": entity, "t": now}
+    if old and (old["kind"], old["entity"]) == (kind, entity) and now - _last_saved[0] < 60:
+        return
+    _last_saved[0] = now
+    _save_last()
+
+
+_last_saved = [0.0]
+
+
+def _save_last() -> None:
+    try:
+        if p := _last_file():
+            tmp = p.with_suffix(f".tmp{os.getpid()}")
+            tmp.write_text(json.dumps(_last or {}))
+            os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _note_last(new: dict, old: dict) -> None:
+    eid = str(new.get("entity_id") or "")
+    if not eid.startswith("media_player.") or "playing" not in (new.get("state"), old.get("state")):
+        return
+    if new.get("state") != "playing":  # it stopped just now: that is the time that counts
+        if (m := last_music()) and m["entity"] == eid:
+            m["t"] = time.time()
+            _save_last()
+        return
+    from . import haact
+    try:
+        queues = ma_queues(haact.states(max_age=600) or [], "playing")
+    except Exception:  # noqa: BLE001
+        queues = []
+    if _ma(new):
+        q = (new.get("attributes") or {}).get("active_queue")
+        lead = next((x for x in queues if q and (x.get("attributes") or {}).get("active_queue") == q), new)
+        _played("ma", lead["entity_id"])
+    elif eid == PREFERRED and not queues and not is_feed(new) and (new.get("attributes") or {}).get("source"):
+        _played("spotify", eid)
+
+
 def _other(s: dict, entity: str) -> bool:
     """A player of its own: not that one, not its feed, not a receiver that only makes it loud."""
     eid = str(s.get("entity_id") or "")
@@ -329,6 +394,7 @@ def _other(s: dict, entity: str) -> bool:
 def on_state(data: dict) -> None:
     """Something else was started: "resume" no longer means what was paused before."""
     new, old = data.get("new_state") or {}, data.get("old_state") or {}
+    _note_last(new, old)
     if (new.get("state") == "playing" and old.get("state") != "playing" and str(new.get("entity_id")).startswith("media_player.")
             and (m := recall()) and _other(new, m["entity"])):
         remember(None)

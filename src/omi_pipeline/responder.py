@@ -485,7 +485,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
     if mm:  # 'play in the media room' / 'move the music to the loft': Spotify source switch, no LLM
         turns.mark(device, "dispatch")
         r = _act_and_say(lambda: musicmove.execute(mm, device=device, turn_id=tid, transcript=q),
-                         f"Moving the music to {mm.get('name') or 'there'}.", device, "voice-music-move", kind="music_move")
+                         musicmove.first_words(mm), device, "voice-music-move", kind="music_move")
         tg = False if r.get("after") or r.get("known") else _tg(  # he was told already, or ended it himself
             device, f"🎵 {q} -> {r.get('source') or mm['source']}: {'ok' if r['ok'] else r.get('error')}", done=r['ok'])
         rec.update(kind="music_move", music_cmd=mm, ok=r["ok"], error=r.get("error"), spoken=r["spoken"], service=r.get("service"), after=r.get("after"),

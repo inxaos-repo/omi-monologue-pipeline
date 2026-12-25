@@ -326,7 +326,7 @@ def test_a_tv_that_plays_by_itself_is_no_queue(house, app, src):
 def test_a_tv_alone_is_not_handed_over(house):
     house.group("idle"); house.s[SP]["state"] = "idle"; house.s[SP]["attributes"]["source"] = None
     house.run()
-    assert "transfer_queue" not in [c[1] for c in house.calls]
+    assert [c[2]["source_player"] for c in house.calls if c[1] == "transfer_queue"] == [DOWN]  # the queue he left there, never the TV
 
 
 def test_a_failure_is_reported_once(slow, monkeypatch):

@@ -56,7 +56,8 @@ _PATTERNS = [
     rf"^{_VERB} (?:{_MUSIC}) (?:over )?(?:to|into|in|on|onto) (?P<t>.+)$",
     rf"^play (?:{_MUSIC}) (?:in|on|to|through) (?P<t>.+)$",
     rf"^play (?:in|on|through) (?P<t>.+)$",
-    rf"^(?:start|resume) (?:{_MUSIC}) (?:in|on) (?P<t>.+)$",
+    rf"^(?:start|resume|continue|unpause) (?:{_MUSIC}) (?:in|on) (?P<t>.+)$",
+    rf"^(?:play|start|resume|continue|unpause) (?:{_MUSIC}) (?P<t>downstairs|upstairs|everywhere)$",
 ]
 
 
@@ -226,6 +227,77 @@ def _position(s: dict) -> float:
         except ValueError:
             pass
     return min(p, float(_attr(s, "media_duration") or p))
+
+
+def queue_of(entity: str) -> dict | None:
+    """Music Assistant's queue on this player: {items, current_index, current_item, shuffle_enabled, repeat_mode}. Read only; None = unreadable."""
+    from .media import _ha
+    try:
+        r = _ha("POST", "/api/services/music_assistant/get_queue?return_response", {"entity_id": entity})
+        q = ((r or {}).get("service_response") or {}).get(entity)
+        return q if isinstance(q, dict) and isinstance(q.get("items"), int) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def pickup_s() -> float:
+    """A queue that stopped longer ago than this is not started again by "play my music in ..."."""
+    return float(os.environ.get("OMI_PICKUP_H", "4")) * 3600
+
+
+def _holds(s: dict) -> bool:
+    """A stopped player still shows its song while its queue has one; an emptied queue shows none."""
+    return bool(_attr(s, "media_content_id") or _attr(s, "media_title"))
+
+
+def left_off(states: list[dict]) -> tuple[list[dict], bool]:
+    """Nothing plays: the Music Assistant queue he listened to last, wherever and however it was stopped. -> (players, too old).
+    More than one only if nobody knows which. Empty if Spotify itself was last, or there is none."""
+    from datetime import datetime
+
+    from . import media
+    m = media.last_music()
+    if m and m["kind"] == "spotify":
+        return [], False
+    if m:
+        s = next((x for x in states if x.get("entity_id") == m["entity"]), None)
+        if s and s.get("state") in ("paused", "idle", "off", "on", "standby"):
+            q = queue_of(m["entity"])
+            if q["items"] if q else _holds(s):
+                return [s], time.time() - m["t"] > pickup_s()
+        if s:
+            return [], False  # emptied, moved or cleared since
+
+    def when(s):
+        try:
+            return datetime.fromisoformat(str(s.get("last_changed"))).timestamp()
+        except ValueError:
+            return 0.0
+    held = sorted((s for s in media.ma_queues(states, "paused", "idle") if _holds(s)), key=when, reverse=True)  # not seen by us: by what HA shows
+    if not held:
+        return [], False
+    near = [s for s in held if when(held[0]) - when(s) < 60]
+    return near, bool(when(held[0])) and time.time() - when(held[0]) > pickup_s()
+
+
+OPEN_MAX, OPEN_AT = 0.80, 0.75  # a receiver that comes on louder than the first starts at the second; his own level there is 0.70 to 0.75
+
+
+def sleeping(states: list[dict], cmd: dict) -> bool:
+    """The place he named is a receiver that is off."""
+    ma = _ma_player(states, cmd)
+    return bool(ma) and not cmd.get("volume") and ma.get("state") == "off" and _attr(ma, "volume_level") is None and bool(int(_attr(ma, "supported_features") or 0) & 128)
+
+
+def first_words(cmd: dict) -> str:
+    """Said while the move runs."""
+    from . import haact
+    try:
+        if sleeping(haact.states(max_age=600) or [], cmd):
+            return f"Turning on the receiver {_at(cmd['name'])}."
+    except Exception:  # noqa: BLE001
+        pass
+    return f"Moving the music to {cmd.get('name') or 'there'}."
 
 
 RAISE = 0.10  # at most this much louder in one go, as in media.JUMP
@@ -408,7 +480,7 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
             box.pop("levels")
         return r
 
-    def plays(eid, ok=lambda s: True, tries=6, every=1.0):
+    def plays(eid, ok=lambda s: True, tries=6, every=1.0, or_there=False):
         """Playing at two looks in a row: a player can say "playing" for a moment before it gives up."""
         n = 0
         levels.lower()  # Spotify brings its own volume along: 50 -> 76 for some seconds on 2026-12-24
@@ -417,7 +489,11 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
                 sleep(every / 2)
                 levels.lower()
             s = _state(get_state, eid)
-            n = n + 1 if s.get("state") == "playing" and ok(s) else 0
+            good = s.get("state") == "playing" and ok(s)
+            if not good and or_there and ma:  # Home Assistant asks Spotify every 30 s only; the player itself shows it at once
+                t = _state(get_state, ma["entity_id"])
+                good = t.get("state") == "playing" and (_attr(t, "app_id") == "spotify" or _attr(t, "source") == "Spotify")
+            n = n + 1 if good else 0
             if n == 2:
                 return True
         return False
@@ -475,8 +551,51 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     failed = lambda err: {"ok": False, "error": err, "spoken": (  # noqa: E731
         f"Music Assistant couldn't start it {where}. Spotify sometimes refuses it for a few minutes after another device was paused, so try again shortly.")}
 
-    # 1. Music Assistant's own queue: whatever it plays, or holds while Spotify is still set to feed it
-    queue = [] if was_playing else media.ma_queues(st, "playing") or (media.ma_queues(st, "paused") if media.is_feed(s) else [])
+    def wake_up() -> dict | None:
+        """A receiver that is off shows no level: on first, then look, and only then the music. None = go on."""
+        dark = [e for e, v in levels.before.items() if v is None and _state(get_state, e).get("state") != "unavailable"]
+        able = [e for e in dark if int(_attr(_state(get_state, e), "supported_features") or 0) & 128]
+        if len(able) < len(dark):
+            return too_open
+        for e in able:
+            r = c("turn_on", e)
+            if r.get("gated"):
+                return {**refused, "spoken": f"Turning on the receiver {where} needs your OK from this speaker, so I didn't move the music. Your phone can do it."}
+        for _ in range(int(float(os.environ.get("OMI_POWER_ON_S", "20")) * 2)):
+            if gone := overtaken():
+                return gone
+            for e in able:
+                levels.before[e] = levels._level(e)
+            if None not in levels.before.values():
+                break
+            sleep(0.5)
+        else:
+            return {"ok": False, "error": "no level after turn_on", "spoken": f"The receiver {where} didn't come on, so I left the music alone."}
+        for e in able:
+            if levels.before[e] > OPEN_MAX:
+                levels.before[e] = OPEN_AT
+                c("volume_set", e, {"volume_level": OPEN_AT})
+        return None
+
+    def carried(had: dict | None) -> str | None:
+        """Everything that was queued comes along. What to say if it didn't."""
+        got = queue_of(ma["entity_id"]) if had else None
+        if not got:
+            return None
+        name = lambda q: str((q.get("current_item") or {}).get("name") or "") if isinstance(q.get("current_item"), dict) else ""  # noqa: E731
+        print(f"[omi-music] queue: {had['items']} songs at {had.get('current_index')} -> {got['items']} at {got.get('current_index')}, shuffle {had.get('shuffle_enabled')} -> "
+              f"{got.get('shuffle_enabled')}, repeat {had.get('repeat_mode')} -> {got.get('repeat_mode')}, same song {name(had) == name(got)}", flush=True)
+        if got["items"] < had["items"]:
+            return f"Playing {where}, but only {got['items']} of the {had['items']} queued songs came along."
+        return None
+
+    # 1. Music Assistant's own queue: the one that plays, else the one he listened to last, also long after a pause
+    queue = [] if was_playing else media.ma_queues(st, "playing")
+    if not queue and not was_playing:
+        queue, old = left_off(st)
+        if queue and old:
+            return {"ok": False, "error": "queue too old", "spoken": (
+                f"Your last queue stopped more than {pickup_s() / 3600:g} hours ago, so I didn't start it. Tell me what to play, or start it in the app.")}
     if len(queue) > 1:
         return {"ok": False, "error": "several queues", "spoken": (media.several(st) or "Music is paused in more than one place.") + " I moved nothing."}
     if queue:
@@ -484,10 +603,14 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
             return {"ok": False, "error": "no such Music Assistant player", "spoken": f"Music Assistant can't reach {cmd['name']} right now, so I left the music where it is."}
         if queue[0]["entity_id"] == ma["entity_id"] and queue[0]["state"] == "playing":
             return {"ok": True, "already": True, "spoken": f"Already playing {where}."}
-        if levels.unknown():
-            return too_open
+        if levels.unknown() and (no := wake_up()):
+            return no
         src_id = queue[0]["entity_id"]
-        r = start("transfer_queue", ma["entity_id"], {"source_player": src_id, "auto_play": True}, "music_assistant", _slow_call)
+        had = queue_of(src_id)
+        if src_id == ma["entity_id"]:  # paused right there: nothing to move
+            r = start("media_play", src_id)
+        else:
+            r = start("transfer_queue", ma["entity_id"], {"source_player": src_id, "auto_play": True}, "music_assistant", _slow_call)
         if r.get("gated"):
             return refused
         if not r.get("ok") or not plays(ma["entity_id"], tries=20):
@@ -495,7 +618,10 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
                 return gone
             return {"ok": False, "error": r.get("error") or "target not playing", "spoken": f"Music Assistant couldn't move it {_to(cmd['name'])}.{left(src_id)}"}
         levels.settle()
-        return {**done, "service": "music_assistant.transfer_queue", "entities": [ma["entity_id"]]}
+        if src_id == ma["entity_id"]:
+            return {**done, "spoken": f"Playing {where}.", "service": "media_player.media_play", "entities": [src_id]}
+        short = carried(had)
+        return {**done, **({"spoken": short, "note": short} if short else {}), "service": "music_assistant.transfer_queue", "entities": [ma["entity_id"]]}
 
     # 2. Spotify itself
     srcs = _attr(s, "source_list") or []
@@ -503,7 +629,9 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     if src and _attr(s, "source") == src and s.get("state") == "playing":
         return {"ok": True, "already": True, "spoken": f"Already playing {where}."}
     if (src or not srcs) and not media.is_feed(s):  # a feed is no playback of its own; what it was fetching goes the third way
-        src = src or cmd["source"]
+        src, asleep = src or cmd["source"], bool(ma) and sleeping(st, cmd)
+        if asleep and (no := wake_up()):
+            return no
         if s.get("state") == "playing":
             c("media_pause", SPOTIFY)
             until(lambda x: x.get("state") != "playing", waits[0])
@@ -520,7 +648,7 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         if gone := overtaken():
             return gone
         r = start("media_play", SPOTIFY)
-        if not plays(SPOTIFY, lambda x: _attr(x, "source") == src):
+        if not plays(SPOTIFY, lambda x: _attr(x, "source") == src, tries=40 if asleep else 12, or_there=True):
             if gone := given_up():
                 return gone
             return {"ok": False, "spoken": f"Spotify wouldn't start {where}." + (spotify_left() or " Say play, or start it in the app."),
@@ -529,7 +657,10 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
             sleep(0.5)
             levels.lower()
         levels.settle()
-        return {**done, "service": "media_player.select_source", "entities": [SPOTIFY], "source": src}
+        now = _state(get_state, SPOTIFY)  # Spotify itself keeps list, order, shuffle and repeat when the device changes
+        short = "Only this song came along, though: Spotify shows no list any more." if _attr(s, "media_playlist") and _attr(now, "source") == src and _attr(now, "media_title") and not _attr(now, "media_playlist") else ""
+        return {**done, **({"spoken": f"Playing {where}. {short}", "note": f"Playing {where}. {short}"} if short else {}),
+                "service": "media_player.select_source", "entities": [SPOTIFY], "source": src}
 
     # 3. the same thing through Music Assistant
     if not ma:
@@ -537,8 +668,8 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     track, title = str(_attr(s, "media_content_id") or ""), _attr(s, "media_title")
     if s.get("state") not in ("playing", "paused") or not re.fullmatch(r"spotify:track:\w+", track):
         return {"ok": False, "error": "nothing to carry over", "spoken": f"Spotify can't see {cmd['name']}, and I don't know what to play there. Name a song or a playlist."}
-    if levels.unknown():
-        return too_open
+    if levels.unknown() and (no := wake_up()):
+        return no
     ways, name = [(track, "track", None)], _attr(s, "media_playlist")
     try:
         uri = playlist_uri(name) if name else None
@@ -570,6 +701,11 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     now = _state(get_state, SPOTIFY)
     if now.get("state") == "playing" and not media.is_feed(now) and _attr(now, "source") == _attr(s, "source"):
         c("media_pause", SPOTIFY)  # the old place, if it did not stop by itself
+    if kind == "playlist":  # the list came along: so do shuffle and repeat
+        if _attr(s, "shuffle") is True:
+            c("shuffle_set", ma["entity_id"], {"shuffle": True})
+        if _attr(s, "repeat") in ("one", "all"):
+            c("repeat_set", ma["entity_id"], {"repeat": _attr(s, "repeat")})
     pos, sought = _position(s if s.get("state") == "paused" or _attr(now, "media_content_id") != track or media.is_feed(now) else now), True
     if pos >= 15:
         sought = c("media_seek", ma["entity_id"], {"seek_position": round(pos, 1)}).get("ok") and plays(ma["entity_id"])
