@@ -93,7 +93,7 @@ def test_the_last_one_counts_not_every_idle_queue(home):
 
 
 def test_nobody_knows_which(home):
-    media._last = {}; home.s[LOFT]["attributes"].update(media_title="Old", media_content_id="library://track/1")
+    media._last = {}; home.s[LOFT]["attributes"].update(media_title="Old", media_content_id="library://track/1"); home.queues[LOFT] = {"items": 9}
     home.s[LOFT]["last_changed"] = home.s[DOWN]["last_changed"] = ago(100); get = home.get
     home.all = None
     import omi_pipeline.haact as h2
@@ -118,7 +118,7 @@ def test_an_emptied_queue_is_not_resumed(home):
 
 # --- whatever is queued comes along
 def test_a_shorter_queue_is_said(home, monkeypatch):
-    q = iter([{"items": 76}, {"items": 76}, {"items": 1}]); monkeypatch.setattr(musicmove, "queue_of", lambda e: next(q))
+    monkeypatch.setattr(musicmove, "queue_of", lambda e: {"items": 76} if e == DOWN else {"items": 1 if home.did("transfer_queue") else 0})
     r = home.go(); assert r["ok"] and "only 1 of the 76 queued songs" in r["spoken"] and r["note"] == r["spoken"]
 
 
@@ -224,3 +224,62 @@ def test_spotify_as_the_feed_is_not_what_he_listened_to(home):
 @pytest.mark.parametrize("junk", ["", "{", "[]", json.dumps({"kind": "ma"})])
 def test_a_broken_note(home, junk):
     media._last_file().write_text(junk); media._last = None; assert media.last_music() is None
+
+
+# --- review: a second try, and what waits elsewhere
+def test_arrived_but_not_started_so_a_second_try_starts_the_same_76(home):
+    home.dead = {MR}; r = home.go(); assert not r["ok"] and home.queues[MR]["items"] == 76 and media.last_music()["entity"] == MR
+    home.dead = set(); home.calls.clear(); home.s[MR]["state"] = "idle"
+    r = home.go(); assert r["ok"] and home.sent() == [(MR, "media_play")] and home.queues[MR]["items"] == 76
+
+
+def test_an_error_although_it_arrived(home, monkeypatch):
+    real = musicmove._slow_call
+
+    def call(d, svc, data, t):
+        real(d, svc, data, t)
+        if svc == "transfer_queue":
+            raise TimeoutError("timed out")
+    monkeypatch.setattr(musicmove, "_slow_call", call); home.dead = {MR}; home.go()
+    assert media.last_music()["entity"] == MR
+
+
+def test_an_error_and_nothing_moved_keeps_the_old_place(home, monkeypatch):
+    def call(d, svc, data, t): raise OSError("down")
+    monkeypatch.setattr(musicmove, "_slow_call", call); r = home.go(); assert not r["ok"] and media.last_music()["entity"] == DOWN and "replaced" not in r["spoken"]
+
+
+@pytest.mark.parametrize("state", ["idle", "paused", "off"])
+def test_the_last_player_is_empty_and_the_queue_waits_elsewhere(home, state):
+    home.last(e=LOFT); home.queues[LOFT] = {"items": 0}; home.group(state) if state != "off" else home.s[DOWN].update(state="off")
+    home.s[DOWN]["last_changed"] = ago(300); r = home.go()
+    assert r["ok"] and next(c for c in home.calls if c[1] == "transfer_queue")[2]["source_player"] == DOWN and home.queues[MR]["items"] == 76
+
+
+def test_elsewhere_has_the_same_time_limit(home, monkeypatch):
+    get = home.get; monkeypatch.setattr("omi_pipeline.haact.states", lambda **k: [{**get(e), "entity_id": e, "last_changed": home.s[e].get("last_changed")} for e in home.s])
+    home.last(e=LOFT); home.queues[LOFT] = {"items": 0}
+    for e in (DOWN, *M):
+        home.s[e]["last_changed"] = ago(5 * 3600)
+    r = home.go(); assert not r["ok"] and "hours ago" in r["spoken"] and home.sent() == []
+
+
+def test_a_song_on_the_display_of_an_empty_player_is_no_queue(home):
+    home.last(e=LOFT); home.queues = {}; home.s[LOFT]["attributes"].update(media_title="Old", media_content_id="library://track/1")
+    r = home.go(); assert "transfer_queue" not in [s for _, s in home.sent()]
+
+
+@pytest.mark.parametrize("n,words", [(9, "replaced the 9 songs that were waiting there"), (1, "replaced the song that was waiting there"), (0, None)])
+def test_a_queue_that_waited_in_the_target_room_is_mentioned(home, n, words):
+    home.queues[LOFT] = {"items": n}; r = home.go("Play my music in the loft.")
+    assert r["ok"] and home.queues[LOFT]["items"] == 76 and ((words in r["spoken"] and r["note"] == r["spoken"]) if words else "note" not in r)
+
+
+def test_going_on_in_the_same_room_replaces_nothing(home):
+    assert "replaced" not in home.go("Play my music downstairs.")["spoken"]
+
+
+def test_music_loaded_fresh_mentions_it_too(home, monkeypatch):
+    home.last("spotify", SP); home.queues[MR] = {"items": 9}
+    home.s[SP] = {"state": "paused", "attributes": {"source": "Pixel", "source_list": ["Pixel"], "media_content_id": "spotify:track:0wZjB0HHNKNpK8e33jrs6S", "media_title": "Forever"}}
+    r = home.go(); assert r["ok"] and "replaced the 9 songs" in r["spoken"] and "replaced the 9 songs" in r["note"]
