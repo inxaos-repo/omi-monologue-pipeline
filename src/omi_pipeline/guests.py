@@ -38,6 +38,9 @@ def set_on(value: bool, source: str) -> bool:
     os.replace(tmp, p)
     from . import media
     media.remember(None)  # "resume" must not bring back what was paused before the guests came, or by them
+    if value:
+        from . import screens
+        screens.clear_lists()
     return on()
 
 
