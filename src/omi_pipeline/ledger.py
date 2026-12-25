@@ -10,7 +10,10 @@ every suppression is inspectable. Reasons:
   duplicate-key          the exact same event (wake key) was already claimed, by this pod or another
                          one sharing the PVC (rolling-update overlap / restart) -> don't act
   duplicate              same command text already acted on from another device/source within
-                         ``OMI_LEDGER_DUP_S`` (20 s): two pendants/phones heard one wake -> don't act
+                         ``OMI_LEDGER_DUP_S`` (20 s): two pendants/phones heard one wake -> don't act.
+                         Not when he said it after the first one was already complete (``heard``): then he
+                         asks again, somewhere else (2026-12-25 10:39). A room speaker doesn't say when it
+                         heard him: ``OMI_LEDGER_DUP_ROOM_S`` (6 s)
   dictation              a Telegram message repeats an Omi segment heard in the last
                          ``OMI_LEDGER_DICTATION_S`` (300 s) -> act (Telegram is canonical), segment is
                          marked ``shadowed`` so memory/publish can keep one copy
@@ -145,7 +148,8 @@ def admit(*a, **kw) -> dict:
 
 
 def _admit(source: str, device: str | None, text: str, *, key: str | None = None, ts: float | None = None,
-          intent: str | None = None, turn_id: str | None = None) -> dict:
+          intent: str | None = None, turn_id: str | None = None, heard: float | None = None) -> dict:
+    """heard: when he said the wake word."""
     now = ts or time.time()
     ev = {"event_id": uuid.uuid4().hex[:16], "ts": now, "source": source, "device": device,
           "text": (text or "")[:300], "intent": intent, "key": key, "turn_id": turn_id}
@@ -166,7 +170,8 @@ def _admit(source: str, device: str | None, text: str, *, key: str | None = None
                         act, reason, ref = False, "duplicate", r["event_id"]  # two microphones under one name: "skip" runs once
                         break
                     if (r.get("act") and r.get("source", "").startswith("omi-wake")
-                            and now - r["ts"] <= _f("OMI_LEDGER_DUP_S", "20")
+                            and now - r["ts"] <= (_f("OMI_LEDGER_DUP_S", "20") if source != "omi-wake-pe" else _f("OMI_LEDGER_DUP_ROOM_S", "6"))
+                            and not (heard and heard > r["ts"] + 1)  # 1 s: the phone has its own clock
                             and (r.get("device") != device) and similar(r.get("text", ""), text)):
                         act, reason, ref = False, "duplicate", r["event_id"]
                         break
