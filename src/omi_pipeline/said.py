@@ -34,43 +34,139 @@ _STOP = set("""a about after again all already also am an and any anything are a
 _MUSIC = {"music", "spotify", "song", "track", "playlist", "volume", "receiver", "play", "playing", "played", "playback", "pause", "resume", "skip", "louder", "quieter"}
 _GENERIC_MUSIC = {"music", "spotify", "song", "playback"}
 _SKIP = {"merged", "dictation", "suppressed"}
-_SECRETLIKE = re.compile(rf"\b(?:{spoken._WHAT}|secrets?)\b", re.I)
+_SECRETLIKE = re.compile(rf"\b(?:{spoken._WHAT}|secrets?|(?:\w+)?codes?|combinations?|combo|cv[vc]|iban)\b"
+                         r"|\b(?:card|account|routing|safe|gate|wi-?fi|bank|lock|alarm)\b[^.!?\n]{0,30}\b(?:numbers?|digits?|keys?|login)\b"
+                         r"|\b(?:numbers?|digits?|keys?|login)\b[^.!?\n]{0,30}\b(?:card|account|safe|gate|wi-?fi|bank|lock|alarm)\b", re.I)
+_MON3 = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+# times, dates and years; any other four digits may be a code
+_HARMLESS = re.compile(rf"\b\d{{1,2}}:\d\d(?::\d\d)?(?: ?[ap]\.?m\b)?|\b\d{{3,4}} ?[ap]\.?m\b|\b\d{{1,2}}/\d{{1,2}}(?:/(?:\d\d)?\d\d)?\b|\b{_MON3} \d{{1,2}}(?:st|nd|rd|th)?\b|\b\d{{1,2}}(?:st|nd|rd|th)? (?:of )?{_MON3}\b"
+                       r"|(?<![\d-])(?<!\d )(?:19|20)\d\d(?![\d-])(?! \d)", re.I)
+_LONG = re.compile(rf"(?:\d[ .,-]*){{4,}}|\b(?:(?:{spoken._NUM})[ ,.-]+){{3,}}(?:{spoken._NUM})\b", re.I)
 
 
 def _norm(q: str) -> str:
     return " ".join(re.sub(r"[^\w' ]+", " ", (q or "").lower().replace("’", "'")).split())
 
 
-def period(q: str, now: datetime) -> tuple[datetime, datetime, str]:
-    """The time he means, in his time zone: [from, to) and its name. Without one, everything the log may show."""
-    t, day, floor = _norm(q), now.date(), now - timedelta(days=MAX_DAYS)
-    at = lambda d, h=0: datetime.combine(d + timedelta(days=h // 24), clock(h % 24), now.tzinfo)  # noqa: E731
+_MONTHS = "january february march april may june july august september october november december".split()
+_MON = "(" + "|".join(sorted({*_MONTHS, *(m[:3] for m in _MONTHS), "sept"}, key=len, reverse=True)) + r")\.?"
+_ORD = {w: i for i, w in enumerate("first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth".split(), 1)}
+_ORD |= {f"twenty {w}": 20 + i for w, i in list(_ORD.items())[:9]} | {"thirtieth": 30, "thirty first": 31}
+_DAY = r"(\d{1,2})(?:st|nd|rd|th)?|(" + "|".join(sorted(_ORD, key=len, reverse=True)) + ")"
+_FEAST = {r"christmas eve": (12, 24), r"christmas day|(?<=on )christmas": (12, 25), r"boxing day": (12, 26), r"new year'?s eve": (12, 31), r"new year'?s day": (1, 1), r"halloween": (10, 31)}
+_HOURS = "|".join(sorted((w for w in _NUM if w not in ("a", "an", "a couple of", "a few")), key=len, reverse=True))
+# what is left of a time once the understood ones are taken out: then the question is not answered from a guess
+_LEFT = re.compile(rf"\d{{1,2}}(?:st|nd|rd|th)\b(?! (?:time|thing|question|request))|\d{{1,2}}[:/]\d|\b(?:\d{{1,2}}|{_HOURS})(?: ?[ap]m\b| o'clock\b)|\bat (?:\d{{1,2}}|{_HOURS})\b(?! ?(?:percent|%))|\b(?:19|20)\d\d\b"
+                   rf"|\b(?:{'|'.join(m for m in _MONTHS if m not in ('march', 'may'))})\b|\b(?:in|on|since|last|this) (?:march|may)\b|\b(?:{'|'.join(_DAYS)})s?\b|\b(?:weeks?|weekends?|months?|years?|fortnight|decade)\b"
+                   r"|\b(?:half past|quarter (?:to|past|after)|midnight|noon|lunch ?time|dinner ?time|bed ?time|dawn|dusk|sunrise|sunset)\b|\b(?:days?|hours?|minutes?) (?:ago|earlier|before)\b|\b(?:last|past|first) (?:\w+ )?(?:days|hours|minutes)\b"
+                   r"|\b(?:thanksgiving|easter|new year'?s?|valentine'?s?|labor day|memorial day|my birthday)\b|\b(?:tomorrow|next (?:morning|night|day))\b"
+                   r"|\b(?:before|after|since|until|till|between|from|about|for|regarding)(?: the)? §|§ (?:and|or|to|until|till) §|§.*\b(?:morning|afternoon|evening|night)\b")
+
+
+def when(q: str, now: datetime) -> tuple[datetime, datetime, str, str] | None:
+    """The time he means, in his time zone: [from, to), its name, and the question without it. Without any time, all the log may show.
+    None = there is a time in it that isn't understood for certain."""
+    t = " ".join(re.sub(r"[^\w':/%§ ]+", " ", re.sub(r"\b([ap])\.? ?m\b\.?", r"\1m", (q or "").lower().replace("\u2019", "'").replace("§", " "))).split())
+    today, floor = now.date(), now - timedelta(days=MAX_DAYS)
+    at = lambda d, h=0, m=0: datetime.combine(d + timedelta(days=h // 24), clock(h % 24, m), now.tzinfo)  # noqa: E731
     n = r"(\d{1,3}|a couple of|a few|" + "|".join(sorted(set(_NUM) - {"a couple of", "a few"}, key=len, reverse=True)) + ")"
     num = lambda s: int(s) if s.isdigit() else _NUM[s]  # noqa: E731
-    if m := re.search(rf"\b(?:last|past) {n} (minute|hour)s?\b|\b(?:last|past) (minute|hour)\b", t):
-        k, u = (num(m[1]), m[2]) if m[1] else (1, m[3])
-        return max(floor, now - timedelta(**{u + "s": k})), now, f"the last {k} {u}{'s' if k > 1 else ''}"
-    if m := re.search(rf"\b{n} (minute|hour)s? ago\b|\bhalf an hour ago\b", t):  # roughly then
+    days: list[tuple] = []  # (date, name)
+
+    def take(rx: str, f) -> None:
+        nonlocal t
+        while m := re.search(rf"(?:\bon )?(?:{rx})", t):
+            v = f(m)
+            t = f"{t[:m.start()]}{'§' if v else '¤'}{t[m.end():]}"
+            days.append(v)
+
+    def past(month: int, day: int, year: int | None = None):
+        """The last such day that isn't in the future."""
+        for y in [year] if year else (today.year, today.year - 1):
+            try:
+                d = today.replace(year=y, month=month, day=day)
+            except ValueError:
+                return None
+            if d <= today:
+                return d, f"{d:%B} {d.day}"
+        return None
+
+    span = None
+    if m := re.search(rf"\b(?:in |over |during )?(?:the )?(?:last|past) (?:{n} )?(minute|hour|day)s?\b", t):
+        k = num(m[1]) if m[1] else 1
+        span = now - timedelta(**{m[2] + "s": k}), now, f"the last {k} {m[2]}{'s' if k > 1 else ''}"
+    elif m := re.search(rf"\b(?:about |around )?(?:{n} (minute|hour)s?|half an hour) ago\b", t):  # roughly then
         back = timedelta(**{m[2] + "s": num(m[1])}) if m[1] else timedelta(minutes=30)
         slack = max(timedelta(minutes=10), back / 3)
-        return max(floor, now - back - slack), min(now, now - back + slack), "around " + m[0]
-    d, name = None, ""
-    if re.search(r"\bday before yesterday\b", t):
-        d, name = day - timedelta(days=2), "the day before yesterday"
-    elif re.search(r"\byesterday\b|\blast night\b", t):
-        d, name = day - timedelta(days=1), "yesterday"
-    elif re.search(r"\btoday\b|\btonight\b|\bthis (?:morning|afternoon|evening)\b", t):
-        d, name = day, "today"
-    elif m := re.search(rf"\b{n} days? ago\b", t):
-        d, name = day - timedelta(days=num(m[1])), m[0]
-    elif m := re.search(rf"\b(?:on|last|this) ({'|'.join(_DAYS)})\b", t):
-        d = day - timedelta(days=(day.weekday() - _DAYS.index(m[1])) % 7 or 7)
-        name = m[1].capitalize()
-    if d is None:
-        return floor, now, f"the last {MAX_DAYS} days"
-    part = next((p for p in _PARTS if re.search(rf"\b{p}\b", t)), "night" if "tonight" in t else None)
+        span = now - back - slack, min(now, now - back + slack), "around " + re.sub("^(about|around) ", "", m[0])
+    if span:
+        t = f"{t[:m.start()]}§{t[m.end():]}"
+
+    part = next((p for p in _PARTS if re.search(rf"\b(?:yesterday|this|last|in the|at|{'|'.join(_DAYS)}) {p}\b", t)), "night" if "tonight" in t else None)
+    mon = lambda w: next(i for i, x in enumerate(_MONTHS, 1) if x.startswith(w[:3]))  # noqa: E731
+    day = lambda a, b: int(a) if a else _ORD[b]  # noqa: E731
+    take(r"\bthe day before yesterday\b|\bday before yesterday\b", lambda m: (today - timedelta(days=2), "the day before yesterday"))
+    take(r"\byesterday(?: (?:morning|afternoon|evening|night))?\b|\blast (?:night|evening)\b", lambda m: (today - timedelta(days=1), "yesterday"))
+    take(r"\btoday\b|\btonight\b|\bthis (?:morning|afternoon|evening)\b", lambda m: (today, "today"))
+    take(rf"\b{n} days? ago\b", lambda m: ((d := today - timedelta(days=num(m[1]))), m[0].removeprefix("on ")))
+    take(rf"\b(?:last |this )?({'|'.join(_DAYS)})(?: (?:morning|afternoon|evening|night))?\b(?!s)", lambda m: (today - timedelta(days=(today.weekday() - _DAYS.index(m[1])) % 7 or 7), m[1].capitalize()))
+    take(rf"\b{_MON} (?:the )?(?:{_DAY})(?: (20\d\d))?\b(?!:)", lambda m: past(mon(m[1]), day(m[2], m[3]), int(m[4]) if m[4] else None))
+    take(rf"\b(?:the )?(?:{_DAY}) (?:of )?{_MON}(?: (20\d\d))?\b", lambda m: past(mon(m[3]), day(m[1], m[2]), int(m[4]) if m[4] else None))
+    take(r"\b(\d{1,2})/(\d{1,2})(?:/((?:20)?\d\d))?\b", lambda m: past(int(m[1]), int(m[2]), 2000 + int(m[3]) % 100 if m[3] else None))
+    for rx, (mo, d) in _FEAST.items():
+        take(rf"\b(?:{rx})\b", lambda m, mo=mo, d=d: past(mo, d))
+
+    def of_month(m):
+        d = day(m[1], m[2])
+        for back in (0, 1, 2):  # the last month that has had one
+            y, mo = divmod(today.year * 12 + today.month - 1 - back, 12)
+            if (v := past(mo + 1, d, y)):
+                return v
+        return None
+    if m := re.search(r"\bon the (?:(\d{1,2})(?:st|nd|rd|th)|(" + "|".join(sorted(_ORD, key=len, reverse=True)) + r"))\b(?! (?:time|thing|question|request|try|floor))", t):
+        v = of_month(m)
+        t = f"{t[:m.start()]}{'§' if v else '¤'}{t[m.end():]}"
+        days.append(v)
+
+    hour = None
+    if m := re.search(rf"\b(?:(at|around|about|near) )?(?:about |around )?(?:(\d{{1,2}}|{_HOURS})(?:[: ]([0-5]\d))? ?(?:o'clock )?([ap]m)|(noon|midday))\b", t):
+        h = 12 if m[5] else num(m[2])
+        if not 1 <= h <= 12:
+            return None
+        hour = (h % 12 + (12 if m[5] or m[4] == "pm" else 0), int(m[3] or 0), 60 if m[1] in ("around", "about", "near") else 30)
+    elif part and (m := re.search(rf"\b(?:(at|around|about) )(\d{{1,2}}|{_HOURS})(?::([0-5]\d))?(?: o'clock)?\b(?! ?(?:percent|%))", t)):  # "at 8 last night"
+        h = num(m[2])
+        if not 1 <= h <= 12:
+            return None
+        am = part == "morning" or part == "night" and (h < 5 or h == 12)
+        hour = (h % 12 + (0 if am else 12) + (24 if am and part == "night" else 0), int(m[3] or 0), 60 if m[1] != "at" else 30)
+    if hour:
+        t = f"{t[:m.start()]} § {t[m.end():]}"
+        t = re.sub(r"\b(?:in the|at) (?:morning|afternoon|evening|night)\b", " ", t) if part else t
+    elif part and days:
+        t = re.sub(r"\b(?:in the|at) (?:morning|afternoon|evening|night)\b", " ", t)
+    t = " ".join(re.sub(r"§(?: §)+", "§", " ".join(t.split())).split())
+    if None in days or "¤" in t or len(days) + bool(span) > 1 or span and hour or _LEFT.search(t):
+        return None
+    rest = t.replace("§", " ")
+    if span:
+        return max(floor, span[0]), span[1], span[2], rest
+    if not days and not hour:
+        return (floor, now, f"the last {MAX_DAYS} days", rest) if not part else None
+    d, name = days[0] if days else (today, "today")
+    if hour:
+        h, mi, slack = hour
+        if not days and at(d, h, mi) > now:
+            d, name = d - timedelta(days=1), "yesterday"
+        mid = at(d, h, mi)
+        if mid > now:
+            return None
+        say = f"{(h - 1) % 12 + 1}{f':{mi:02d}' if mi else ''} {'AM' if h % 24 < 12 else 'PM'}"
+        return mid - timedelta(minutes=slack), min(now, mid + timedelta(minutes=slack)), f"around {say} {name}, {mid:%A %B} {mid.day}", rest
     a, b = _PARTS[part] if part else (0, 24)
-    return at(d, a), min(now, at(d, b)), f"{name}{' ' + part if part else ''}, {d:%A %B} {d.day}"
+    if at(d, a) >= now:
+        return None
+    return at(d, a), min(now, at(d, b)), f"{name}{' ' + part if part else ''}, {d:%A %B} {d.day}", rest
 
 
 def _stem(w: str) -> str:
@@ -96,7 +192,7 @@ def _quote(s) -> str:
 
 def _secret(rec: dict) -> bool:
     s = f"{rec.get('question') or ''}\n{rec.get('spoken') or ''}"
-    return bool(_SECRETLIKE.search(s) or spoken._RANDOM.search(s) or any(r.search(x) for r in spoken._RULES for x in s.split("\n")))
+    return bool(_SECRETLIKE.search(s) or _LONG.search(_HARMLESS.sub(" ", s)) or spoken._RANDOM.search(s) or any(r.search(x) for r in spoken._RULES for x in s.split("\n")))
 
 
 def _records(since: float, until: float) -> list[dict]:
@@ -135,7 +231,10 @@ def note(question: str, device: str, now: float | None = None) -> str:
     if not room.is_personal(device) or not ASKS.search(_norm(question)):
         return ""
     t = datetime.fromtimestamp(now, tz()) if now else datetime.now(tz())
-    a, b, name = period(question, t)
+    if not (p := when(question, t)):
+        return ("[Voice log, for this question only. The time he names was NOT UNDERSTOOD, so nothing was looked up. Say plainly that you didn't get which time he means, "
+                "and ask for it, for example \"yesterday\", \"December 24\" or \"yesterday at 8 PM\". Never say that there was nothing.]")
+    a, b, name, rest = p
     head = f"[Voice log, for this question only. Time: {name}, his time zone."
     if b <= t - timedelta(days=MAX_DAYS):
         return f"{head} That is further back than the {MAX_DAYS} days this log is searched. Say so plainly; look in your chat or memory, and don't offer something else as if it were it.]"
@@ -144,7 +243,7 @@ def note(question: str, device: str, now: float | None = None) -> str:
     except OSError as e:
         print(f"[said] {type(e).__name__}: {e}", flush=True)
         return f"{head} It could not be read just now. Say that; don't say there was nothing.]"
-    want = topic(question)
+    want = topic(rest)
     hits = [r for r in recs if not want or _score(r, want)]
     held = [r for r in hits if _secret(r)]
     hits = [r for r in hits if r not in held]

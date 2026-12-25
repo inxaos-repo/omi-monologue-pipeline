@@ -950,7 +950,7 @@ def _drop(device: str, wake: dict, why: str, say: str | None = None) -> None:
     now = time.time()
     print(f"[heybob] {device}: no answer to {wake.get('question')!r}: {why}", flush=True)
     rec = {"ts": now, "device": device, "question": wake.get("question"), "chunk": wake.get("chunk"), "detected_at": wake.get("detected_at"),
-           "kind": "dropped", "reason": why, **({"spoken": say} if say else {})}
+           "kind": "dropped", "reason": why, **({"spoken": say} if say else {}), **({} if room.is_private(device) else {"shared": True})}
     try:
         turns.start(device, wake, now)
         if say:

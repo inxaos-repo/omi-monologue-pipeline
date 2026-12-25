@@ -127,7 +127,7 @@ def test_his_time_zone_not_the_servers(log, monkeypatch):
     ("What did I ask you on Wednesday?", "2026-12-23 00:00", "2026-12-24 00:00"), ("What did I ask you last Friday?", "2026-12-18 00:00", "2026-12-19 00:00"), ("What did I ask you two days ago?", "2026-12-23 00:00", "2026-12-24 00:00"),
     ("What did I say in the last two hours?", "2026-12-25 08:22:40", "2026-12-25 10:22:40"), ("What did I ask you an hour ago?", "2026-12-25 09:02:40", "2026-12-25 09:42:40"), ("What did I last ask you?", "2026-12-18 10:22:40", "2026-12-25 10:22:40")])
 def test_other_times(q, a, b):
-    x, y, _ = said.period(q, datetime.fromtimestamp(NOW, said.tz()))
+    x, y, *_ = said.when(q, datetime.fromtimestamp(NOW, said.tz()))
     assert (x.timestamp(), y.timestamp()) == (at(a), at(b))
 
 
@@ -197,3 +197,64 @@ def test_questions_about_earlier(q):
                                "What do my notes say about the loft?", "Did I lock the door?", "What did I eat yesterday?", "What did I say to him?"])
 def test_other_questions_get_no_log(log, q):
     assert not said.ASKS.search(said._norm(q)) and "oice log" not in prompt(q)
+
+
+# --- review of 6e974d0
+EVE = ("2026-12-24 00:00", "2026-12-25 00:00")
+
+
+@pytest.mark.parametrize("q,a,b", [
+    *[(f"What did I ask you about my music {d}?", *EVE) for d in ("on December 24", "on December 24th", "on Dec. 24", "on December twenty fourth", "on the 24th", "on the 24th of December", "on 24 December", "on 12/24", "on Christmas Eve", "December 24, 2026")],
+    ("What did I ask you on Christmas?", "2026-12-25 00:00", "2026-12-25 10:22:40"), ("What did I ask you on the 25th?", "2026-12-25 00:00", "2026-12-25 10:22:40"), ("What did I ask you on Christmas Eve in the evening?", "2026-12-24 17:00", "2026-12-25 00:00"),
+    ("What did I ask you at 8 PM yesterday?", "2026-12-24 19:30", "2026-12-24 20:30"), ("What did I ask you yesterday at 8 p.m.?", "2026-12-24 19:30", "2026-12-24 20:30"), ("What did I ask you at eight PM on December 24?", "2026-12-24 19:30", "2026-12-24 20:30"),
+    ("What did I ask you around noon yesterday?", "2026-12-24 11:00", "2026-12-24 13:00"), ("What did I ask you at 8:15 PM?", "2026-12-24 19:45", "2026-12-24 20:45"), ("What did I ask you at 9 AM?", "2026-12-25 08:30", "2026-12-25 09:30"),
+    ("What did I ask you at 8 last night?", "2026-12-24 19:30", "2026-12-24 20:30"), ("What did I ask you at 8 in the morning yesterday?", "2026-12-24 07:30", "2026-12-24 08:30"), ("What did I ask you Wednesday?", "2026-12-23 00:00", "2026-12-24 00:00"),
+    ("What did I ask you in the last 2 days?", "2026-12-23 10:22:40", "2026-12-25 10:22:40")])
+def test_dates_and_times(q, a, b):
+    x, y, *_ = said.when(q, datetime.fromtimestamp(NOW, said.tz()))
+    assert (x.timestamp(), y.timestamp()) == (at(a), at(b))
+
+
+@pytest.mark.parametrize("d", ["on December 24", "on Christmas Eve", "on the 24th", "at 8 PM yesterday", "yesterday around 8 PM"])
+def test_the_date_is_not_taken_for_the_subject(log, d):
+    assert '"Move my music to the loft."' in prompt(f"What did I ask you about my music {d}?")
+
+
+@pytest.mark.parametrize("d", ["last week", "this week", "two weeks ago", "last month", "last weekend", "at 8 yesterday", "at 8", "at midnight", "on February 30", "on the 32nd", "on 13/45", "between 3 PM and 5 PM", "after 5 PM", "before noon", "since yesterday", "since Monday",
+                               "on Thanksgiving", "in November", "in 2025", "yesterday and on Tuesday", "from Monday to Wednesday", "at lunchtime yesterday", "at 25 PM", "today at 8 PM", "this evening", "around sunset", "an hour before that, 3 days earlier", "at half past eight", "at quarter to nine", "the week before", "a year ago"])
+def test_any_other_time_is_not_understood_and_said_so(log, d):
+    p = prompt(f"What did I ask you about my music {d}?")
+    assert "NOT UNDERSTOOD" in p and "MATCHES" not in p and quoted(p) == [], d
+
+
+@pytest.mark.parametrize("q", ["What did I last ask you?", "What was the first thing I asked you?", "What did I ask you the other day?", "What did I just ask you?", "Did I ask you to set the volume to 40?", "What did I ask you earlier?"])
+def test_no_time_is_the_whole_log(q):
+    assert said.when(q, datetime.fromtimestamp(NOW, said.tz()))[2] == "the last 7 days"
+
+
+def test_an_older_date_says_it_is_too_far_back(log):
+    assert "further back" in prompt("What did I ask you about my music on December 10?") and "further back" in prompt("What did I ask you on Halloween?")
+
+
+@pytest.mark.parametrize("q,s", [("Play my music, it's 4815", "x"), ("Play music 48 15 16", "x"), ("Remember 555-0199 for the music shop", "x"), ("The music room is four eight one five", "x"), ("Play music 4,815", "x"), ("What's the gate code for the music hall", "x"), ("Play music, the safe combination is easy", "x"),
+                                 ("Buy music with the card number on file", "x"), ("Which account number pays for my music", "x"), ("Play music and tell me the wifi key", "x"), ("Play music", "The door code is on the fridge."), ("Play music 12-2024", "x")])
+def test_codes_are_left_out(log, q, s):
+    log([rec("2026-12-24 08:00:00", q, spoken=s)]); p = prompt("What did I ask you yesterday?")
+    assert quoted(p) == [] and "1 more left out" in p and q not in p
+
+
+@pytest.mark.parametrize("q", ["Play music from 1984", "Wake me at 10:30 PM with music", "Play the music of December 24, 2026", "Play music at 1030 pm", "Play the 12/24/2026 music mix", "Set the music volume to 40", "Play music from 1999 at 8:30"])
+def test_times_dates_and_years_are_no_codes(log, q):
+    log([rec("2026-12-24 08:00:00", q)]); assert len(quoted(prompt("What did I ask you yesterday?"))) == 1
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_guests_dropped_repeat_is_marked(log, monkeypatch, on):
+    import time
+    from omi_pipeline import ledger
+    guests.set_on(on, "telegram"); now = time.time(); ledger.admit("omi-wake", PHONE, "What's playing?", key="g1", ts=now - 1)
+    assert room.run(PE, "What's playing?")["kind"] == "duplicate"
+    r = json.loads(log.file.read_text().splitlines()[-1])
+    assert r["kind"] == "dropped" and bool(r.get("shared")) == on
+    if on:
+        assert "What's playing" not in said.note("What did I ask you in the last hour?", PHONE, now + 5).split("QUOTED")[-1]
