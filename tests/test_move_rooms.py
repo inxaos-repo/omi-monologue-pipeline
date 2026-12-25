@@ -13,7 +13,6 @@ NAMES = {"media_player.kitchen_ma": "Kitchen display", "media_player.office_ma":
 
 @pytest.fixture
 def rooms(house):  # noqa: F811
-    musicmove._moved.clear()
     for i, (e, n) in enumerate(NAMES.items()):
         house.s[e] = ma("idle", f"r{i}", n, 0.3)
     return house
