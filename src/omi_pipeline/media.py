@@ -124,6 +124,7 @@ _BY = [(1, re.compile(rf"^{_UP} (?P<o>.+?)(?: by)? {_N}{_UNIT}$")), (-1, re.comp
        (-1, re.compile(rf"^(?:(?:turn|bring|take) )?(?P<o>.+?) down(?: by)? {_N}{_UNIT}$")),
        (1, re.compile(rf"^(?:make )?(?P<o>it|the music|the volume) {_N}{_UNIT} (?:louder|higher)$")),
        (-1, re.compile(rf"^(?:make )?(?P<o>it|the music|the volume) {_N}{_UNIT} (?:quieter|softer|lower)$"))]
+_TO = re.compile(rf"^(?:set|put|turn|bring|raise|lower|increase|decrease|reduce) (?P<o>.+?)(?: up| down)? (?:to|at) {_N}{_UNIT}$")
 _AGAIN = re.compile(rf"^(?:another {_N}{_UNIT}|{_N.replace('?P<n>', '?P<n2>')}{_UNIT.replace('?P<u>', '?P<u2>')} more)(?: (?P<d>up|down|louder|quieter))?$")
 AMOUNT = re.compile(rf"^(?:by\b|(?:another )?{_N}\b)")  # "turn it up" ... "by 10": the number belongs to it
 AGAIN_S = 120
@@ -166,9 +167,9 @@ def _by(t: str) -> dict | None:
 
 def classify(text: str) -> dict | None:
     """-> {"cmd": ..., ["level": 0-100]} or None (fall through to the answer backend)."""
-    t = _norm(text)
+    t = by = _norm(text)
     if t and not _QUESTION.match(t):
-        by, prev = t, None
+        prev = None
         while prev != by:
             prev, by = by, re.sub(rf" ?\b{_FILLER}$", "", re.sub(rf"^{_FILLER}\b ?", "", by)).strip()
         if by and not _QUESTION.match(by) and (c := _by(by)):
@@ -182,8 +183,10 @@ def classify(text: str) -> dict | None:
     m = _VOL_RE.match(re.sub(r" ?(?:please|thanks)$", "", t))
     if m:
         n = _num(m.group(1) or m.group(2) or "")
-        if n is not None:
-            return {"cmd": "volume_set", "level": n}
+        if n is not None:  # a bare number is on the player's own scale; "half" and "max" are not
+            return {"cmd": "volume_set", "level": n, **({"percent": True} if re.search(r"%|percent|per cent|half|max|full", t) else {})}
+    if (m := _TO.match(by)) and (place := _place(m["o"])) is not None and (n := _ONES.get(m["n"]) or _num(m["n"])) is not None:
+        return {"cmd": "volume_set", "level": n, **({"percent": True} if m["u"] in ("%", "percent", "per cent") else {}), **({"target": place} if place else {})}
     core = _strip(t)
     # 'turn it up' -> 'turn up' after object strip; 'turn the music down' likewise
     # 2nd pass: drop every object/app/device word too ('pause the music' -> 'pause')
@@ -361,14 +364,27 @@ def to_resume(q: str) -> bool:
 
 # --- a receiver plays through real speakers: no big jumps by voice (a misheard "volume 100")
 STEP, JUMP = 0.05, 0.10
+NAMED = 0.25  # "by 15": the amount he names, at most this much louder in one go
 
 
 def steps(entity: str) -> int:
-    """How many steps its own scale has, from OMI_VOLUME_STEPS: {"media_player.<receiver>": 80}. "By 10" means ten of those; else 10 %."""
+    """How many steps its own scale has, from OMI_VOLUME_STEPS: {"media_player.<receiver>": 80}. A bare number is on that scale, the number
+    on its display: "40" is half, "by 10" is ten of them. Without a setting it is per cent. "40 percent" is always per cent."""
     try:
         return max(1, int(json.loads(os.environ.get("OMI_VOLUME_STEPS") or "{}").get(entity) or 100))
     except (ValueError, AttributeError, TypeError):
         return 100
+
+
+def _on_scale(n: int, scale: int) -> float:
+    """The level for step n. Players cut the decimals off after multiplying, and 0.29 * 100 is 28.999."""
+    lvl = round(n / scale, 4)
+    return lvl if int(lvl * scale) == n else round(lvl + 0.1 / scale, 4)
+
+
+def shown(entity: str, lvl: float, percent: bool = False) -> str:
+    """A level in the words he uses for this player."""
+    return f"{lvl * 100:.0f} percent" if percent and steps(entity) != 100 else f"{lvl * steps(entity):.0f}"
 
 
 _ups: dict[str, dict] = {}  # receiver -> {level, n, t}: volume_up calls in a row by the agent
@@ -509,14 +525,15 @@ def plan(cmd: dict, player: dict) -> tuple[str, dict, str]:
     cur = (player.get("attributes") or {}).get("volume_level")
     if c == "volume_by":
         return _plan_by(cmd, eid, 0.5 if cur is None else float(cur))
+    scale = 100 if cmd.get("percent") else steps(eid)
     if on_receiver(eid):
         cur = float(cur)
-        lvl = cmd["level"] / 100 if c == "volume_set" else cur + (STEP if c == "volume_up" else -0.1)
-        lvl, short = round(min(1.0, max(0.0, lvl), cur + JUMP), 3), lvl > cur + JUMP + 0.001
+        lvl = cmd["level"] / scale if c == "volume_set" else cur + (STEP if c == "volume_up" else -0.1)
+        lvl, short = round(min(1.0, max(0.0, lvl), cur + JUMP), 4 if steps(eid) != 100 else 3), min(lvl, 1.0) > cur + JUMP + 0.001
         return "volume_set", {"entity_id": eid, "volume_level": lvl}, (
-            f"I stopped at {lvl * 100:.0f}. Say it again to go higher." if short else f"Volume {lvl * 100:.0f}.")
+            f"I stopped at {shown(eid, lvl, cmd.get('percent'))}. Say it again to go higher." if short else f"Volume {shown(eid, lvl, cmd.get('percent'))}.")
     if c == "volume_set":
-        lvl = cmd["level"] / 100
+        lvl = cmd["level"] / scale
     else:
         cur = 0.5 if cur is None else float(cur)
         lvl = cur + (0.1 if c == "volume_up" else -0.1)
@@ -525,18 +542,18 @@ def plan(cmd: dict, player: dict) -> tuple[str, dict, str]:
 
 
 def _plan_by(cmd: dict, eid: str, cur: float) -> tuple[str, dict, str]:
-    """One call to the level that many steps away, on the player's own scale. On a receiver or Spotify never more than JUMP louder in one go."""
+    """One call to the level that many steps away, on the player's own scale. On a receiver or Spotify never more than NAMED louder in one go."""
     scale = steps(eid)
     at, by = round(cur * scale), cmd["by"] if cmd["unit"] == "step" else round(cmd["by"] * scale / 100) or (1 if cmd["by"] > 0 else -1)
-    top = min(scale, int((cur + JUMP) * scale + 0.01)) if on_receiver(eid) and by > 0 else scale
+    top = min(scale, int((cur + NAMED) * scale + 0.01)) if on_receiver(eid) and by > 0 else scale
     to = max(0, min(at + by, max(top, at)))
-    did, data = abs(to - at), {"entity_id": eid, "volume_level": round(to / scale, 4)}
+    did, data = abs(to - at), {"entity_id": eid, "volume_level": _on_scale(to, scale)}
     if not did:
         return "volume_set", data, "It's as loud as it goes." if by > 0 else "It's at zero already."
     size = f"{did} step{'s' if did > 1 else ''}" if scale != 100 and cmd["unit"] == "step" else ""
     if to < at + by and to < scale:
         return "volume_set", data, f"Up {size or did}, the most in one go. Say it again to go higher."
-    return "volume_set", data, f"{'Up' if by > 0 else 'Down'} {size}." if size else f"Volume {round(to * 100 / scale)}."
+    return "volume_set", data, f"{'Up' if by > 0 else 'Down'} {size}." if size else f"Volume {shown(eid, to / scale, cmd['unit'] == 'percent')}."
 
 
 def track(state: dict | None) -> str | None:
