@@ -40,7 +40,7 @@ def dash(srv, tmp_path, monkeypatch):  # noqa: F811
                     return self.out(400, {"problem": "ecaz does not show cameras"})
                 if self.command == "POST" and named and (not st["online"][sc] or st["vanish"]):
                     return self.out(409, {"problem": f"{sc} is offline"})
-                st[sc] = None if self.command == "DELETE" else {"camera": b.get("camera"), "panel": b.get("panel"), "title": "K2 Pro camera" if b.get("camera") else None, "secondsLeft": b["minutes"] * 60}
+                st[sc] = None if self.command == "DELETE" else {"camera": b.get("camera"), "panel": b.get("panel"), "list": b.get("list"), "title": "K2 Pro camera" if b.get("camera") else None, "secondsLeft": b["minutes"] * 60}
             self.out(code, {"showing": st[sc], **({"screen": sc, "online": st["online"][sc]} if st["new"] else {})})
 
         def out(self, c, o):
@@ -222,3 +222,29 @@ def test_the_observer_has_its_name_and_keeps_only_the_loft_screen_on(lit, dash):
     r = json.loads(dash("status", PINE)[0])
     assert r["showing"] == "the Observer (the tabletop camera)" and r["screen"].startswith("on")
     assert lit("status", **off).startswith("on") and lit("status", PE, **off).startswith("asleep")
+
+
+# --- "show me your list"
+@pytest.mark.parametrize("dev,screen,on", [(PE, "wallach", "Wallach"), (PINE, "ecaz", "the Loft screen")])
+def test_the_list_on_the_screen_of_the_room(dash, dev, screen, on):
+    setup(dash.mp, "ecaz"); text, err = dash("list", dev); r = json.loads(text)
+    assert not err and r["showing"] == "your list" and r["on"] == on and r["seconds_left"] == 600
+    assert [b for m, q, b in dash.st["calls"]] == [{"list": True, "minutes": 10.0}]  # nothing of the list itself: the dashboard's copy has no private items
+    assert dash.st["ecaz" if screen == "wallach" else "wallach"] is None
+    assert json.loads(dash("status", dev)[0])["showing"] == "your list" and dash("clear", dev)[0].startswith("Cleared")
+
+
+@pytest.mark.parametrize("dev", [PHONE, "kitchen-pi"])
+def test_the_list_from_an_unknown_room_asks_which_screen(dash, dev):
+    text, err = dash("list", dev); assert err and "Ask: on Wallach" in text and dash.st["calls"] == []
+    assert json.loads(dash("my list", dev, screen="ecaz")[0])["on"] == "the Loft screen"
+
+
+@pytest.mark.parametrize("m,ok", [(60, True), (61, False), (0, False), (45, True)])
+def test_how_long_the_list_stays(dash, m, ok):
+    text, err = dash("list", PE, minutes=m); assert err != ok and (ok or "at most 60" in text)
+    assert dash("downloads", PE, minutes=45)[1]
+
+
+def test_the_list_that_did_not_come_up(dash):
+    dash.st["online"]["wallach"] = False; assert "offline" in dash("list", PE)[0]

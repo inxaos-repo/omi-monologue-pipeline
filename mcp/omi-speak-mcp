@@ -134,16 +134,16 @@ PANELS = tuple(dict.fromkeys(p for s in SCREENS.values() for p in s["panels"]))
 WALLACH_TOOL = {
     "name": "wallach_show",
     "description": "Show something on a big screen for a few minutes: Wallach (living room) or Ecaz (Loft). Use it for 'show me the K2 / "
-                   "printer camera', 'show the downloads', 'clear the screen'. Pass the device from the request: it decides the screen. "
+                   "printer camera', 'show the downloads', 'show me your list' (what Bob is working on), 'clear the screen'. Pass the device from the request: it decides the screen. "
                    "Pass screen only if they named one; that wins. The normal page comes back by itself. Say it is showing only if the "
                    "result says showing, and if a screen is offline or can't show it, say that; never use the other screen instead.",
     "inputSchema": {"type": "object", "properties": {
-        "what": {"type": "string", "description": "k2-camera (live video of the K2 Pro printer, not on Ecaz), one of the panels "
+        "what": {"type": "string", "description": "k2-camera (live video of the K2 Pro printer, not on Ecaz), list (Bob's list), one of the panels "
                  + ", ".join(PANELS) + ", or: clear (back to the normal page; also ends the Observer), status (what is showing now). "
                  "saturn-camera is refused."},
         "device": {"type": "string", "description": "the speaker address from the request"},
         "screen": {"type": "string", "description": "wallach or ecaz, only if they named it"},
-        "minutes": {"type": "number", "default": 5, "description": "How long, above 0 and at most 30."}},
+        "minutes": {"type": "number", "description": "How long, above 0 and at most 30; the list: 10 unless they say otherwise, at most 60."}},
         "required": ["what"]},
 }
 SATURN = ("Not shown: the Saturn camera is off on purpose. Each look can use up one of the printer's two video slots, "
@@ -186,8 +186,8 @@ def screen_state(screen, showing):
     return "unknown (could not check whether the screen is awake)"
 
 
-def which_screen(a):
-    """-> (name, None) or (None, why not). A named screen wins, else the one in the speaker's room, else Wallach."""
+def which_screen(a, ask=False):
+    """-> (name, None) or (None, why not). A named screen wins, else the one in the speaker's room, else Wallach, or with ask: a question."""
     named = str(a.get("screen") or "").strip().lower()
     if not named and VOICE and not a.get("device"):
         return None, "Not shown: pass device, the speaker address from the request. It decides which screen is meant."
@@ -196,6 +196,8 @@ def which_screen(a):
             named = _ingest("GET", "/v1/speaker?" + urllib.parse.urlencode({"device": str(a.get("device") or "")}), timeout=4).get("screen") or ""
         except Exception as e:  # noqa: BLE001 - don't guess: it could be the other room
             return None, f"Failed: could not find out which screen belongs to this speaker ({type(e).__name__})."
+    if not named and ask:
+        return None, "Not shown yet: nobody knows which room this came from. Ask: on Wallach in the living room, or on the Loft screen? Then call again with screen."
     named = named or "wallach"
     if named not in SCREENS:
         return None, f"Not shown: there is no screen called {named[:40]}. There are Wallach and Ecaz."
@@ -207,15 +209,17 @@ def wallach_show(a):
     what = "-".join(str(a.get("what") or "").lower().replace("_", " ").replace("-", " ").split())
     if "saturn" in what:
         return SATURN, True
-    if what not in ("k2-camera", "clear", "status", *PANELS):
-        return "Not shown: use k2-camera, " + ", ".join(PANELS) + ", clear or status.", True
+    what = "list" if what in ("your-list", "my-list", "the-list", "bobs-list", "bob's-list") else what
+    if what not in ("k2-camera", "list", "clear", "status", *PANELS):
+        return "Not shown: use k2-camera, list, " + ", ".join(PANELS) + ", clear or status.", True
+    usual, most = (10, 60) if what == "list" else (5, 30)
     try:
-        minutes = float(5 if a.get("minutes") is None else a["minutes"])
+        minutes = float(usual if a.get("minutes") is None else a["minutes"])
     except (TypeError, ValueError):
         minutes = 0
-    if not 0 < minutes <= 30:
-        return "Not shown: minutes must be above 0 and at most 30.", True
-    screen, why = which_screen(a)
+    if not 0 < minutes <= most:
+        return f"Not shown: minutes must be above 0 and at most {most}.", True
+    screen, why = which_screen(a, ask=what == "list")
     if why:
         return why, True
     c = SCREENS[screen]
@@ -235,7 +239,8 @@ def wallach_show(a):
         if what == "clear":
             _spotlight("DELETE", screen=q)
         elif what != "status":
-            _spotlight("POST", {"camera": "k2", "minutes": minutes} if what == "k2-camera"
+            # the list itself isn't sent from here: the dashboard has its own copy, without the private items
+            _spotlight("POST", {"camera": "k2", "minutes": minutes} if what == "k2-camera" else {"list": True, "minutes": minutes} if what == "list"
                        else {"panel": what, "minutes": minutes}, q)
         after = _spotlight("GET", screen=q)
         s = after.get("showing")  # what the dashboard has now, not what was asked for
@@ -254,10 +259,10 @@ def wallach_show(a):
     if not s:
         return (f"Nothing special is showing on {c['say']}, just the normal page.", False) if what == "status" else \
             ("Failed: the dashboard took the request but is not showing it.", True)
-    if what != "status" and (s.get("camera") != "k2" if what == "k2-camera" else s.get("panel") != what):
+    if what != "status" and (s.get("camera") != "k2" if what == "k2-camera" else not s.get("list") if what == "list" else s.get("panel") != what):
         return "Failed: the dashboard is showing something else.", True
     name = (f"live video, {s.get('title')}" if s.get("camera") else f"the {s['panel']} panel" if s.get("panel")
-            else "the Observer (the tabletop camera)" if s.get("observer")
+            else "your list" if s.get("list") else "the Observer (the tabletop camera)" if s.get("observer")
             else "a card from Bob")
     return json.dumps({"showing": name, "on": c["say"], "seconds_left": s.get("secondsLeft"), "screen": screen_state(screen, s)}), False
 
