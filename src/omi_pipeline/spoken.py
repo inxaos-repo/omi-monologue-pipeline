@@ -46,6 +46,26 @@ def wakes(text: str) -> bool:
     return bool(_WAKE.search(t) or _OURS.search(t))
 
 
+# Where "hey Bob" is what he is to say, or the wake word's name, leaving out the "hey" is wrong, and "say Bob" wakes the speaker as well. "Hey plus
+# Bob" doesn't: never in Bob's own voice, clean and in three simulated rooms, also at the low cutoff.
+_NAMED = re.compile(r"(\b(?:say(?:ing|s)?|said|heard|hear|wake[ -]?(?:word|phrase)s?(?: (?:is|was|are|now|to|called|on|for|as|still))*)[\s:,]*[\"'\u201c\u2018*_]*)"
+                    r"hey[\W_]*bob(?![a-z0-9])(?!['\u2019]s\b)", re.I)
+_SAY_BOB = re.compile(r"(?<![a-z0-9'\u2019-])(say)([\s\"'\u201c\u2018*_]+)(?=bob(?![a-z0-9]|['\u2019]s\b))(?=bob[\"'\u201d\u2019*_]*(?P<next> [a-z]+|))", re.I)
+_NO_VERB = set("and or to if when again twice once out instead first then for with in on at before after but aloud loudly please now from as so because while three four five".split())
+
+
+def _say_bob(m: re.Match) -> str:
+    """"They say Bob is nice" -> "They say that Bob is nice"; "Just say Bob" -> "Just say the name Bob"."""
+    w = m["next"].strip().lower()
+    return m[1] + (" that" if w and w not in _NO_VERB else " the name") + m[2]
+
+
+def _own_voice(t: str) -> str:
+    """The few phrases without a "hey Bob" that wake a speaker when Bob's own voice says them, in words that don't. "Pay Bob", "may Bob" and
+    "kabob" stay: nothing that means the same is both natural and quiet ("kebab" woke it in half the takes)."""
+    return _SAY_BOB.sub(_say_bob, t)
+
+
 def _without_hey(t: str) -> str:
     """"Hey boss, all done." -> "Boss, all done."; "say hey Bob" -> "say Bob"."""
     out, at = "", 0
@@ -59,12 +79,12 @@ def _without_hey(t: str) -> str:
 
 def reword(text: str) -> str:
     """An answer without a wake phrase, ours or anyone else's; the rest is said as it was. "Hey Google" -> "Google", "Hey Bob" -> "Bob",
-    "Alexa" -> "the Amazon assistant"."""
+    "Alexa" -> "the Amazon assistant", "say Bob" -> "say the name Bob"."""
     if not wakes(text):
-        return text
+        return _own_voice(text or "")
     t = unicodedata.normalize("NFKC", text)
     while (n := _WAKE.sub(lambda m: {"alexa": "the Amazon assistant", "siri": "the Apple assistant"}.get(
-            w := re.findall(r"[a-z]+", m.group().lower())[-1], w.capitalize()), _without_hey(t))) != t:
+            w := re.findall(r"[a-z]+", m.group().lower())[-1], w.capitalize()), _own_voice(_without_hey(_NAMED.sub(r"\1hey plus Bob", t))))) != t:
         t = n
     return t
 
