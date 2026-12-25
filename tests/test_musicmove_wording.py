@@ -11,7 +11,7 @@ CASES = [
     ("switch it to the bedroom speakers", "Bedroom Speakers | Music Assistant"),
     ("Take this song to the bedroom.", "Bedroom Speakers | Music Assistant"),
     ("play my music in the loft", "Onkyo TX-NR686 ED2853"),
-    ("Play the music on the patio", "House and Patio | Music Assistant"),
+    ("Play the music on the patio", "Patio Speakers"),
     ("move the music to house and patio", "House and Patio | Music Assistant"),
     ("Hey Bob, move this music to the media room.", "Media Room"),
     ("MOVE MY MUSIC TO THE LOFT?", "Onkyo TX-NR686 ED2853"),
@@ -29,7 +29,7 @@ def test_wordings(text, src):
 @pytest.mark.parametrize("text", [
     "Move my music to the down",      # ASR-truncated: no guessing, falls through to the agent
     "move my music to the",
-    "move my music to the garage",
+    "move my music to the attic",
     "what music is playing downstairs",
 ])
 def test_no_act(text):

@@ -240,7 +240,8 @@ def several(states: list[dict]) -> str | None:
            and (p.get("attributes") or {}).get("source")]
     if len(on) < 2:
         return None
-    names = [str((p.get("attributes") or {}).get("friendly_name") or p["entity_id"].split(".")[1].replace("_", " ")) for p in on]
+    from . import musicmove
+    names = [musicmove.clean_name(p) or p["entity_id"].split(".")[1].replace("_", " ") for p in on]
     return f"Music is playing in {len(on)} places: {', '.join(names[:-1])} and {names[-1]}. Tell me which one."
 
 
@@ -600,7 +601,7 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
         musicmove.heard(cmd["cmd"])
         if cmd["cmd"] in VOLUME:
             duck.release_for_volume(device)  # "louder" counts from the real level, not from the dip
-        st = haact.states(max_age=0) or []  # live mirror, else a fresh fetch
+        st = musicmove.after_move(haact.states(max_age=0) or [])  # live mirror, else a fresh fetch
         by = {s.get("entity_id"): s for s in st}
         named = cmd.get("target") or None
         if cmd.get("again") and _last_by.get("device") != device:
