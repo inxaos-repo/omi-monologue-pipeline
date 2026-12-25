@@ -31,23 +31,40 @@ _RANDOM = re.compile(r"(?<![\w/.-])(?=[\w+=-]*[a-z])(?=[\w+=-]*[A-Z])(?=[\w+=-]*
 
 # Said by our speakers, these start someone else's assistant, which has no gate at all.
 _WAKE = re.compile(r"\b(?:hey|hi|hello|hallo|ok|okay|okey)(?:[\W_]+there)?[\W_]*(?:google|nabu|siri|jarvis|mycroft|cortana|bixby|copilot|gemini)\b|\balexa\b|\bsiri\b", re.I)
-WAKES = "NOT SPOKEN: it contains another assistant's wake phrase, and that assistant would act on it. Say it without the phrase."
+# Our own speakers listen for "Hey Bob", and the model also takes these for it: every "hey ..." that woke it in 10 % of the test clips or
+# more, clean or noisy. "Bob" alone, "tell Bob" or "my boss" don't, so they stay. A speaker must not wake itself, or the one in the next room.
+_OURS = re.compile(r"(?<![a-z0-9])(?:(?:hey+|ey|ay)[\W_]*)+(?=(?:bob[a-z]*|(?:ball|baba|bog|bomb|bach|bop|bub|bottle|box|boss|bar|barb|barbara|bot|bro|bud|dog|cob|mob|mom|pop|rob)(?:e?s)?)(?![a-z0-9]))"
+                   r"|(?<![a-z0-9])hay[\W_]*(?=bob(?:b?y|bie)?(?![a-z0-9]))", re.I)
+WAKES = "NOT SPOKEN: it contains a wake phrase, or something that sounds like one, and a speaker would act on it. Say it without the phrase, for example without the \"hey\"."
 # speech made from text by Home Assistant or Google, played as if it were music
 _TTS_MEDIA = re.compile(r"media-source:/*tts\b|/api/tts_|translate_tts", re.I)
 AS_MEDIA = "NOT SPOKEN: speech is not played as media. Use the speak tool."
 
 
 def wakes(text: str) -> bool:
-    return bool(_WAKE.search(unicodedata.normalize("NFKC", text or "")))
+    t = unicodedata.normalize("NFKC", text or "")
+    return bool(_WAKE.search(t) or _OURS.search(t))
+
+
+def _without_hey(t: str) -> str:
+    """"Hey boss, all done." -> "Boss, all done."; "say hey Bob" -> "say Bob"."""
+    out, at = "", 0
+    for m in _OURS.finditer(t):
+        out += t[at:m.start()]
+        at = m.end()
+        if m.group()[0].isupper():
+            out, at = out + t[at].upper(), at + 1
+    return out + t[at:]
 
 
 def reword(text: str) -> str:
-    """An answer without anyone else's wake phrase; the rest is said as it was. "Hey Google" -> "Google", "Alexa" -> "the Amazon assistant"."""
+    """An answer without a wake phrase, ours or anyone else's; the rest is said as it was. "Hey Google" -> "Google", "Hey Bob" -> "Bob",
+    "Alexa" -> "the Amazon assistant"."""
     if not wakes(text):
         return text
     t = unicodedata.normalize("NFKC", text)
     while (n := _WAKE.sub(lambda m: {"alexa": "the Amazon assistant", "siri": "the Apple assistant"}.get(
-            w := re.findall(r"[a-z]+", m.group().lower())[-1], w.capitalize()), t)) != t:
+            w := re.findall(r"[a-z]+", m.group().lower())[-1], w.capitalize()), _without_hey(t))) != t:
         t = n
     return t
 
