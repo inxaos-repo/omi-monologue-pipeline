@@ -335,9 +335,15 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return None
                 from . import outreach
                 return self._reply(200, {**speak.public(item), **outreach.speak_meta(item["id"])})
+            if u.path == "/v1/speak/result":
+                try:
+                    r = speak.result(q.get("id", ""), float(q.get("wait", 0)))
+                except ValueError:
+                    return self._reply(400, {"error": "bad wait"})
+                return self._reply(200 if r else 404, r or {"error": "unknown id"})
             if u.path == "/v1/speak/audio":
                 item = speak.get(q.get("id", ""))
-                if not item:
+                if not item or item.get("outcome") not in (None, "said"):  # its text went to Telegram: not spoken after that
                     return self._reply(404, {"error": "unknown or expired id"})
                 if not speak.tts_url():
                     return self._reply(503, {"error": "OMI_TTS_URL not set"})
@@ -366,6 +372,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                             n += len(chunk)
                 except (OSError, ValueError) as e:
                     log(f"speak {item['id']} stream aborted after {n} B: {e}")
+                    item["pcm_bytes"] = float("inf")  # whatever the phone got, it was not all of it
+                item.setdefault("pcm_bytes", n)
                 metrics.inc("omi_speak_rendered_total", device=item["device"])
                 log(f"speak {item['id']} rendered {n} B ({n / 2 / speak.SAMPLE_RATE:.1f}s audio) "
                     f"tts_first_byte={int((first or 0) * 1000)}ms total={int((time.time() - t0) * 1000)}ms")
@@ -393,6 +401,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     metrics.set_gauge(f"omi_speak_last_{k}", v, device=device)
                 metrics.inc("omi_speak_played_total", device=device)
                 from . import playback
+                speak.on_played(str(data.get("id", "")), data)
                 w = playback.record(intake, device, speak.get(str(data.get("id", ""))), data)
                 fu = turns.on_played(str(data.get("id", "")), (w or {}).get("start"), (w or {}).get("end"))
                 if not fu:
@@ -452,7 +461,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             device = item["device"]
             metrics.inc("omi_speak_queued_total", device=device)
             log(f"speak queued {item['id']} for {device} ({len(item['text'])} chars, {item['source']})")
-            return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"]), "next": speak.NEXT})
+            return self._reply(202, {"id": item["id"], "device": device, "chars": len(item["text"]), "next": speak.NEXT,
+                                     **({"confirm": True} if speak.managed(device) else {})})
 
         def _text_turn(self, body: bytes):
             """POST /v1/voice/text-turn {device, text, ha_conversation_id?, satellite?}: a room speaker turn (room.py).
