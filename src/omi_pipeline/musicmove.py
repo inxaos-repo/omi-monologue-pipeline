@@ -745,3 +745,11 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
                                 "It starts from the beginning of the song." if not sought else "", lost.strip()) if x)
     text = f"Playing {where}, through Music Assistant." + (f" {note}" if note else "")
     return {**done, "spoken": text, **({"note": text} if note else {}), "service": "music_assistant.play_media", "entities": [ma["entity_id"]], "carried": kind}
+
+
+def for_agent(r: dict, asked_aloud: bool) -> dict:
+    """The result as an agent reads it. "spoken": "Music moved downstairs." looked as if that had been said: the agent kept quiet, the music had moved, and all he
+    heard was "Still working on it" (2026-12-25 15:03)."""
+    if not asked_aloud or not r.get("spoken"):
+        return r
+    return {**{k: v for k, v in r.items() if k not in ("spoken", "handled")}, "say": r["spoken"], "note": "NOT SAID YET, nobody has heard this. Say it now with speak, on the speaker that asked."}

@@ -577,7 +577,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 r = musicmove.execute(cmd, device=j.get("device") or (ot or {}).get("device"),
                                       turn_id=j.get("turn_id") or (ot or {}).get("turn_id"),
                                       transcript=j.get("transcript") or (ot or {}).get("transcript"))
-                return self._reply(200, {**r, "cmd": cmd})
+                return self._reply(200, {**musicmove.for_agent(r, bool(j.get("device") or j.get("turn_id"))), "cmd": cmd})
             if u.path == "/v1/ha/call":
                 if n > 16384:
                     return self._reply(413, {"error": "too large"})
