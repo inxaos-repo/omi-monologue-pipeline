@@ -182,3 +182,43 @@ def test_no_or_a_broken_setting_trusts_no_template(monkeypatch):
     for v in ("", "[1", "[]", '{"automation.screen": null}'):
         monkeypatch.setenv("OMI_KNOWN_TEMPLATES", v)
         assert not hagate.known_template("automation.screen", KNOWN)
+
+
+LOFT = ["light.loft_a", "light.loft_b", "light.desk?", "timer.awake?"]
+
+
+@pytest.fixture
+def lit(dash, monkeypatch):
+    now = {}
+    monkeypatch.setattr(haact, "configured", lambda: True)
+    monkeypatch.setattr(haact, "search", lambda q, domain=None, **k: [{"entity_id": e, "state": s} for e, s in now.items() if e.startswith(domain + ".")])
+    dash.conf.write_text(json.dumps({**json.loads(dash.conf.read_text()), "screen_lights": {"wallach": ["light.living"], "ecaz": LOFT}}))
+    setup(dash.mp, "ecaz")
+
+    def ask(what="health", device=PINE, **states):
+        now.clear(); now.update({k.replace("__", "."): v for k, v in states.items()})
+        return json.loads(dash(what, device)[0])["screen"]
+    return ask
+
+
+def test_the_loft_screen_is_not_called_on_when_its_lights_are_off(lit):
+    off = {"light__loft_a": "off", "light__loft_b": "off", "light__living": "on"}
+    assert lit(**off, light__desk="off", timer__awake="idle").startswith("asleep") and "Loft light" in lit(**off)
+    assert lit(**off, light__desk="unavailable", timer__awake="unavailable").startswith("asleep")  # a dead plug says nothing
+    assert lit(**off, light__desk="on").startswith("on") and lit(**{**off, "light__loft_b": "on"}).startswith("on")
+    assert lit(**{**off, "light__loft_b": "unavailable"}).startswith("unknown") and lit().startswith("unknown")
+    assert "Observer" in lit(**off, timer__awake="active")  # a panel over it
+
+
+def test_each_screen_has_its_own_lights(lit, dash):
+    assert lit(device=PE, light__living="off", light__loft_a="on").startswith("asleep") and lit(device=PE, light__living="on").startswith("on")
+    c = json.loads(dash.conf.read_text()); dash.conf.write_text(json.dumps({**c, "screen_lights": ["light.living"]}))  # the list of today is Wallach's
+    assert lit(device=PE, light__living="on").startswith("on") and lit(light__living="on").startswith("unknown")
+
+
+def test_the_observer_has_its_name_and_keeps_only_the_loft_screen_on(lit, dash):
+    off = {"light__loft_a": "off", "light__loft_b": "off", "light__living": "off"}
+    dash.st["ecaz"] = dash.st["wallach"] = {"observer": True, "secondsLeft": 600}
+    r = json.loads(dash("status", PINE)[0])
+    assert r["showing"] == "the Observer (the tabletop camera)" and r["screen"].startswith("on")
+    assert lit("status", **off).startswith("on") and lit("status", PE, **off).startswith("asleep")
