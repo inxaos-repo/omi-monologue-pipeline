@@ -40,7 +40,7 @@ const wider = (v, own) => v && typeof v === "object" && Object.entries(v).some((
   (k === "agentId" && x && !own.includes(x)) || (k === "sessionKey" && x) || (k === "sessionTarget" && !["isolated", "current"].includes(x)) ||
   (k === "kind" && !["agentTurn", "at", "every", "cron"].includes(x)) || wider(x, own));
 
-const unwrap = (tool, params) => {
+export const unwrap = (tool, params) => {
   if (tool === "dispatch_action") { tool = String(params.id ?? ""); params = params.args ?? {}; }
   const m = /^mcp:[^:]+:(.+)$/.exec(tool);
   return { tool: m ? m[1] : tool, params: params && typeof params === "object" ? params : {} };

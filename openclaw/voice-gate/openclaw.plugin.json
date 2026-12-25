@@ -2,17 +2,122 @@
   "id": "voice-gate",
   "name": "Voice gate",
   "description": "Limits what a spoken request can do without Damon's OK in Telegram.",
-  "activation": {"onStartup": true},
+  "activation": {
+    "onStartup": true
+  },
   "configSchema": {
-    "type": "object", "additionalProperties": false,
+    "type": "object",
+    "additionalProperties": false,
     "properties": {
-      "laneAgents": {"type": "array", "items": {"type": "string"}, "default": ["voice", "voice-room"]},
-      "sharedAgents": {"type": "array", "items": {"type": "string"}, "default": ["voice-room"]},
-      "jobAgents": {"type": "array", "items": {"type": "string"}, "default": ["voice-job"]},
-      "freeServers": {"type": "array", "items": {"type": "string"}, "default": ["omi", "monitor"]},
-      "noShell": {"type": "boolean", "default": false},
-      "shellHost": {"type": "string", "enum": ["", "node"], "default": ""},
-      "scratch": {"type": "string", "default": "/tmp/voice-job/"}
+      "laneAgents": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "voice",
+          "voice-room"
+        ]
+      },
+      "sharedAgents": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "voice-room"
+        ]
+      },
+      "jobAgents": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "voice-job"
+        ]
+      },
+      "freeServers": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "omi",
+          "monitor"
+        ]
+      },
+      "noShell": {
+        "type": "boolean",
+        "default": false
+      },
+      "shellHost": {
+        "type": "string",
+        "enum": [
+          "",
+          "node"
+        ],
+        "default": ""
+      },
+      "scratch": {
+        "type": "string",
+        "default": "/tmp/voice-job/"
+      },
+      "recentVoice": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": false
+          },
+          "agentId": {
+            "type": "string"
+          },
+          "sessionKey": {
+            "type": "string"
+          },
+          "senderId": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "tokenFile": {
+            "type": "string"
+          },
+          "rooms": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 50,
+            "maximum": 800,
+            "default": 300
+          },
+          "windowMin": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 240,
+            "default": 60
+          },
+          "maxLines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "default": 8
+          },
+          "maxChars": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 4000,
+            "default": 1500
+          }
+        }
+      }
     }
   }
 }
