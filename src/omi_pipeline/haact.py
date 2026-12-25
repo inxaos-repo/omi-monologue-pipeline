@@ -18,11 +18,13 @@ Anything ambiguous returns a fallback reason and the turn goes to the voice agen
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import threading
 import time
+import urllib.error
 from collections import OrderedDict
 from pathlib import Path
 
@@ -332,28 +334,41 @@ def _ws_drop() -> None:
         c.close()
 
 
+class NotKnown(Exception):
+    """Sent, and no answer: it may have been carried out. Never sent again, whatever the service: a second skip or step up is wrong as well."""
+
+
+# Home Assistant answers these when they are done: a clip has been played, a script has run
+_BLOCKING = {("music_assistant", "play_announcement"), ("music_assistant", "play_media"), ("music_assistant", "transfer_queue"), ("assist_satellite", "announce"),
+             ("assist_satellite", "start_conversation"), ("assist_satellite", "ask_question"), ("media_player", "play_media"), ("remote", "send_command"), ("update", "install")}
+
+
+def _patience(domain: str, service: str) -> float:
+    if (domain, service) in _BLOCKING or domain in ("tts", "script"):
+        return float(os.environ.get("OMI_HASS_SLOW_S", "42"))  # the tool itself waits 50 s, the gateway 60 s
+    return float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+
+
 def _ws_call(domain: str, service: str, data: dict, target: dict | None) -> dict:
     t = float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+    wait = _patience(domain, service)
     msg = {"type": "call_service", "domain": domain, "service": service, "service_data": data or {}}
     if target:
         msg["target"] = target
-    if os.environ.get("OMI_HA_WS_PERSIST", "1").strip().lower() in ("0", "false", "no", "off"):
-        with hawire.HAWS(timeout=t) as ws:
-            return ws.command(msg, timeout=t) or {}
+    if wait > t or os.environ.get("OMI_HA_WS_PERSIST", "1").strip().lower() in ("0", "false", "no", "off"):
+        with hawire.HAWS(timeout=t) as ws:  # a slow one has its own socket: "pause" never waits behind an announcement
+            return ws.command(msg, timeout=wait) or {}
     with _ws_lock:
         try:
             c = _ws_conn(t)
             out = c.command(msg, timeout=t) or {}
             _ws["t"] = time.time()
             return out
-        except OSError:
-            _ws_drop()
+        except hawire.Refused:
+            _ws["t"] = time.time()  # HA answered: the socket is fine
             raise
-        except hawire.WSError as e:
-            if "server closed" in str(e):
-                _ws_drop()
-            else:
-                _ws["t"] = time.time()  # HA answered (service error): the socket is fine
+        except (hawire.WSError, OSError):
+            _ws_drop()
             raise
 
 
@@ -363,7 +378,14 @@ def _rest_call(domain: str, service: str, data: dict, target: dict | None) -> di
     t = dict(target or {})
     if isinstance(t.get("entity_id"), list) and len(t["entity_id"]) == 1:
         t["entity_id"] = t["entity_id"][0]
-    out = media._ha("POST", f"/api/services/{domain}/{service}", {**data, **t}) or []
+    wait = _patience(domain, service)
+    slow = {"timeout": wait} if wait > float(os.environ.get("OMI_HASS_TIMEOUT_S", "5")) else {}
+    try:
+        out = media._ha("POST", f"/api/services/{domain}/{service}", {**data, **t}, **slow) or []
+    except urllib.error.URLError:  # HA's own no (HTTPError), or it was never reached
+        raise
+    except (OSError, http.client.HTTPException) as e:
+        raise NotKnown(f"{type(e).__name__}: {e}") from e
     ctx = next(((x.get("context") or {}) for x in out if isinstance(x, dict) and x.get("context")), {})
     return {"context": ctx, "via": "rest"}
 
@@ -371,7 +393,11 @@ def _rest_call(domain: str, service: str, data: dict, target: dict | None) -> di
 def _default_call(domain: str, service: str, data: dict, target: dict | None) -> dict:
     try:
         return _ws_call(domain, service, data, target)
-    except (hawire.WSError, OSError):
+    except hawire.Refused:
+        raise
+    except hawire.Unanswered as e:
+        raise NotKnown(str(e)) from e
+    except (hawire.WSError, OSError):  # no connection, so nothing was sent
         return _rest_call(domain, service, data, target)
 
 
@@ -438,7 +464,7 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         from . import duck, media
         duck.on_volume_call(ents, service, data, before=True, device=device)
         r = _send(base, domain, service, data, ents, caller, src)
-        if r.get("ok"):
+        if r.get("ok") or r.get("unknown"):
             duck.on_volume_call(ents, service, data, before=False)
             media.on_call(ents, service)
             if service == "volume_set" and path != "fast":
@@ -469,10 +495,16 @@ def _send(base: dict, domain: str, service: str, data: dict, ents: list[str], ca
         resp = ctx.get("response") if isinstance(ctx, dict) else None
         write({**base, "result": "ok", "context_id": cid, "parent_id": c.get("parent_id"), "ha_user_id": c.get("user_id")})
         return {"ok": True, "context_id": cid, "result": "ok", **({"response": resp} if resp is not None else {})}
+    except NotKnown as e:
+        write({**base, "result": "sent, result unknown", "error": str(e)[:200]})
+        return {"ok": False, "sent": True, "unknown": True, "error": SENT}
     except Exception as e:
         err = f"{type(e).__name__}: {e}"[:200]
         write({**base, "result": "error", "error": err})
         return {"ok": False, "error": err}
+
+
+SENT = "SENT, RESULT UNKNOWN: Home Assistant got it and has not answered yet, so it was probably carried out. Don't send it again and don't say it failed; look at the state first."
 
 
 _meta_cache: dict = {"t": 0.0, "meta": {}}
@@ -841,7 +873,8 @@ def fast(cmd: dict, *, device: str | None, turn_id: str | None, transcript: str 
     r = call(dom, svc, data, entities=ents, path="fast", device=device, turn_id=turn_id,
              transcript=transcript, caller=caller)
     if not r.get("ok"):
-        return {"handled": True, "ok": False, "error": r.get("error"), "spoken": "Couldn't reach Home Assistant.",
+        return {"handled": True, "ok": False, "error": r.get("error"), 
+                "spoken": "I sent that, but Home Assistant hasn't answered yet." if r.get("unknown") else "Couldn't reach Home Assistant.",
                 "service": f"{dom}.{svc}", "entities": ents}
     return {"handled": True, "ok": True, "spoken": spoken, "service": f"{dom}.{svc}", "entities": ents,
             "data": data, "context_id": r.get("context_id")}

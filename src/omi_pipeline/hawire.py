@@ -11,11 +11,20 @@ import os
 import socket
 import ssl
 import struct
+import time
 from urllib.parse import urlparse
 
 
 class WSError(Exception):
     pass
+
+
+class Refused(WSError):
+    """Home Assistant answered: no. Asking again another way gives a second attempt, not another answer."""
+
+
+class Unanswered(WSError):
+    """The command went out completely and no answer came: it may have been carried out."""
 
 
 class HAWS:
@@ -131,14 +140,18 @@ class HAWS:
         self._id += 1
         mid = self._id
         self.send({"id": mid, **msg})
-        if timeout:
-            self.sock.settimeout(timeout)
+        end = time.monotonic() + timeout if timeout else None
         while True:
-            m = self.recv()
+            try:
+                if end:  # for the answer as a whole: other events don't start the wait again
+                    self.sock.settimeout(max(0.05, end - time.monotonic()))
+                m = self.recv()
+            except (OSError, WSError, ValueError) as e:
+                raise Unanswered(f"{type(e).__name__}: {e}") from e
             if m.get("id") == mid and m.get("type") == "result":
                 if not m.get("success"):
                     e = m.get("error") or {}
-                    raise WSError(f"{e.get('code')}: {e.get('message')}")
+                    raise Refused(f"{e.get('code')}: {e.get('message')}")
                 return m.get("result")
 
     def subscribe(self, event_type: str | None = None) -> int:
