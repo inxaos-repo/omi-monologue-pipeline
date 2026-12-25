@@ -935,6 +935,7 @@ def ack_due(w: dict, chunks: list[dict], now: float) -> bool:
     return now - arrived >= _f("OMI_WAKE_ACK_QUIET_S", "1.5")
 
 
+_empty: dict[str, float] = {}  # wakes without words, already reported
 DIDNT_CATCH = "Sorry, I didn't catch that."
 
 
@@ -1027,10 +1028,13 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
         w = {**w, "_pending": recent.pending(archive, d, now)}
         if _no_words(w, cs, now):
             with _lock:
-                first = k not in _done
-                _done[k] = now
-            if first and ledger.claim(k, now):
-                _drop(d, w, "no words after the wake", DIDNT_CATCH)
+                first = k not in _done and k not in _empty
+                _empty[k] = now  # not _done: words that come in after this are still answered
+                for old in [x for x, t in _empty.items() if now - t > 3600]:
+                    _empty.pop(old)
+            if first and ledger.claim(f"{k}:empty", now):
+                other = ledger.taken(d, w["wake_ms"] / 1000)
+                _drop(d, w, f"no words after the wake{f'; {other} has the question' if other else ''}", None if other else DIDNT_CATCH)
             continue
         fi = fast_intent(w)
         if fi:  # complete fast-path command: endpoint now, drop trailing lyrics/noise chunks
@@ -1069,7 +1073,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             elif k.endswith(":and") and d in _first:
                 _first[d]["used"] = True
             ev = ledger.admit("omi-wake-followup" if w.get("followup") else "omi-wake", d, str(w.get("question") or ""), key=k, ts=now,
-                              heard=w["wake_ms"] / 1000 if w.get("wake_ms") else w.get("detected_at"))
+                              heard=w["wake_ms"] / 1000 if w.get("wake_ms") else None)  # detected_at can be many seconds late
             if not ev["act"]:
                 _stats["dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed"] = \
                     _stats.get("dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed", 0) + 1

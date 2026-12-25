@@ -22,7 +22,7 @@ def phone(tmp_path, monkeypatch):
         monkeypatch.setenv(k, str(v))
     monkeypatch.setattr(responder, "enabled", lambda: True); monkeypatch.setattr(responder.followup, "enabled", lambda: False)
     ledger.reset(); turns.reset(); room.reset()
-    for d in (responder._done, responder._acked, responder._inflight, responder._first):
+    for d in (responder._done, responder._acked, responder._inflight, responder._first, responder._empty):
         d.clear()
     box = type("B", (), {"handled": [], "said": [], "ended": [], "arch": arch, "now": W})()
     monkeypatch.setattr(responder, "handle", lambda d, w, be=None: box.handled.append(w["question"]) or {"kind": "status"})
@@ -121,3 +121,44 @@ def test_dictation_stays_quiet_but_leaves_its_reason(phone, monkeypatch):
     monkeypatch.setattr(ledger, "voice_gate", lambda *a, **k: (False, "dictation"))
     phone.wake(); phone.words(**stitched()); phone.check(W + 3)
     assert phone.handled == [] and phone.said == [] and set(phone.ended) == {PHONE} and phone.turns()[0][1] == "dropped: dictation"
+
+
+# --- review of fe57bb2
+@pytest.mark.parametrize("length", [8, 12, 18])
+def test_a_recording_without_a_wake_time_does_not_run_it_again(phone, length):
+    """Without the phone's wake time, when he said it is a guess that can be many seconds late."""
+    ledger.admit("omi-wake-pe", "voice-pe", "Skip this song", key="p:1", ts=W + 2)
+    phone.put(W, W + length, "Hey Bob. Skip this song", W + length + 0.5, wake_ms=None, turn=False)
+    for s in (1, 2, 4, 8):
+        phone.check(min(W + length + s, W + 21))
+    assert phone.handled == [] and phone.said == []
+
+
+def test_no_sorry_over_the_other_speakers_answer(phone, capsys):
+    ledger.admit("omi-wake-pe", "pinevoice", "What's playing?", key="p:1", ts=W + 1.8)
+    phone.wake(); phone.words(""); phone.check(W + 4); phone.check(W + 6)
+    assert phone.said == [] and phone.handled == [] and set(phone.ended) == {PHONE}
+    assert phone.turns()[0][1] == "dropped: no words after the wake; pinevoice has the question" and "pinevoice has the question" in capsys.readouterr().out
+
+
+def test_an_older_question_elsewhere_is_no_reason_for_silence(phone):
+    ledger.admit("omi-wake-pe", "pinevoice", "What's playing?", key="p:1", ts=W - 10)
+    phone.wake(); phone.words(""); phone.check(W + 4)
+    assert phone.said == [(PHONE, responder.DIDNT_CATCH)]
+
+
+def test_words_after_the_apology_are_answered(phone):
+    phone.wake(); phone.words(""); phone.check(W + 4)
+    assert phone.said == [(PHONE, responder.DIDNT_CATCH)]
+    phone.put(W + 3, W + 5, "What's playing?", W + 6, preroll=False, eou=True)
+    phone.check(W + 8); phone.check(W + 10)
+    assert phone.handled == ["What's playing?"] and len(phone.said) == 1
+
+
+def test_a_dropped_repeat_at_a_room_speaker_is_logged(phone, monkeypatch, capsys):
+    monkeypatch.setattr("omi_pipeline.mode.speech_allowed", lambda: True)
+    now = time.time(); first = ledger.admit("omi-wake", PHONE, "What's playing?", key="a", ts=now - 2)
+    logged = []; monkeypatch.setattr(responder, "_log", logged.append)
+    r = room.run("voice-pe", "What's playing?")
+    assert r["kind"] == "duplicate" and phone.handled == []
+    assert logged[0]["kind"] == "dropped" and logged[0]["reason"] == f"duplicate of {first['event_id']}" and "no answer to" in capsys.readouterr().out

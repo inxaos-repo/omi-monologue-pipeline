@@ -200,6 +200,15 @@ def _admit(source: str, device: str | None, text: str, *, key: str | None = None
     return ev
 
 
+def taken(device: str, since: float) -> str | None:
+    """Another device that took a question by voice since then: the one that heard more of the same sentence."""
+    now = time.time()
+    with _lock:
+        rows = _shared(now, max(0.0, now - since) + 2)
+    return next((r.get("device") for r in rows if r.get("act") and str(r.get("source") or "").startswith("omi-wake") and r.get("device") != device
+                 and r.get("ts", 0) >= since - 1), None)
+
+
 def already_done(source_event: dict | None, reason: str) -> dict:
     """Record that an admitted command found its target state already true (no action taken)."""
     ev = {"event_id": uuid.uuid4().hex[:16], "ts": time.time(), "source": "check",
