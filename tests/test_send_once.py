@@ -2,15 +2,17 @@
 A stand-in Home Assistant that answers late, never, or no, and counts what it gets over both ways in."""
 import base64
 import hashlib
+import http.client
 import json
 import struct
 import threading
 import time
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from omi_pipeline import haact, hawire, media
+from omi_pipeline import garage, haact, hawire, media
 from test_send_mcp import mcp_tool  # noqa: F401
 
 
@@ -131,3 +133,31 @@ def test_the_tool_passes_it_on_as_no_error(mcp_tool):
     mod, box = mcp_tool; box["r"] = {"ok": False, "sent": True, "unknown": True, "error": haact.SENT}
     assert mod.ha_tool("ha_call", {"domain": "light", "service": "toggle"}) == (haact.SENT, False)
     box["r"] = TimeoutError("timed out"); text, err = mod.ha_tool("ha_call", {"domain": "light", "service": "toggle"}); assert not err and text.startswith("SENT, RESULT UNKNOWN")
+
+
+@pytest.mark.parametrize("name,words", [("ha_call", "SENT, RESULT UNKNOWN"), ("music_move", "STILL RUNNING")])
+@pytest.mark.parametrize("err", [ConnectionResetError("reset"), http.client.RemoteDisconnected("gone"), http.client.IncompleteRead(b"{"), BrokenPipeError()])
+def test_the_tool_when_the_connection_breaks(mcp_tool, err, name, words):
+    mod, box = mcp_tool; box["r"] = err; text, bad = mod.ha_tool(name, {"domain": "light", "service": "toggle", "target": "loft"}); assert text.startswith(words) and not bad
+
+
+def test_the_tool_when_nothing_was_reached(mcp_tool):
+    mod, box = mcp_tool; box["r"] = urllib.error.URLError(ConnectionRefusedError())
+    with pytest.raises(urllib.error.URLError):  # the caller says that it failed
+        mod.ha_tool("ha_call", {"domain": "light", "service": "toggle"})
+
+
+@pytest.mark.parametrize("after,ok,words", [([("opening", 40), ("open", 100)], True, "is open"), ([("closed", 0)], False, "did not move"), ([("opening", 20), ("closing", 10)], False, "reversed"),
+                                            ([("unavailable", None)], False, "command was sent"), ([("opening", 50)], False, "still opening")])
+def test_the_garage_door_tells_when_home_assistant_does_not(after, ok, words):
+    """A stand-in door."""
+    seen, t, last = iter([("closed", 0), *after]), [0.0], [None]
+
+    def read(e):
+        last[0] = next(seen, last[0]); return last[0]
+    r = garage.move("open_cover", "cover.x", lambda: {"ok": False, "sent": True, "unknown": True, "error": haact.SENT}, read=read, sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: t[0])
+    assert r["ok"] == ok and words in r["message"] and "failed" not in r["message"] and not {"unknown", "sent", "error"} & set(r)
+
+
+def test_a_refused_garage_door_is_a_failure():
+    r = garage.move("open_cover", "cover.x", lambda: {"ok": False, "error": "no"}, read=lambda e: ("closed", 0), sleep=lambda s: None); assert "failed" in r["message"]
