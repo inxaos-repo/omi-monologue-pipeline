@@ -439,6 +439,10 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         if r.get("ok"):
             duck.on_volume_call(ents, service, data, before=False)
             media.on_call(ents, service)
+            if service == "volume_set" and path != "fast":
+                from . import musicmove
+                for e in ents:
+                    musicmove.new_level(e, data.get("volume_level"))
         return r
 
     if door:

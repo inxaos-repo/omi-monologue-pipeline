@@ -140,6 +140,8 @@ def _playing(player: str | None = None) -> dict | None:
     st = haact._states_cache.get("states") or []
     if st and time.time() - haact._states_cache.get("t", 0) < 600:
         p = media.resolve(st, "pause")  # 'pause' -> playing players only
+        if p and set((p.get("attributes") or {}).get("group_members") or []) - {p["entity_id"]}:
+            return None  # a group: its volume is an average, and setting it down and up again need not give each speaker its own back
         if p:
             if (v := volume_of(p["entity_id"])) != p["entity_id"]:
                 s = _get(v)

@@ -452,7 +452,9 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                                          "message": "Silent mode: not spoken. Write the answer in your final reply (not NO_REPLY)."})
             if item.get("late_to"):
                 log(f"speak after the turn closed for {item['device']}: {item['late_to']}")
-                said = {"speaker": "Said on the speaker.", "telegram": "The speaker stopped listening: sent to Damon's Telegram instead."}
+                said = {"speaker": "Said on the speaker.",
+                        "speaking": "It is being said on the speaker now. If that fails, its text goes to Telegram by itself. Don't send it again.",
+                        "unknown": "Sent to the speaker; whether it was said to the end is not known. Don't send it again.", "telegram": "The speaker stopped listening: sent to Damon's Telegram instead."}
                 return self._reply(200, {"id": item["id"], "late": item["late_to"], "message": said.get(
                     item["late_to"], "NOT delivered: neither the speaker nor Telegram took it. Put it in your text reply.")})
             if item.get("room") == "late":

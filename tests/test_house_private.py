@@ -139,7 +139,7 @@ def test_guest_mode_over_http(srv):  # noqa: F811
 def test_late_results_are_not_said_aloud_with_guests(ha, env, monkeypatch):  # noqa: F811
     said = []
     monkeypatch.setenv("OMI_ROOM_SATELLITE", "assist_satellite.x")
-    monkeypatch.setattr(haact, "_default_call", lambda *a: said.append(a) or {"ok": True})
+    monkeypatch.setattr("omi_pipeline.musicmove._slow_call", lambda *a: said.append(a) or {})
     monkeypatch.setattr("omi_pipeline.outreach." + next(n for n in dir(__import__("omi_pipeline.outreach", fromlist=["x"])) if "quiet" in n.lower() and callable(getattr(__import__("omi_pipeline.outreach", fromlist=["x"]), n))), lambda *a, **k: False)
     assert room.late(PE, "Private.") == "speaker"
     guests.set_on(True, "telegram")

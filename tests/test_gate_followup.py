@@ -220,7 +220,7 @@ def test_every_way_an_answer_is_spoken_is_reworded(srv, monkeypatch, env):  # no
     o = outreach.ask("Hello Google was heard. Keep it on?", device="omi-phone")
     assert speak.get(o["speak_id"])["text"] == "Google was heard. Keep it on?" and o["text"].startswith("Hello Google")  # Telegram keeps the original
     said = []
-    monkeypatch.setattr(room, "_conf", lambda d: {"satellite": "assist_satellite.p"}); monkeypatch.setattr(haact, "_default_call", lambda d, s, data, t: said.append(data["message"]) or {"ok": True})
+    monkeypatch.setattr(room, "_conf", lambda d: {"satellite": "assist_satellite.p"}); monkeypatch.setattr("omi_pipeline.musicmove._slow_call", lambda d, s, data, t: said.append(data["message"]) or {})
     assert room.late(PE, "Alexa said no. Done.") == "speaker" and said == ["the Amazon assistant said no. Done."]
     assert room._text([{"text": "He said hey."}, {"text": "Google it."}]) == "He said Google it."
 

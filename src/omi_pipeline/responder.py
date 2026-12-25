@@ -340,7 +340,7 @@ def _hold_s(wake: dict) -> float:
     return hold
 
 
-def _act_and_say(fn, provisional: str | None, device: str, source: str) -> dict:
+def _act_and_say(fn, provisional: str | None, device: str, source: str, kind: str | None = None) -> dict:
     """Run a fast-path HA action and speak concurrently: if the action finishes within
     OMI_ACTION_SPEAK_WAIT_S (0.3 s) speak its own confirmation; otherwise speak the provisional ack now
     and, once the action returns, speak a correction only if it failed / was a no-op."""
@@ -361,7 +361,16 @@ def _act_and_say(fn, provisional: str | None, device: str, source: str) -> dict:
         r = box["r"]
         _say(device, r["spoken"], source)
         return r
-    _say(device, provisional, source)
+    _say(room.here_tag(device), provisional, source)
+    if room.is_room(device):  # its answer is that one line: the speaker must not wait, silent, for the rest (15 s on 2026-12-24)
+        turns.annotate(device, {"kind": kind, "spoken": provisional})
+        if room.acknowledged(device, kind):
+            th.join()
+            r = box["r"]
+            r["provisional"] = provisional
+            if (not r.get("ok") and not r.get("known") and not r.get("already")) or r.get("note"):
+                r["after"] = room.after(device, r.get("note") or r["spoken"])
+            return r
     th.join()
     turns.mark(device, "action_done")
     r = box["r"]
@@ -412,7 +421,9 @@ def handle(device: str, wake: dict, be=None) -> dict:
         return rec
     finally:
         try:
-            if rec is None or not turns.awaits_voice(device) and (rec.get("kind") != "delegated" or not mode.speech_allowed()):
+            if room.is_acknowledged(device):
+                pass  # the speaker was free long ago: a dip now belongs to his next question, and ends with that
+            elif rec is None or not turns.awaits_voice(device) and (rec.get("kind") != "delegated" or not mode.speech_allowed()):
                 from . import duck
                 duck.on_turn_end(device)
         except Exception as e:  # noqa: BLE001
@@ -466,10 +477,10 @@ def _handle(device: str, wake: dict, be=None) -> dict:
     if mm:  # 'play in the media room' / 'move the music to the loft': Spotify source switch, no LLM
         turns.mark(device, "dispatch")
         r = _act_and_say(lambda: musicmove.execute(mm, device=device, turn_id=tid, transcript=q),
-                         f"Moving the music to {mm.get('name') or 'there'}.", device, "voice-music-move")
-        tg = _tg(device, f"🎵 {q} -> {r.get('source') or mm['source']}: "
-                                      f"{'ok' if r['ok'] else r.get('error')}", done=r['ok'])
-        rec.update(kind="music_move", music_cmd=mm, ok=r["ok"], error=r.get("error"), spoken=r["spoken"],
+                         f"Moving the music to {mm.get('name') or 'there'}.", device, "voice-music-move", kind="music_move")
+        tg = False if r.get("after") or r.get("known") else _tg(  # he was told already, or ended it himself
+            device, f"🎵 {q} -> {r.get('source') or mm['source']}: {'ok' if r['ok'] else r.get('error')}", done=r['ok'])
+        rec.update(kind="music_move", music_cmd=mm, ok=r["ok"], error=r.get("error"), spoken=r["spoken"], service=r.get("service"), after=r.get("after"),
                    telegram=tg, answer_latency_s=round(time.time() - t0, 2))
         _stats["music_move"] = _stats.get("music_move", 0) + 1
         _log(rec)

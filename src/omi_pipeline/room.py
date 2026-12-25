@@ -194,21 +194,41 @@ def one_brain(device: str | None) -> bool:
     return "*" in on or split(device)[0] in on
 
 
-def late(device: str, text: str) -> str:
-    """A result that comes after the turn closed: said on the speaker that asked, else Telegram. -> speaker | telegram | lost.
+def _announce(sat: str, text: str) -> bool | None:
+    """Asked once: Home Assistant answers when it has been said, which can take half a minute. None = asked, but how it ended is unknown."""
+    import urllib.error
+    from . import musicmove
+    try:
+        musicmove._slow_call("assist_satellite", "announce", {"message": text}, {"entity_id": sat})
+        return True
+    except (urllib.error.URLError, KeyError):  # refused by HA, or never reached it
+        return False
+    except Exception as e:  # noqa: BLE001 - no answer in time, or the connection broke
+        print(f"[omi-room] announcement on {sat}: no answer ({type(e).__name__})", flush=True)
+        return None
+
+
+def late(device: str, text: str, wait: float = 7) -> str:
+    """A result that comes after the turn closed: said on the speaker that asked, else Telegram, never both.
+    -> speaker | speaking (after `wait` s still at it; Telegram follows by itself if it fails) | unknown | telegram | lost.
     Needs the speaker's assist_satellite entity (none = Telegram only).
     Not said on a shared speaker: the job may have started before guest mode, with Damon's notes."""
-    from . import haact, mode, outreach, spoken, voiceguard
+    from . import mode, outreach, spoken, voiceguard
+    instead = lambda: "telegram" if voiceguard.telegram_send(f"🎙️ ({name(device)} speaker) {text}") else "lost"  # noqa: E731
     sat = _conf(device).get("satellite")
     with _cv:
         busy = bool((_turns.get(split(device)[0]) or {}).get("open"))  # don't talk over the next question
     if sat and is_private(device) and not busy and mode.speech_allowed() and not outreach.quiet_hours():
-        try:
-            if haact._default_call("assist_satellite", "announce", {"message": spoken.reword(text)}, {"entity_id": sat}).get("ok"):
-                return "speaker"
-        except Exception:  # noqa: BLE001
-            pass
-    return "telegram" if voiceguard.telegram_send(f"🎙️ ({name(device)} speaker) {text}") else "lost"
+        box: list[str] = []
+
+        def say():
+            ok = _announce(sat, spoken.reword(text))
+            box.append("speaker" if ok else "unknown" if ok is None else instead())
+        th = threading.Thread(target=say, daemon=True, name="room-late")
+        th.start()
+        th.join(wait)
+        return box[0] if box else "speaking"
+    return instead()
 
 
 def misdirected(device: str) -> str | None:
@@ -262,6 +282,47 @@ def _text(lines: list[dict]) -> str:
     return spoken.reword(" ".join(x["text"] for x in said))  # two lines can make a wake phrase together
 
 
+_mine = threading.local()  # the turn this thread works for
+
+
+def here_tag(device: str) -> str:
+    """The device with its turn, for lines that must not land in a newer turn. Unchanged outside a room turn."""
+    t = getattr(_mine, "turn", None)
+    return f"{device}-t{t['id']}" if t and t["device"] == device else device
+
+
+def acknowledged(device: str, kind: str) -> bool:
+    """What was said so far is the answer; the work goes on after it. True if this is a room turn: its speaker is free from now on."""
+    t = getattr(_mine, "turn", None)
+    if not t or t["device"] != device:
+        return False
+    with _cv:
+        t["acked"] = kind
+        _cv.notify_all()
+    return True
+
+
+def is_acknowledged(device: str) -> bool:
+    t = getattr(_mine, "turn", None)
+    return bool(t and t["device"] == device and t.get("acked"))
+
+
+def after(device: str, text: str) -> str:
+    """How acknowledged work ended, if he has to know: aloud once the speaker is quiet, else in Telegram."""
+    if is_test(device):
+        return "test"
+    from . import haact, voiceguard
+    sat, end = _conf(device).get("satellite"), time.monotonic() + _f("OMI_AFTER_WAIT_S", "10")
+    while sat and time.monotonic() < end:  # an announcement would cut off the acknowledgement, or his next question
+        try:
+            if (haact.state_of(sat) or {}).get("state") == "idle":
+                return late(device, text, wait=60)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.25)
+    return "telegram" if voiceguard.telegram_send(f"🎙️ ({name(device)} speaker) {text}") else "lost"
+
+
 def run(device: str, text: str, conversation_id: str | None = None, be=None, wait: float | None = None) -> dict:
     """One room turn. -> {text, continue, kind, turn_id, late}. Empty text = say nothing."""
     from . import followup, ledger, mode, responder, turns
@@ -303,6 +364,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         _cv.notify_all()
 
     def work():
+        _mine.turn = t
         try:
             t["rec"] = responder.handle(device, wake, be)
         except Exception as e:  # noqa: BLE001
@@ -315,6 +377,8 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     end = time.monotonic() + (_f("OMI_ROOM_WAIT_S", "20") if wait is None else wait)
     with _cv:
         while t["open"]:
+            if t.get("acked"):
+                break
             kind = (t["rec"] or {}).get("kind")
             if t["done"] and (kind != "delegated" or _text(t["lines"])):
                 break
@@ -327,7 +391,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
             _cv.wait(left)
         replaced = not t["open"]
         t["open"] = False
-    kind = out["kind"] = (t["rec"] or {}).get("kind")
+    kind = out["kind"] = (t["rec"] or {}).get("kind") or t.get("acked")
     if replaced:
         return {**out, "kind": "superseded"}
     out["text"] = _text(t["lines"])
