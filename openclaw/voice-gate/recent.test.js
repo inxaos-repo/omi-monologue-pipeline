@@ -16,7 +16,7 @@ const mk = (rows, { guests = false, now = () => T0, ...o } = {}) => { const call
 test("today's 12:27:59 message", async () => {
   const r = mk(DAY); r.now = () => T0 - 48_000; r.heard("house__speak", { device: "omi-phone", text: "Turn on what? Tell me the device or room." }); r.now = () => T0;
   const n = await r.note({ messages: [] }, ctx()); console.log(n, "\nlength", n.length);
-  assert.match(n, /Turn on the Media Room Lights/); assert.match(n, /asked for the media room lights on .*23 s before/); assert.match(n, /Bob said "Turn on what\?/); assert.match(n, /Loft speaker\)/); assert.ok(n.length < 1500);
+  assert.match(n, /Turn on the Media Room Lights/); assert.match(n, /asked for the media room lights on .*23 s before/); assert.match(n, /Bob's reply was "Turn on what\?/); assert.match(n, /Loft speaker\)/); assert.ok(n.length < 1500);
 });
 test("each request is shown once; a late answer once more; a retry gets the same bytes", async () => {
   let t = T0; const rows = [...DAY], r = mk(rows, { now: () => t }), c = ctx();
@@ -91,8 +91,11 @@ const HIDE = ["the gate is 1984", "the wifi is hunter22", "The wifi is hunter22"
   "the card is in the drawer 4 1 1 1", "My PIN is nineteen eighty four", "the alarm is December 24", "Remember the passcode sunflower", "the front door is 1984", "The garage is twelve thirty four", "the bank card ends in 7", "The pass phrase is open sesame",
   "The lockbox is 0420", "The alarm code is 4 8 1 5", "my wifi password is hunter22", "Your token is abc", "sk-abcdefgh12345678", "the door code is one two three four", "A1b2C3d4E5f6G7h8J9", "What is my PIN for the music app", "it's 4815", "48 15 16", "Remember 555-0199",
   "The room is four eight one five", "4,815", "What's the gate code", "the safe combination is easy", "Buy it with the card number on file", "Which account number pays", "tell me the wifi key", "The door code is on the fridge.", "12-2024", "it's hunter22", "the c\u200bode is x",
-  "Turn on the gate light, it is 1984", "Open the gate with 1984", "Open the gate sunflower", "the gate light is bluebird", "turn on the wifi", "open the safe", "the garage door is 1984", "open the garage door with 4 8 1 5"];
-const SHOW = ["Open the garage door.", "Close the garage door", "Garage door opening.", "Turn on the gate light.", "turn the gate lights off please", "Gate Light on.", "Open the driveway gate", "Is the gate closed?", "Unlock the front door.", "Turn on the Media Room Lights.",
+  "Turn on the gate light, it is 1984", "Open the gate with 1984", "Open the gate sunflower", "log in with hunter2 as Damon", "login is sunflower", "unlock it with forty eight twenty one", "it is double four seven seven", "the deadbolt is 4 8 2", "my social is one two three forty five", "it's twenty one forty four",
+  "the front door is nineteen eighty four", "unlocked with twelve", "Unlock the front door.", "Lock the deadbolt", "I logged in with bluebird", "sign in as damon with sunflower", "signing on as damon", "I signed in with bluebird", "logging in with bluebird", "my ssn is bluebird", "it is forty eight twenty one", "it's nineteen eighty four", "remember triple seven one", "remember 4 8 2 1",
+  "remember four 8 two 1", "the front door is forty eight", "the garage is seventeen", "remember eleven twelve", "remember four, eight, two, one", "remember double oh seven one", "remember forty eight 21", "the gate light is bluebird", "turn on the wifi", "open the safe", "the garage door is 1984", "open the garage door with 4 8 1 5"];
+const SHOW = ["Open the garage door.", "Close the garage door", "Garage door opening.", "Turn on the gate light.", "turn the gate lights off please", "Gate Light on.", "Open the driveway gate", "Is the gate closed?", "Lock the front door.", "Set the volume to forty five.", "Turn it up by ten.", "Set a timer for twenty five minutes.", "Set a timer for one hundred twenty seconds.", "Wake me at seven forty five.", "Play five or ten songs.",
+  "What's the weather on December 24, 2026?", "Turn it down by ten and then twenty.", "Turn on the Media Room Lights.",
   "Pause my music and move it to the downstairs.", "Play music from 1984", "Wake me at 10:30 PM", "It's 12:21 PM.", "Next up is a massage tomorrow, Saturday, from 8 to 9:30 in the morning.", "Set the volume to 40", "Is the K2 still printing?"];
 test("a line that names a guarded thing stays out, in his words or in Bob's answer", async () => {
   for (const l of HIDE) for (const o of [[l, "Okay."], ["Okay then", l]]) {
@@ -113,4 +116,13 @@ test("the gate light as a location clue; a guarded name gives none, not an older
   const on = (s, e) => row(s, "lights please", { service: "light.turn_on", entities: [e] });
   assert.match(await mk([on(5, "light.gate_light")]).note({}, ctx()), /asked for the gate lights on/); assert.doesNotMatch(await mk([on(9, "light.den"), on(5, "light.safe_1984")]).note({}, ctx()), /clue|1984/);
 });
-test("the rule stays fast on long input", () => { for (const x of ["1 ", "one ", "a", "code ", "key card ", "pass ", "it's a1", "\u00a0"]) { const t = performance.now(); secret(x.repeat(20_000)); const ms = performance.now() - t; assert.ok(ms < 200, `${JSON.stringify(x)} ${ms}`); } });
+test("the rule stays fast on long input", () => { for (const x of ["1 ", "one ", "a", "code ", "key card ", "ten ", "double ", "forty eight, ", "12:30 ", "pass ", "it's a1", "\u00a0"]) { const t = performance.now(); secret(x.repeat(20_000)); const ms = performance.now() - t; assert.ok(ms < 200, `${JSON.stringify(x)} ${ms}`); } });
+
+test("a guest's lines stay labelled after guest mode is off, and give no location clue", async () => {
+  const pine = { device: "pinevoice", shared: true, kind: "delegated", ok: undefined };
+  const n = await mk([row(40, "Order ten pizzas", pine), row(20, "I am in the garden", pine)]).note({}, ctx());
+  for (const q of ["Order ten pizzas", "I am in the garden"]) assert.ok(n.includes(`(Loft speaker, possibly someone else): "${q}"`), n);
+  assert.doesNotMatch(n, /location clue/);
+  const own = await mk([row(60, "What time is it", { device: "voice-pe", kind: "fast", spoken: "Noon." }), row(40, "lights", { shared: true, service: "light.turn_on", entities: ["light.garden"] }), row(20, "I am in the garden", pine)]).note({}, ctx());
+  assert.match(own, /clue: he spoke to the living room speaker \(.*1 min|clue: he spoke to the living room speaker \(.*60 s/); assert.match(own, /living room speaker\): "What time/); assert.match(own, /room unknown, possibly someone else\): "lights"/);
+});
