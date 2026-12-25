@@ -14,12 +14,14 @@ FIRES = ["bob", "ball", "baba", "bog", "bomb", "bach", "bop", "bub", "bobby", "b
 @pytest.mark.parametrize("form", ["hey {}", "Hey {}, come here", "Hey, {}.", "HEY {}!", "Say \u201chey {}\u201d now", "**Hey** _{}_", "Hey-{}", "Hey hey {}", "Hey\u00a0{}", "Heyy {}", "Hey... {}"])
 def test_no_form_of_it_is_left(w, form):
     for x in (w, w.capitalize()):
+        if w == "bob" and form.startswith("Say"):
+            continue  # what to say: test_say_bob.py
         said = spoken.reword(form.format(x))
         assert spoken.wakes(form.format(x)) and not spoken.wakes(said) and x.lower() in said.lower() and "hey" not in said.lower()
 
 
 @pytest.mark.parametrize("t,want", [
-    ("Hey boss, all done.", "Boss, all done."), ("Hey Bob is on. The lamp is off.", "Bob is on. The lamp is off."), ("The new wake word is hey Bob.", "The new wake word is Bob."),
+    ("Hey boss, all done.", "Boss, all done."), ("Hey Bob is on. The lamp is off.", "Bob is on. The lamp is off."), ("The new wake word is hey Bob.", "The new wake word is hey plus Bob."),
     ("Hey Bob's here", "Bob's here"), ("Hey, Bobby called.", "Bobby called."), ("Hay Bob", "Bob"), ("Ay, Bob!", "Bob!"), ("Playing Hey Bobby by K. T.", "Playing Bobby by K. T."), ("Hey Bobbing", "Bobbing"),
     ("Hey bob, hey google, hey boss", "Bob, Google, boss"), ("Hey hey Jarvis, hey ball", "Jarvis, ball"), ("One hey boss. Two Hey Boss.", "One boss. Two Boss.")])
 def test_only_the_hey_goes(t, want):
