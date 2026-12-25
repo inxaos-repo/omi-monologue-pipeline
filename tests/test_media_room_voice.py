@@ -62,7 +62,7 @@ def test_musicmove_classify():
     assert musicmove.classify("move the music to the whole house")["source"] == "Whole House | Music Assistant"
     assert musicmove.classify("switch the music to downstairs")["source"] == "The Downstairs | Music Assistant"
     assert musicmove.classify("play it on the bedroom speakers")["source"] == "Bedroom Speakers | Music Assistant"
-    assert musicmove.classify("move the music to the patio")["source"] == "House and Patio | Music Assistant"
+    assert musicmove.classify("move the music to the patio")["source"] == "Patio Speakers"
     assert musicmove.classify("play some jazz") is None
     assert musicmove.classify("turn off the media room tv") is None
 
