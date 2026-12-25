@@ -47,17 +47,26 @@ def wakes(text: str) -> bool:
 
 
 # Where "hey Bob" is what he is to say, or the wake word's name, leaving out the "hey" is wrong, and "say Bob" wakes the speaker as well. "Hey plus
-# Bob" doesn't: never in Bob's own voice, clean and in three simulated rooms, also at the low cutoff.
-_NAMED = re.compile(r"(\b(?:say(?:ing|s)?|said|heard|hear|wake[ -]?(?:word|phrase)s?(?: (?:is|was|are|now|to|called|on|for|as|still))*)[\s:,]*[\"'\u201c\u2018*_]*)"
+# Bob" did so in 0 of 19 clips of the voice of 2026-12-25, clean and in three simulated rooms, at cutoffs 0.85 and 0.5; "Say Bob." in nearly all.
+# A small test with simulated rooms, not a promise.
+_NAMED = re.compile(r"(\b(?:say(?:ing|s)?|said|heard|hear|try(?:ing)?|use|using|shout|(?:words?|phrase|command)(?: (?:is|was))?|wake[ -]?(?:word|phrase)s?(?: (?:is|was|are|now|to|called|on|for|as|still))*)[\s:,]*[\"'\u201c\u2018*_]*)"
                     r"hey[\W_]*bob(?![a-z0-9])(?!['\u2019]s\b)", re.I)
-_SAY_BOB = re.compile(r"(?<![a-z0-9'\u2019-])(say)([\s\"'\u201c\u2018*_]+)(?=bob(?![a-z0-9]|['\u2019]s\b))(?=bob[\"'\u201d\u2019*_]*(?P<next> [a-z]+|))", re.I)
+_SAY_BOB = re.compile(r"(?<![a-z0-9'\u2019-])(say)([\s\"'\u201c\u2018*_]+)(?=bob(?![a-z0-9]|['\u2019]s\b))(?=bob(?P<next>(?:[\"'\u201d\u2019*_]* [a-z][a-z'\u2019-]*)*))", re.I)
 _NO_VERB = set("and or to if when again twice once out instead first then for with in on at before after but aloud loudly please now from as so because while three four five".split())
+
+
+_VERB = re.compile(r"(?:is|was|has|had|will|would|can|could|should|did|does|may|might|must|isn't|wasn't|won't|can't|didn't|doesn't|never|always|just|already|really|also|likes?|loves?|wants?|needs?|knows?|thinks?|says|goes|comes|gets|makes|takes|works|lives|plays|wins|looks"
+                   r"|sent|did|won|left|came|went|got|made|took|told|knew|said|thought|gave|found|lost|bought|wrote|broke|ran|saw|\w+ed)", re.I)
 
 
 def _say_bob(m: re.Match) -> str:
     """"They say Bob is nice" -> "They say that Bob is nice"; "Just say Bob" -> "Just say the name Bob"."""
-    w = m["next"].strip().lower()
-    return m[1] + (" that" if w and w not in _NO_VERB else " the name") + m[2]
+    ws = re.sub(r"[^A-Za-z' ]", "", m["next"]).split()
+    while ws and ws[0][0].isupper():  # "Bob Marley" is a name as well
+        ws.pop(0)
+    if not ws or ws[0].lower() in _NO_VERB:
+        return f"{m[1]} the name{m[2]}"
+    return f"{m[1]} that{m[2]}" if _VERB.fullmatch(ws[0]) else m[0]  # "say Bob Dylan songs": neither fits
 
 
 def _own_voice(t: str) -> str:
