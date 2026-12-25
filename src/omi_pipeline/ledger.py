@@ -14,6 +14,9 @@ every suppression is inspectable. Reasons:
                          Not when he said it after the first one was already complete (``heard``): then he
                          asks again, somewhere else (2026-12-25 10:39). A room speaker doesn't say when it
                          heard him: ``OMI_LEDGER_DUP_ROOM_S`` (6 s)
+  duplicate-moment       two devices woke at the same moment (``OMI_LEDGER_MOMENT_S``, 2 s) and heard partly the same words: one
+                         of them misheard. 2026-12-25 13:16, "What's the weather in the world?" / "what's the weather tomorrow?"
+                         -> the later one doesn't act
   dictation              a Telegram message repeats an Omi segment heard in the last
                          ``OMI_LEDGER_DICTATION_S`` (300 s) -> act (Telegram is canonical), segment is
                          marked ``shadowed`` so memory/publish can keep one copy
@@ -156,17 +159,41 @@ def _same(a: str, b: str) -> bool:
     return re.sub(r"\W+", " ", a.lower()).strip() == re.sub(r"\W+", " ", b.lower()).strip()
 
 
+# words that say nothing about what is asked for
+_FILLER = set("a an the some any this that my me i you your it its is are was be to in on at of for from and or then please can could would will do does did what whats how when "
+              "where who which s re ll turn set put make play move show tell give get go up down off now".split())
+
+
+def _content(text: str) -> set[str]:
+    return set(norm(text).split()) - _FILLER
+
+
+def misheard(new: str, old: str) -> bool:
+    """One sentence, understood differently by two devices? Only asked when both woke at the same moment."""
+    if re.search(r"\b(?:and|then)\b", new.lower()) and not re.search(r"\b(?:and|then)\b", old.lower()):
+        return False  # this one heard a second request that the other device cut off
+    a, b = _content(new), _content(old)
+    if not a or not b or 2 * len(a & b) < min(len(a), len(b)):
+        return False
+    short, long = sorted((norm(new), norm(old)), key=lambda t: len(t.split()))
+    return similarity(short, long) >= 0.6
+
+
 def admit(*a, **kw) -> dict:
     with _admitting:
         return _admit(*a, **kw)
 
 
 def _admit(source: str, device: str | None, text: str, *, key: str | None = None, ts: float | None = None,
-          intent: str | None = None, turn_id: str | None = None, heard: float | None = None) -> dict:
-    """heard: when he said the wake word."""
+          intent: str | None = None, turn_id: str | None = None, heard: float | None = None,
+          woke: float | None = None) -> dict:
+    """heard: when he said the wake word, by the device's own clock. woke: the same for a room speaker, by Home Assistant; only for the moment rule."""
     now = ts or time.time()
     ev = {"event_id": uuid.uuid4().hex[:16], "ts": now, "source": source, "device": device,
           "text": (text or "")[:300], "intent": intent, "key": key, "turn_id": turn_id}
+    woke = woke or heard
+    if woke:
+        ev["woke"] = woke
     try:
         act, reason, ref = True, "new", None
         if key and not claim(key, now):
@@ -188,6 +215,10 @@ def _admit(source: str, device: str | None, text: str, *, key: str | None = None
                             and not (heard and heard > r["ts"] + 1)  # 1 s: the phone has its own clock
                             and (r.get("device") != device) and similar(r.get("text", ""), text)):
                         act, reason, ref = False, "duplicate", r["event_id"]
+                        break
+                    if (woke and r.get("woke") and r.get("act") and r.get("source", "").startswith("omi-wake") and r.get("device") != device
+                            and abs(woke - r["woke"]) <= _f("OMI_LEDGER_MOMENT_S", "2") and not str(key).endswith(":and") and misheard(text, r.get("text", ""))):
+                        act, reason, ref = False, "duplicate-moment", r["event_id"]
                         break
             elif source == "omi-segment":
                 for r in prior:

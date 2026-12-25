@@ -88,13 +88,24 @@ def ends_dip(device: str | None) -> bool:
     return bool(_conf(device).get("satellite") and player(device)) and not is_test(device)
 
 
+_woke: dict[str, float] = {}  # speaker -> when it began to listen
+
+
+def woke(device: str, now: float) -> float | None:
+    """When he said the wake word there: Home Assistant shows the speaker listening from that moment. Used once."""
+    t = _woke.pop(device, None)
+    return t if t and 0 <= now - t <= 30 else None
+
+
 def on_satellite(data: dict) -> None:
     """A state_changed event from HA: turn the room's own player down while its speaker listens and answers."""
     eid, new = str(data.get("entity_id") or ""), (data.get("new_state") or {}).get("state")
     if not eid.startswith("assist_satellite."):
         return
-    dev = next((d for d, c in speakers().items() if c.get("satellite") == eid and c.get("player")), None)
-    if not dev:
+    dev = next((d for d, c in speakers().items() if c.get("satellite") == eid), None)
+    if dev and new == "listening" and (data.get("old_state") or {}).get("state") != "listening":
+        _woke[dev] = time.time()
+    if not dev or not player(dev):
         return
     from . import duck, ledger
     now = time.time()
@@ -387,7 +398,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         return {**out, "kind": "ended"}
     wake = {"question": text, "chunk": None, "detected_at": now, "context": "", "endpoint_reason": "eou"}
     if not test:
-        ev = ledger.admit("omi-wake-pe", device, text, key=f"{device}:{t['id']}", ts=now)
+        ev = ledger.admit("omi-wake-pe", device, text, key=f"{device}:{t['id']}", ts=now, woke=woke(device, now))
         if not ev["act"]:
             print(f"[omi-room] {device}: no answer to {text!r}: {ev['reason']} of {ev.get('ref')}", flush=True)
             responder._log({"ts": now, "device": device, "question": text, "kind": "dropped", "reason": f"{ev['reason']} of {ev.get('ref')}",
