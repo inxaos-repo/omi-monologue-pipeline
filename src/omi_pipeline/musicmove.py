@@ -250,6 +250,12 @@ def _holds(s: dict) -> bool:
     return bool(_attr(s, "media_content_id") or _attr(s, "media_title"))
 
 
+def waiting(s: dict) -> int:
+    """How many songs wait on this stopped player. Unreadable, but showing a song: 1."""
+    q = queue_of(s["entity_id"])
+    return q["items"] if q else int(_holds(s))
+
+
 def left_off(states: list[dict]) -> tuple[list[dict], bool]:
     """Nothing plays: the Music Assistant queue he listened to last, wherever and however it was stopped. -> (players, too old).
     More than one only if nobody knows which. Empty if Spotify itself was last, or there is none."""
@@ -262,18 +268,16 @@ def left_off(states: list[dict]) -> tuple[list[dict], bool]:
     if m:
         s = next((x for x in states if x.get("entity_id") == m["entity"]), None)
         if s and s.get("state") in ("paused", "idle", "off", "on", "standby"):
-            q = queue_of(m["entity"])
-            if q["items"] if q else _holds(s):
+            if waiting(s):
                 return [s], time.time() - m["t"] > pickup_s()
-        if s:
-            return [], False  # emptied, moved or cleared since
 
     def when(s):
         try:
             return datetime.fromisoformat(str(s.get("last_changed"))).timestamp()
         except ValueError:
             return 0.0
-    held = sorted((s for s in media.ma_queues(states, "paused", "idle") if _holds(s)), key=when, reverse=True)  # not seen by us: by what HA shows
+    # not seen by us, or that player is empty now: a queue that waits somewhere else, by what Home Assistant shows
+    held = sorted((s for s in media.ma_queues(states, "paused", "idle", "off", "standby") if _holds(s) and not (m and s["entity_id"] == m["entity"]) and waiting(s)), key=when, reverse=True)
     if not held:
         return [], False
     near = [s for s in held if when(held[0]) - when(s) < 60]
@@ -577,6 +581,12 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
                 c("volume_set", e, {"volume_level": OPEN_AT})
         return None
 
+    def replaces(eid: str) -> str:
+        """Another queue waits in that room: moving this one there ends it, and he is told."""
+        q = queue_of(eid)
+        n = q["items"] if q else 0
+        return f" That replaced the {n} songs that were waiting there." if n > 1 else " That replaced the song that was waiting there." if n else ""
+
     def carried(had: dict | None) -> str | None:
         """Everything that was queued comes along. What to say if it didn't."""
         got = queue_of(ma["entity_id"]) if had else None
@@ -606,22 +616,28 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         if levels.unknown() and (no := wake_up()):
             return no
         src_id = queue[0]["entity_id"]
-        had = queue_of(src_id)
+        had, lost = queue_of(src_id), ""
         if src_id == ma["entity_id"]:  # paused right there: nothing to move
             r = start("media_play", src_id)
         else:
+            lost = replaces(ma["entity_id"])
             r = start("transfer_queue", ma["entity_id"], {"source_player": src_id, "auto_play": True}, "music_assistant", _slow_call)
+            there = queue_of(ma["entity_id"]) if not r.get("ok") and not r.get("gated") else None
+            if r.get("ok") or there and had and there["items"] >= had["items"] and not (queue_of(src_id) or had)["items"]:  # an error, but it did arrive
+                media._played("ma", ma["entity_id"])  # the queue is there now, whether it starts or not: "try again" must find it
+            else:
+                lost = ""
         if r.get("gated"):
             return refused
         if not r.get("ok") or not plays(ma["entity_id"], tries=20):
             if gone := given_up():
                 return gone
-            return {"ok": False, "error": r.get("error") or "target not playing", "spoken": f"Music Assistant couldn't move it {_to(cmd['name'])}.{left(src_id)}"}
+            return {"ok": False, "error": r.get("error") or "target not playing", "spoken": f"Music Assistant couldn't move it {_to(cmd['name'])}.{left(src_id)}{lost}"}
         levels.settle()
         if src_id == ma["entity_id"]:
             return {**done, "spoken": f"Playing {where}.", "service": "media_player.media_play", "entities": [src_id]}
-        short = carried(had)
-        return {**done, **({"spoken": short, "note": short} if short else {}), "service": "music_assistant.transfer_queue", "entities": [ma["entity_id"]]}
+        short = carried(had) or (f"Playing {where}." if lost else "")
+        return {**done, **({"spoken": short + lost, "note": short + lost} if short else {}), "service": "music_assistant.transfer_queue", "entities": [ma["entity_id"]]}
 
     # 2. Spotify itself
     srcs = _attr(s, "source_list") or []
@@ -678,7 +694,7 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     if uri:
         ways.insert(0, (uri, "playlist", track.rsplit(":", 1)[1]))
     levels.lower()
-    err = None
+    err, lost = None, replaces(ma["entity_id"])
     for media_id, kind, first in ways:
         r = start("play_media", ma["entity_id"], {"media_id": media_id, "media_type": kind, "enqueue": "replace", **({"start_item": first} if first else {})},
               "music_assistant", _slow_call)
@@ -696,7 +712,7 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         if gone:
             return gone
         f = failed(err or "target not playing")
-        return {**f, "spoken": f["spoken"] + spotify_left()}
+        return {**f, "spoken": f["spoken"] + spotify_left() + (lost if r.get("ok") else "")}
     levels.settle()
     now = _state(get_state, SPOTIFY)
     if now.get("state") == "playing" and not media.is_feed(now) and _attr(now, "source") == _attr(s, "source"):
@@ -716,6 +732,6 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
             f = failed("stopped after seek")
             return {**f, "spoken": f["spoken"] + spotify_left()}
     note = " ".join(x for x in ("Only this song, though: I couldn't take the rest of the list along." if kind == "track" else "",
-                                "It starts from the beginning of the song." if not sought else "") if x)
+                                "It starts from the beginning of the song." if not sought else "", lost.strip()) if x)
     text = f"Playing {where}, through Music Assistant." + (f" {note}" if note else "")
     return {**done, "spoken": text, **({"note": text} if note else {}), "service": "music_assistant.play_media", "entities": [ma["entity_id"]], "carried": kind}
