@@ -102,6 +102,15 @@ def on_satellite(data: dict) -> None:
         duck.on_turn_end(dev)
 
 
+def listening_elsewhere() -> str | None:
+    """A room speaker that is hearing or working on something right now. Its question is known only when he has finished."""
+    from . import haact
+    if not haact._states_cache["live"]:
+        return None
+    on = {s.get("entity_id") for s in haact._states_cache["states"] or [] if s.get("state") in ("listening", "processing")}
+    return next((d for d, c in speakers().items() if c.get("satellite") in on and not is_test(d)), None)
+
+
 def from_satellite(device: str, satellite: str | None) -> str:
     """Which speaker is this? HA's bob_voice names one fixed device for all of them, plus the satellite it came from. Without
     that name (bob_voice before 1.1) it is the one satellite that HA shows as listening right now. A satellite that isn't

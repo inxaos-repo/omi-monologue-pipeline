@@ -1029,6 +1029,8 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             continue
         w = {**w, "_pending": recent.pending(archive, d, now)}
         if _no_words(w, cs, now):
+            if now - w["wake_ms"] / 1000 < 45 and k not in _empty and room.listening_elsewhere():
+                continue  # a long question that the other speaker is still hearing: no "didn't catch that" over it
             with _lock:
                 first = k not in _done and k not in _empty
                 _empty[k] = now  # not _done: words that come in after this are still answered

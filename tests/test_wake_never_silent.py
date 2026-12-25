@@ -162,3 +162,30 @@ def test_a_dropped_repeat_at_a_room_speaker_is_logged(phone, monkeypatch, capsys
     r = room.run("voice-pe", "What's playing?")
     assert r["kind"] == "duplicate" and phone.handled == []
     assert logged[0]["kind"] == "dropped" and logged[0]["reason"] == f"duplicate of {first['event_id']}" and "no answer to" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("took", [True, False])
+def test_no_sorry_while_the_other_speaker_still_hears_a_long_question(phone, monkeypatch, took):
+    busy = ["pinevoice"]; monkeypatch.setattr(room, "listening_elsewhere", lambda: busy[0])
+    phone.wake(); phone.words("")
+    for s in (4, 8, 15):
+        phone.check(W + s)
+    assert phone.said == []
+    if took:
+        ledger.admit("omi-wake-pe", "pinevoice", "a very long question", key="p:9", ts=W + 16)
+    busy[0] = None; phone.check(W + 17)
+    assert phone.said == ([] if took else [(PHONE, responder.DIDNT_CATCH)])
+
+
+def test_a_speaker_that_never_stops_listening_is_no_excuse(phone, monkeypatch):
+    monkeypatch.setattr(room, "listening_elsewhere", lambda: "pinevoice")
+    phone.wake(); phone.words(""); phone.check(W + 46)
+    assert phone.said == [(PHONE, responder.DIDNT_CATCH)]
+
+
+@pytest.mark.parametrize("live,state,want", [(True, "listening", "pinevoice"), (True, "processing", "pinevoice"), (True, "responding", None), (True, "idle", None), (False, "listening", None)])
+def test_which_speaker_is_listening(monkeypatch, live, state, want):
+    from omi_pipeline import haact
+    monkeypatch.setattr(room, "speakers", lambda: {"pinevoice": {"satellite": "assist_satellite.p"}, "voice-pe-test": {"satellite": "assist_satellite.t"}})
+    monkeypatch.setitem(haact._states_cache, "live", live); monkeypatch.setitem(haact._states_cache, "states", [{"entity_id": "assist_satellite.t", "state": "listening"}, {"entity_id": "assist_satellite.p", "state": state}])
+    assert room.listening_elsewhere() == want
