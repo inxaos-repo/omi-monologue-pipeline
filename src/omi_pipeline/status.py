@@ -1,6 +1,6 @@
 """Quick spoken status answers that skip the voice agent (read-only, never actuates anything).
 
-  "what's playing" / "how's my spotify" / "is spotify playing"  -> Spotify state + track
+  "what's playing" / "how's my spotify" / "is spotify playing"  -> what Music Assistant or Spotify plays, and where
   "is the media room tv on" / "is the office light on"          -> that entity's state
 Unknown or ambiguous targets return None so the question falls through to the agent.
 """
@@ -41,7 +41,7 @@ def classify(q: str) -> dict | None:
     m = _IS.fullmatch(n)
     if m:
         t = m.group("t").strip()
-        if "spotify" in t or t in ("music", "the music", "it", "that", "this"):
+        if "spotify" in t or t in ("music", "the music") or t in ("it", "that", "this") and "playing" in m.group("w"):
             return {"kind": "spotify"}
         return {"kind": "entity", "target": t}
     m = _SUN.fullmatch(n)
@@ -75,19 +75,56 @@ def _pick(target: str, st: list[dict]) -> dict | None:
     return scored[0][2]
 
 
-def answer(cmd: dict, st: list[dict] | None = None) -> str | None:
+def _where(p: dict) -> str:
+    """"in the loft", "downstairs", "on the Kitchen display": in the words he uses."""
+    from . import media, musicmove, room
+    a = p.get("attributes") or {}
+    n = a.get("source") if p["entity_id"] == media.PREFERRED else a.get("friendly_name")
+    n = re.sub(r"\s*\(music assistant\)$", "", str(n or ""), flags=re.I).strip()
+    for c in room.speakers().values():
+        if c.get("player") == p["entity_id"] and c.get("name"):
+            return f"in the {c['name'].lower()}"
+    t = next((t for t in musicmove.TARGETS if musicmove._base(t[1]) == n.lower()), None)
+    return musicmove._at(t[3]) if t else f"on {'' if n.lower().startswith('the ') else 'the '}{n}" if n else ""
+
+
+def playing(device: str | None, states: list[dict]) -> str | None:
+    """What plays, and where: Music Assistant and Spotify itself, the asking speaker's own room first. None when nothing does, or when it isn't
+    certain: the agent can look further, and a wrong "nothing is playing" is worse than a slower answer (2026-12-25)."""
+    from . import media, musicmove, room
+    every = media._single([s for s in states if str(s.get("entity_id")).startswith("media_player.")])
+    ps = [p for p in every if (media._ma(p) or p["entity_id"] == media.PREFERRED) and not media.is_feed(p)]
+    own = room.player(device)
+    rx = musicmove._base((musicmove.target((room.music(device) or room.name(device)).lower()) or {}).get("source")) if own else None
+
+    def here(p: dict) -> bool:
+        a = p.get("attributes") or {}
+        return bool(own) and (own == p["entity_id"] or own in (a.get("group_members") or []) or p["entity_id"] == media.PREFERRED and musicmove._base(a.get("source")) == rx)
+
+    def song(p: dict) -> str:
+        a = p.get("attributes") or {}
+        return a["media_title"] + (f" by {a['media_artist']}" if a.get("media_artist") else "")
+    on = sorted((p for p in ps if p.get("state") == "playing"), key=lambda p: not here(p))
+    word = "It's"
+    if not on:  # paused is only certain when nothing else plays either, a TV for example
+        if any(p.get("state") == "playing" and not media.is_feed(p) for p in every):
+            return None
+        on, word = [p for p in ps if p.get("state") == "paused"], "Paused:"
+    if not on or len(on) > (3 if word == "It's" else 1) or not all((p.get("attributes") or {}).get("media_title") for p in on):
+        return None
+    if len(on) == 1:
+        at = "" if here(on[0]) else _where(on[0])
+        return f"{word} {song(on[0])}{', ' + at if at else ''}."
+    at = [("here" if here(p) else _where(p)) for p in on]
+    return " ".join(f"{a[:1].upper() + a[1:]} it's {song(p)}." for a, p in zip(at, on)) if all(at) else None
+
+
+def answer(cmd: dict, st: list[dict] | None = None, device: str | None = None) -> str | None:
     """-> one short sentence, or None to fall through to the agent. Never raises."""
     try:
         if cmd["kind"] == "spotify":
-            from . import media
-            state, track = media.now_playing(media.PREFERRED)
-            if state is None:
-                return None
-            if state == "playing":
-                return f"Spotify is playing {track}." if track else "Spotify is playing."
-            if state == "paused":
-                return f"Spotify is paused{' on ' + track if track else ''}."
-            return "Spotify isn't playing anything."
+            from . import haact
+            return playing(device, haact.states(max_age=0) if st is None else st)
         if st is None:
             from . import haact
             st = haact.states()

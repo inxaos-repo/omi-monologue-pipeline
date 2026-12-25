@@ -173,8 +173,10 @@ def ma_queues(states: list[dict], *want: str) -> list[dict]:
 
 
 def several(states: list[dict]) -> str | None:
-    """Two or more queues play: what to say instead of guessing."""
+    """Two or more play, queues of Music Assistant or Spotify itself: what to say instead of guessing."""
     on = ma_queues(states, "playing")
+    on += [p for p in states if on and p.get("entity_id") == PREFERRED and p.get("state") == "playing" and not is_feed(p)
+           and (p.get("attributes") or {}).get("source")]
     if len(on) < 2:
         return None
     names = [str((p.get("attributes") or {}).get("friendly_name") or p["entity_id"].split(".")[1].replace("_", " ")) for p in on]
