@@ -170,13 +170,11 @@ def test_spotify_that_switches_but_does_not_play_is_not_moved(house):
 
 
 # --- loudness
-@pytest.mark.parametrize("was,after,end", [(0.7, 0.95, 0.7), (0.3, 0.8, 0.3), (0.9, 0.9, 0.7125), (0.9, 1.0, 0.7125), (0.5, 0.2, 0.3), (0.5, 0.45, 0.5), (0.4, 0.4, 0.4)])
-def test_a_move_to_the_loft_is_never_louder_than_before_or_usual(house, was, after, end):
+@pytest.mark.parametrize("was,after,end", [(0.7, 0.95, 0.7), (0.3, 0.8, 0.3), (0.79, 0.79, 0.79), (0.79, 1.0, 0.79), (0.5, 0.2, 0.5), (0.5, 0.45, 0.5), (0.4, 0.4, 0.4)])
+def test_a_move_to_the_loft_keeps_the_level_it_has_there(house, was, after, end):
     house.s[RX]["attributes"]["volume_level"] = was; house.loud = {RX: after}
     assert house.run("move the music to the loft")["ok"]
     assert house.s[RX]["attributes"]["volume_level"] == end
-    before = [d["volume_level"] for e, s, d in house.calls[: [c[1] for c in house.calls].index("media_play")] if s == "volume_set"]
-    assert before == ([0.7125] if was > 0.7125 else [])  # quieter before the first sound, not after it
 
 
 def test_an_unknown_level_is_never_raised(house):
@@ -215,7 +213,7 @@ def test_the_loud_moment_of_1532_does_not_happen(house):
 def test_the_looks_only_lower_and_the_one_step_up_comes_once(house):
     house.s[RX]["attributes"]["volume_level"] = 0.6; house.loud = {RX: 0.2}
     assert house.run("move the music to the loft")["ok"]
-    assert [d["volume_level"] for _, s, d in house.calls if s == "volume_set"] == [0.3]
+    assert [d["volume_level"] for _, s, d in house.calls if s == "volume_set"] == [0.6]
 
 
 # --- a start that fails: nothing is started again, and the answer says what plays now

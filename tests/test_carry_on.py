@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from omi_pipeline import media, musicmove, responder
+from omi_pipeline import media, musicmove, responder, volumes
 from test_music_move import FEED, go
 from test_one_queue import DOWN, LOFT, M, Q, RX, SP, house, ma  # noqa: F401
 from test_room import env  # noqa: F401
@@ -22,7 +22,7 @@ def ago(s):
 @pytest.fixture
 def home(house, monkeypatch, tmp_path):  # noqa: F811
     """Paused downstairs a while ago: the queue is idle and whole, Spotify shows nothing, the receiver is off."""
-    h = house; media._last = None; monkeypatch.setenv("OMI_ONE_BRAIN", "*"); h.queues = {DOWN: dict(items=76, current_index=16, current_item={"name": "Only In My Mind"}, shuffle_enabled=False, repeat_mode="off")}
+    h = house; media._last = None; volumes.reset(); monkeypatch.setenv("OMI_ONE_BRAIN", "*"); h.queues = {DOWN: dict(items=76, current_index=16, current_item={"name": "Only In My Mind"}, shuffle_enabled=False, repeat_mode="off")}
     for e in (DOWN, *M):
         h.s[e]["state"] = "idle"; h.s[e]["attributes"].update(media_title="Only In My Mind", media_content_id="library://track/456")
     h.s[SP] = {"state": "idle", "attributes": {"source_list": ["Media Room", "Pixel"]}}; h.s["media_player.media_room_tv_ma"]["state"] = "off"
@@ -283,3 +283,17 @@ def test_music_loaded_fresh_mentions_it_too(home, monkeypatch):
     home.last("spotify", SP); home.queues[MR] = {"items": 9}
     home.s[SP] = {"state": "paused", "attributes": {"source": "Pixel", "source_list": ["Pixel"], "media_content_id": "spotify:track:0wZjB0HHNKNpK8e33jrs6S", "media_title": "Forever"}}
     r = home.go(); assert r["ok"] and "replaced the 9 songs" in r["spoken"] and "replaced the 9 songs" in r["note"]
+
+
+# --- each player keeps its own last volume
+@pytest.mark.parametrize("his,on_at,end", [(0.6, 0.3, 0.6), (0.75, 0.9, 0.75), (0.78, 0.5, 0.78), (0.9, 0.3, 0.75), (None, 0.71, 0.71), (None, 0.9, 0.75)])
+def test_a_receiver_that_was_off_gets_his_own_last_level_there(home, his, on_at, end):
+    if his is not None:
+        volumes._keep(MR, his)
+    home.on_at = on_at; assert home.go(SAID)["ok"] and home.s[MR]["attributes"]["volume_level"] == end  # over 80 it comes on at 75
+    assert volumes.last(MR) == his
+
+
+def test_the_level_of_the_other_room_never_comes_along(home):
+    home.s[DOWN]["attributes"]["volume_level"] = 0.9; home.s[LOFT]["attributes"]["volume_level"] = 0.55; before = home.s[RX]["attributes"].get("volume_level")
+    assert home.go("Move my music to the loft.")["ok"] and home.s[LOFT]["attributes"]["volume_level"] == 0.55 and home.s[RX]["attributes"].get("volume_level") == before

@@ -9,7 +9,7 @@ Three ways, and "moved" is said only while the target really plays:
 After a failed start nothing is started again; the answer says what plays now.
 Spotify can come on, or change the volume, seconds after the last look, also after a start that seemed to fail. So the target is watched for
 30 s more (_watch). Known and accepted: turning it up by hand in those 30 s is undone; a spoken volume command ends the watch.
-A move never makes the target louder than it was, nor than its usual level. Every HA call goes through haact.call (logged, gated).
+Every player keeps its own level: the one it has, or when it is off the one he last used there (volumes.py). Every HA call goes through haact.call (logged, gated).
 """
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ import re
 import threading
 import time
 import urllib.request
+
+from . import volumes
 
 SPOTIFY = os.environ.get("OMI_SPOTIFY_ENTITY", "media_player.spotify_damon")
 LOFT_RX = "media_player.tx_nr686"
@@ -310,8 +312,8 @@ _lock = threading.Lock()
 
 
 class _Levels:
-    """How loud a place is before the music comes. lower(): never above that, nor above its usual level; safe to repeat, at every look.
-    settle(): once, at the end, also back up to it, by RAISE at most."""
+    """How loud a place is before the music comes: its own level now; off, the one he last used there; never seen, its usual one. Never the
+    level of the room the music comes from. lower(): never above that; safe to repeat, at every look. settle(): once, at the end, also back up to it."""
 
     def __init__(self, ids, usual: float | None, get, call):
         self.get, self.call, self.usual = get, call, usual
@@ -334,13 +336,16 @@ class _Levels:
 
     def _set(self, up: bool) -> None:
         for e, was in self.before.items():
-            now, caps = self._level(e), [x for x in (was, self.usual) if x is not None]
-            if now is None or not caps:
+            now, his = self._level(e), was if was is not None else volumes.last(e)
+            if was is None and his is not None and his > OPEN_MAX:
+                his = OPEN_AT  # it comes on now, and he may not expect that much
+                volumes.given(e, OPEN_AT)
+            want = his if his is not None else self.usual
+            if now is None or want is None:
                 continue
-            want = min(caps)
-            if not up or self.usual is None or was is None:
+            if not up or his is None or self.usual is None and was is not None:
                 want = min(want, now)  # only ever quieter
-            want = round(min(want, now + RAISE), 4)
+            want = round(want, 4)
             if abs(want - now) > 0.004:
                 self.call("volume_set", e, {"volume_level": want})
 
@@ -576,9 +581,14 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         else:
             return {"ok": False, "error": "no level after turn_on", "spoken": f"The receiver {where} didn't come on, so I left the music alone."}
         for e in able:
-            if levels.before[e] > OPEN_MAX:
-                levels.before[e] = OPEN_AT
-                c("volume_set", e, {"volume_level": OPEN_AT})
+            his = volumes.last(e)
+            want = levels.before[e] if his is None else his
+            if want > OPEN_MAX:
+                want = OPEN_AT
+                volumes.given(e, OPEN_AT)
+            if abs(want - levels.before[e]) > 0.004:
+                c("volume_set", e, {"volume_level": want})
+            levels.before[e] = want
         return None
 
     def replaces(eid: str) -> str:
@@ -735,3 +745,11 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
                                 "It starts from the beginning of the song." if not sought else "", lost.strip()) if x)
     text = f"Playing {where}, through Music Assistant." + (f" {note}" if note else "")
     return {**done, "spoken": text, **({"note": text} if note else {}), "service": "music_assistant.play_media", "entities": [ma["entity_id"]], "carried": kind}
+
+
+def for_agent(r: dict, asked_aloud: bool) -> dict:
+    """The result as an agent reads it. "spoken": "Music moved downstairs." looked as if that had been said: the agent kept quiet, the music had moved, and all he
+    heard was "Still working on it" (2026-12-25 15:03)."""
+    if not asked_aloud or not r.get("spoken"):
+        return r
+    return {**{k: v for k, v in r.items() if k not in ("spoken", "handled")}, "say": r["spoken"], "note": "NOT SAID YET, nobody has heard this. Say it now with speak, on the speaker that asked."}

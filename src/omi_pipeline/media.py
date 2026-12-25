@@ -210,6 +210,18 @@ def _ha(method: str, path: str, body: dict | None = None, timeout: float | None 
     return json.loads(raw) if raw else None
 
 
+def _fetch(path: str, timeout: float) -> int:
+    """Read something from Home Assistant to its end. -> bytes"""
+    req = urllib.request.Request(os.environ["OMI_HASS_URL"].rstrip("/") + path, headers={"Authorization": f"Bearer {os.environ['OMI_HASS_TOKEN']}"})
+    end, n = time.monotonic() + timeout, 0
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        while chunk := r.read(65536):
+            n += len(chunk)
+            if time.monotonic() > end:
+                raise TimeoutError("still rendering")
+    return n
+
+
 def is_feed(state: dict | None) -> bool:
     """Spotify that Music Assistant only uses to fetch its own music (OMI_MUSIC_FEED: the source it shows then). It is no player: pausing
     it stops Music Assistant's queue, and its volume is not what the room hears."""
@@ -394,6 +406,8 @@ def _other(s: dict, entity: str) -> bool:
 def on_state(data: dict) -> None:
     """Something else was started: "resume" no longer means what was paused before."""
     new, old = data.get("new_state") or {}, data.get("old_state") or {}
+    from . import volumes
+    volumes.on_state({**data, "entity_id": data.get("entity_id") or new.get("entity_id")})
     _note_last(new, old)
     if (new.get("state") == "playing" and old.get("state") != "playing" and str(new.get("entity_id")).startswith("media_player.")
             and (m := recall()) and _other(new, m["entity"])):

@@ -85,20 +85,20 @@ def test_a_late_jump_after_a_good_move(loft):
 
 def test_it_does_not_fight_the_moves_own_last_step_and_never_raises(loft):
     loft.put(0.7); loft.loud = {RX: 0.2}
-    assert loft.run("move the music to the loft")["ok"] and loft.vol() == 0.3  # one step up from 20
+    assert loft.run("move the music to the loft")["ok"] and loft.vol() == 0.7  # back to its own level
     n = len(loft.calls); time.sleep(0.15)
-    assert loft.vol() == 0.3 and len(loft.calls) == n
+    assert loft.vol() == 0.7 and len(loft.calls) == n
     loft.put(0.1); time.sleep(0.1)
     assert loft.vol() == 0.1 and len(loft.calls) == n
     loft.put(0.95)
     assert until(lambda: loft.vol() == 0.7)
 
 
-def test_the_usual_level_is_the_ceiling_when_it_was_louder(loft):
+def test_its_own_level_is_the_ceiling_also_above_the_usual_one(loft):
+    loft.put(0.79)
+    assert loft.run("move the music to the loft")["ok"] and loft.vol() == 0.79  # 2026-12-25: it came back at 0.71
     loft.put(0.9)
-    assert loft.run("move the music to the loft")["ok"] and loft.vol() == 0.7125
-    loft.put(0.9)
-    assert until(lambda: loft.vol() == 0.7125)
+    assert until(lambda: loft.vol() == 0.79)
 
 
 @pytest.mark.parametrize("who", ["quick", "agent", "main"])
