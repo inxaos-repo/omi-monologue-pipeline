@@ -8,8 +8,8 @@
   wallach_show(what, minutes, device, screen) the dashboard's /api/wallach/spotlight: fixed names only
 
 Runs on the gateway host as ~/.local/bin/omi-speak-mcp (a copy of mcp/omi-speak-mcp in omi-monologue-pipeline).
-Addresses: ~/.config/omi/mcp.json {"ingest_url", "wallach_url", "screen_lights": [entity ids]}; OMI_SPEAK_URL and
-WALLACH_URL win. Tokens: ~/.config/omi/ingest-token and ~/.config/wallach/token (mode 600). No deps.
+Addresses: ~/.config/omi/mcp.json {"ingest_url", "wallach_url", "screen_lights": {"wallach": [entity ids], "ecaz": [...]}};
+a plain list is Wallach's; an id ending in "?" counts only while it is on. OMI_SPEAK_URL and WALLACH_URL win. Tokens: ~/.config/omi/ingest-token and ~/.config/wallach/token (mode 600). No deps.
 """
 import json
 import os
@@ -127,8 +127,8 @@ QUIET = ("If this came from a [ROOM SPEAKER REQUEST] or [VOICE REQUEST]: it was 
          "must be exactly NO_REPLY, unless something needs an OK (end with the APPROVAL NEEDED line), something failed or wasn't done, or you "
          "hold an answer that was too private or too long to say aloud: then write only that.")
 SCREENS = {  # what each screen's page has; which one is meant comes from the speaker (omi-ingest, OMI_ROOM_SPEAKERS)
-    "wallach": {"say": "Wallach", "cameras": True, "panels": ("health", "bob", "downloads", "jellyfin", "printers", "music")},
-    "ecaz": {"say": "the Loft screen", "cameras": False, "panels": ("bob", "house", "health", "downloads", "jellyfin", "music")},
+    "wallach": {"say": "Wallach", "room": "living room", "cameras": True, "panels": ("health", "bob", "downloads", "jellyfin", "printers", "music")},
+    "ecaz": {"say": "the Loft screen", "room": "Loft", "cameras": False, "panels": ("bob", "house", "health", "downloads", "jellyfin", "music")},
 }
 PANELS = tuple(dict.fromkeys(p for s in SCREENS.values() for p in s["panels"]))
 WALLACH_TOOL = {
@@ -139,7 +139,7 @@ WALLACH_TOOL = {
                    "result says showing, and if a screen is offline or can't show it, say that; never use the other screen instead.",
     "inputSchema": {"type": "object", "properties": {
         "what": {"type": "string", "description": "k2-camera (live video of the K2 Pro printer, not on Ecaz), one of the panels "
-                 + ", ".join(PANELS) + ", or: clear (back to the normal page), status (what is showing now). "
+                 + ", ".join(PANELS) + ", or: clear (back to the normal page; also ends the Observer), status (what is showing now). "
                  "saturn-camera is refused."},
         "device": {"type": "string", "description": "the speaker address from the request"},
         "screen": {"type": "string", "description": "wallach or ecaz, only if they named it"},
@@ -159,21 +159,29 @@ def _spotlight(method, body=None, screen=None):
         return json.loads(r.read() or b"{}")
 
 
-def screen_state():
-    """The screen follows these lights: dark 5 minutes after the last one goes off. Nothing reports the panel itself."""
+def screen_state(screen, showing):
+    """A screen follows its lights: dark 5 minutes after the last one goes off. Nothing reports the panel itself."""
+    if screen == "ecaz" and showing.get("observer"):
+        return "on (the Observer keeps it on)"
     lights = CONF.get("screen_lights") or []
+    lights = lights.get(screen) or [] if isinstance(lights, dict) else lights if screen == "wallach" else []
     states = []
     for e in lights:
+        extra, e = e.endswith("?"), e.rstrip("?")
         try:
             q = urllib.parse.urlencode({"q": e.split(".")[-1].replace("_", " "), "domain": e.split(".")[0]})
             found = _ingest("GET", f"/v1/ha/search?{q}", timeout=3).get("entities") or []
         except Exception:  # noqa: BLE001
             found = []
-        states.append(next((x.get("state") for x in found if x.get("entity_id") == e), None))
-        if states[-1] == "on":
+        state = next((x.get("state") for x in found if x.get("entity_id") == e), None)
+        if state == "on":
             return "on (its room lights are on)"
+        if state == "active":  # a timer that holds it awake
+            return "on (the Observer keeps it on)"
+        if not extra:
+            states.append(state)
     if states and all(s == "off" for s in states):
-        return ("asleep, or about to be: its room lights are off. It wakes when a living room light is turned on; "
+        return (f"asleep, or about to be: its room lights are off. It wakes when a {SCREENS[screen]['room']} light is turned on; "
                 "this tool does not wake it")
     return "unknown (could not check whether the screen is awake)"
 
@@ -249,9 +257,9 @@ def wallach_show(a):
     if what != "status" and (s.get("camera") != "k2" if what == "k2-camera" else s.get("panel") != what):
         return "Failed: the dashboard is showing something else.", True
     name = (f"live video, {s.get('title')}" if s.get("camera") else f"the {s['panel']} panel" if s.get("panel")
+            else "the Observer (the tabletop camera)" if s.get("observer")
             else "a card from Bob")
-    awake = screen_state() if screen == "wallach" else "on (its page is open)"  # nothing tells whether that panel is dark
-    return json.dumps({"showing": name, "on": c["say"], "seconds_left": s.get("secondsLeft"), "screen": awake}), False
+    return json.dumps({"showing": name, "on": c["say"], "seconds_left": s.get("secondsLeft"), "screen": screen_state(screen, s)}), False
 
 
 def _ingest(method, path, body=None, timeout=15):
