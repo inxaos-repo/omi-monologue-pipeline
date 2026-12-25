@@ -204,6 +204,17 @@ def which_screen(a, ask=False):
     return named, None
 
 
+def list_is_private(a):
+    """Bob's list is Damon's: not put on a screen by a speaker others can use (guest mode, or not on his list), whichever screen is named. -> why not"""
+    if not a.get("device"):
+        return "Not shown: pass device, the speaker address from the request." if VOICE else None
+    try:
+        private = _ingest("GET", "/v1/speaker?" + urllib.parse.urlencode({"device": str(a["device"])}), timeout=4).get("private")
+    except Exception:  # noqa: BLE001 - not known is not private
+        private = None
+    return None if private is True else "Not shown: the list stays off the screens for this speaker, because others may be there. Say only: \"I can't show that here right now.\""
+
+
 def wallach_show(a):
     """-> (text, is_error). Only the fixed names; no cards, URLs or free text."""
     what = "-".join(str(a.get("what") or "").lower().replace("_", " ").replace("-", " ").split())
@@ -219,6 +230,8 @@ def wallach_show(a):
         minutes = 0
     if not 0 < minutes <= most:
         return f"Not shown: minutes must be above 0 and at most {most}.", True
+    if what == "list" and (no := list_is_private(a)):
+        return no, True
     screen, why = which_screen(a, ask=what == "list")
     if why:
         return why, True

@@ -234,7 +234,27 @@ def test_the_list_on_the_screen_of_the_room(dash, dev, screen, on):
     assert json.loads(dash("status", dev)[0])["showing"] == "your list" and dash("clear", dev)[0].startswith("Cleared")
 
 
-@pytest.mark.parametrize("dev", [PHONE, "kitchen-pi"])
+@pytest.mark.parametrize("dev,on", [(PE, True), (PINE, True), ("kitchen-pi", True), ("kitchen-pi", False)])
+@pytest.mark.parametrize("named", [None, "wallach", "ecaz"])
+def test_a_shared_speaker_never_shows_the_list(dash, dev, on, named):
+    from omi_pipeline import guests
+    setup(dash.mp, "ecaz"); guests.set_on(on, "telegram"); text, err = dash("list", dev, **({"screen": named} if named else {}))
+    guests.set_on(False, "telegram"); assert err and "can't show that here" in text and dash.st["calls"] == []
+
+
+def test_guests_do_not_change_the_other_pages_or_his_phone(dash):
+    from omi_pipeline import guests
+    guests.set_on(True, "telegram"); a, b = dash("downloads", PE), dash("list", PHONE, screen="wallach"); guests.set_on(False, "telegram")
+    assert not a[1] and not b[1]
+
+
+def test_the_list_needs_the_speaker_and_an_answer_about_it(dash):
+    assert "pass device" in dash("list", screen="wallach")[0] and not dash("list", voice=False, screen="wallach")[1]
+    c = json.loads(dash.conf.read_text()); dash.conf.write_text(json.dumps({**c, "ingest_url": "http://127.0.0.1:9"})); dash.st["calls"].clear()
+    assert "can't show that here" in dash("list", PE)[0] and dash.st["calls"] == []
+
+
+@pytest.mark.parametrize("dev", [PHONE])
 def test_the_list_from_an_unknown_room_asks_which_screen(dash, dev):
     text, err = dash("list", dev); assert err and "Ask: on Wallach" in text and dash.st["calls"] == []
     assert json.loads(dash("my list", dev, screen="ecaz")[0])["on"] == "the Loft screen"
