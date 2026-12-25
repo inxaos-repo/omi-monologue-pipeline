@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from omi_pipeline import aloud, duck, guests, haact, room, speak, turns, where
+from omi_pipeline import aloud, duck, guests, haact, media, room, speak, turns, where
 from test_room import Gateway, env  # noqa: F401
 
 PINE, PE, OMI = "pinevoice", "voice-pe", "omi-phone"
@@ -24,7 +24,7 @@ def until(f, s=4):
 
 class House:
     def __init__(self):
-        self.v, self.playing, self.clip, self.fail, self.hist, self.calls, self.said, self.hand, self.power = 57 / 80, "playing", 0.25, None, [], [], [], None, True
+        self.v, self.playing, self.clip, self.fail, self.hist, self.calls, self.said, self.hand, self.render, self.clips = 57 / 80, "playing", 0.25, None, [], [], [], None, None, []
 
     def set(self, v):
         self.v = v; self.hist.append(round(v, 4)); duck.on_level({"entity_id": RX, "new_state": self.get(RX)})
@@ -51,6 +51,15 @@ class House:
                 raise RuntimeError("broke off")
         return {}
 
+    def ha(self, method, path, body=None, timeout=None):
+        assert path == "/api/tts_get_url"; self.clips.append((body["message"], timeout)); return {"path": "/api/tts_proxy/x.mp3"}
+
+    def fetch(self, path, timeout):
+        self.clips[-1] += (timeout,)
+        if self.render:
+            return self.render()
+        return 9000
+
     @property
     def spoken(self):
         return [d for s, d in self.calls if s == "play_announcement"]
@@ -60,7 +69,7 @@ class House:
 def h(monkeypatch, tmp_path, env):  # noqa: F811
     h = House(); h.tg = env; duck.reset(); aloud.reset(); where.reset(); room.reset(); turns.reset() if hasattr(turns, "reset") else None
     monkeypatch.setenv("OMI_ROOM_VOICE", json.dumps(CONF)); monkeypatch.setenv("OMI_TELEMETRY_DIR", str(tmp_path / "t")); monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path)); monkeypatch.setenv("OMI_ONE_BRAIN", "*"); monkeypatch.setenv("OMI_DUCK", "1"); monkeypatch.setenv("OMI_HASS_URL", "http://ha"); monkeypatch.setenv("OMI_HASS_TOKEN", "t")
-    monkeypatch.setenv("OMI_ALOUD_LEAD_S", "0.1"); monkeypatch.setattr(haact, "_default_call", h.call); monkeypatch.setattr(haact, "states", lambda *a, **k: [h.get(MA), h.get(RX)]); monkeypatch.setattr(duck, "_getter", h.get)
+    monkeypatch.setenv("OMI_ALOUD_LEAD_S", "0.1"); monkeypatch.setattr(haact, "_default_call", h.call); monkeypatch.setattr(haact, "states", lambda *a, **k: [h.get(MA), h.get(RX)]); monkeypatch.setattr(duck, "_getter", h.get); monkeypatch.setattr(media, "_ha", h.ha); monkeypatch.setattr(media, "_fetch", h.fetch)
     monkeypatch.setattr(duck, "LOOK_S", (0.1, 0.1, 0.1, 0.1)); monkeypatch.setattr(duck, "_playing", lambda p=None: h.get(RX))
     monkeypatch.setattr(room, "speakers", lambda: {PINE: {"name": "Loft", "satellite": "assist_satellite.p", "player": RX}, PE: {"name": "Living room", "satellite": "assist_satellite.l"}})
     monkeypatch.setattr(room, "is_private", lambda d: not guests.on()); h.ann = []; monkeypatch.setattr(room, "_announce", lambda s, x: h.ann.append((s, x)) or True)
@@ -130,16 +139,110 @@ def test_a_restart_in_the_middle(monkeypatch, h):
     dip(); duck.hold_voice(RX, 0.8); h.v = 0.8; duck.reset(); monkeypatch.setattr(duck, "_getter", h.get); assert duck.recover() == 1 and h.v == pytest.approx(57 / 80)
 
 
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(duck, "AGAIN_S", 0.05); monkeypatch.setattr(duck, "AGAIN_MOST_S", 1.5)
+
+
+def restart(monkeypatch, h):
+    duck.reset(); aloud.reset(); monkeypatch.setattr(duck, "_getter", h.get); monkeypatch.setattr(duck, "_caller", None); return duck.recover()
+
+
+@pytest.mark.parametrize("before", [0.02, 0.7])
+def test_a_restart_during_the_answer_and_the_player_puts_the_dip_back(monkeypatch, h, quick, before):
+    """Every deploy can do this. The announcement goes on without us and at its end Music Assistant sets the 0.14 it had found."""
+    dip(); duck.hold_voice(RX, 0.8, most=1); h.set(0.8); assert restart(monkeypatch, h) == 1 and h.v == pytest.approx(57 / 80)
+    time.sleep(before); h.set(0.14); assert until(lambda: h.v == pytest.approx(57 / 80), 1)
+
+
+def test_a_restart_while_the_clip_is_still_rendered(monkeypatch, h, quick):
+    dip(); duck.hold_voice(RX, 0.8); assert restart(monkeypatch, h) == 1 and h.v == pytest.approx(57 / 80)
+    h.set(0.8); time.sleep(0.12); assert h.v == 0.8; h.set(0.14); assert until(lambda: h.v == pytest.approx(57 / 80), 1)  # Bob's own level is left alone
+
+
+@pytest.mark.parametrize("newer", ["volume", "dip"])
+def test_after_a_restart_something_newer_wins(monkeypatch, h, quick, newer):
+    dip(); duck.hold_voice(RX, 0.8); h.set(0.8); restart(monkeypatch, h)
+    if newer == "volume":
+        haact.call("media_player", "volume_set", {"volume_level": 0.3}, entities=[RX], path="fast"); h.set(0.14); time.sleep(0.4); assert h.v == 0.14
+    else:
+        dip(PE); time.sleep(0.4); assert h.v == pytest.approx(0.14); duck.on_turn_end(PE); assert over(h) and h.v == pytest.approx(57 / 80)
+
+
+def test_after_a_restart_it_stops_looking(monkeypatch, h, quick):
+    monkeypatch.setattr(duck, "AGAIN_MOST_S", 0.2); dip(); duck.hold_voice(RX, 0.8); h.set(0.8); restart(monkeypatch, h); time.sleep(0.9); h.set(0.14); time.sleep(0.4); assert h.v == 0.14
+
+
+def test_a_long_answer_is_watched_as_long_as_it_can_take(monkeypatch, h):
+    got = []; monkeypatch.setattr(duck, "_later", lambda s, fn, *a: got.append((fn.__name__, a)) or threading.Timer(99, print)); duck._dips.clear()
+    (duck._file()).write_text(json.dumps({RX: {"orig": 0.7, "level": 0.14, "t": time.time(), "ours": 0.8, "until": time.time() + 300}})); h.v = 0.14
+    duck.recover(); assert [a[1] - time.time() for n, a in got if n == "_still_speaking"][0] == pytest.approx(300, abs=2)
+
+
+def test_the_knob_during_the_first_of_two_answers(monkeypatch, h):
+    h.hand = lambda: (h.set(0.70), setattr(h, "hand", None)); dip(); ask(monkeypatch); aloud.start(aloud.target("Loft", "And it is cold."), "And it is cold.", lambda *a: None)
+    assert over(h) and len(h.said) == 2 and h.v == pytest.approx(0.6125, abs=0.002)
+
+
+# --- any length
+LONG = "This is one of many sentences in a long answer. " * 30
+
+
+def test_a_very_long_answer(monkeypatch, h):
+    dip(); ask(monkeypatch, LONG); assert over(h) and h.said == [LONG.strip()] and h.v == pytest.approx(57 / 80) and h.ann == [] and h.tg == []
+    assert h.clips[0][2] > 180 and haact._patience("music_assistant", "play_announcement", {"message": LONG}) > 180 and haact._patience("music_assistant", "play_announcement", {"message": "Hi."}) == 42
+
+
+def test_the_dip_lasts_through_a_long_answer(monkeypatch, h):
+    """Longer than every limit of a normal dip."""
+    monkeypatch.setenv("OMI_DUCK_MAX_S", "0.1"); monkeypatch.setenv("OMI_DUCK_TALK_S", "0.2"); h.clip = 1.2; h.render = lambda: time.sleep(0.4) or 9000
+    dip(); ask(monkeypatch, LONG); assert over(h) and h.hist == [0.14, 0.8, 0.14, 0.7125]
+
+
+def test_over_the_limit_the_rest_is_in_telegram(monkeypatch, h):
+    text = "This is one of many sentences. " * 80; where.note(PINE, "wake", t=time.time() - 4); omi(h, text); assert over(h) and len(h.said) == 1 and len(h.said[0]) <= speak.max_chars() and queued() == [] and until(lambda: len(h.tg) == 1)
+
+
+def boom():
+    raise OSError("no")
+
+
+@pytest.mark.parametrize("render", [lambda: 0, boom])
+def test_no_clip_means_nothing_was_sent(monkeypatch, h, render):
+    h.render = render; dip(); ask(monkeypatch, LONG); assert over(h) and until(lambda: h.ann) and h.spoken == [] and len(h.ann) == 1 and h.tg == [] and h.v == pytest.approx(57 / 80)
+
+
+# --- what changed while it waited or was rendered
+@pytest.mark.parametrize("change", ["guests", "silent", "paused"])
+@pytest.mark.parametrize("when", ["render", "queue"])
+def test_a_private_line_that_waited(monkeypatch, h, change, when):
+    def now():
+        if change == "guests": guests.set_on(True, "telegram")
+        elif change == "silent": monkeypatch.setattr("omi_pipeline.mode.speech_allowed", lambda: False)
+        else: h.playing = "paused"
+    if when == "render":
+        h.render = lambda: now() or 9000
+    else:  # another answer is being said
+        aloud.start(aloud.target("Loft", "First."), "First.", lambda *a: None); assert until(lambda: h.said == ["First."]); h.hand = now
+    n = len(h.said); room.late(PINE, "Your appointment is at ten."); assert over(h) and until(lambda: h.ann or h.tg) and len(h.said) == n
+    assert (len(h.ann), len(h.tg)) == ((1, 0) if change == "paused" else (0, 1))
+
+
+def test_silent_mode_meanwhile_the_phone_is_quiet_too(monkeypatch, h):
+    where.note(PINE, "wake", t=time.time() - 4); h.render = lambda: monkeypatch.setattr("omi_pipeline.mode.speech_allowed", lambda: False) or 9000
+    omi(h); assert until(lambda: h.tg) and queued() == [] and h.said == [] and len(h.tg) == 1
+
+
 # --- when, and when not
-@pytest.mark.parametrize("change", ["paused", "idle", "off", "guests", "silent", "setting", "long", "question", "pause", "move"])
+@pytest.mark.parametrize("change", ["paused", "idle", "off", "guests", "silent", "setting", "question", "pause", "move"])
 def test_otherwise_the_speaker_he_asked(monkeypatch, h, change):
-    say = {"long": "word " * 60 + "end.", "pause": "Paused.", "question": "Shall I turn it up?"}.get(change, TIME)
+    say = {"pause": "Paused.", "question": "Shall I turn it up?"}.get(change, TIME)
     if change in ("paused", "idle", "off"): h.playing = change
     if change == "silent": monkeypatch.setattr("omi_pipeline.mode.speech_allowed", lambda: False)
     if change == "setting": monkeypatch.setenv("OMI_ROOM_VOICE", "{}")
     if change == "guests": guests.set_on(True, "telegram")
     assert aloud.target("Loft", say, "music_move" if change == "move" else "media" if change == "pause" else None) is None and h.calls == []
-    if change in ("paused", "setting", "long", "question"):
+    if change in ("paused", "setting", "question"):
         assert ask(monkeypatch, say)["text"] and h.spoken == []
 
 
@@ -229,6 +332,19 @@ def test_guesses_are_logged_and_checked(h, tmp_path):
 
 def test_nothing_is_noted_with_guests(h, tmp_path):
     guests.set_on(True, "telegram"); where.note(PINE, "wake"); assert where.guess(OMI, time.time() - 6)["room"] is None and not list((tmp_path / "t").glob("where-*"))
+
+
+def test_history_can_be_off_and_goes_by_age(h, monkeypatch, tmp_path):
+    d = tmp_path / "t"; d.mkdir(exist_ok=True); day = lambda n: time.strftime("%Y-%m-%d", time.localtime(time.time() - n * 86400))
+    for n in (0, 1, 6, 7, 30):
+        (d / f"where-{day(n)}.jsonl").write_text("{}\n")
+    assert where.clean() == 2 and len(list(d.glob("where-*"))) == 3 and where.clean() == 0 and where.clean(time.time() + 86400) == 1
+    monkeypatch.setenv("OMI_WHERE_DAYS", "0"); where.reset(); assert where.clean() == 2 and not list(d.glob("where-*"))
+    where.note(PINE, "wake", t=time.time() - 4); assert where.guess(OMI, time.time() - 6)["room"] == "Loft" and not list(d.glob("where-*"))  # the answer still finds him
+
+
+def test_a_check_is_not_written_with_guests(h, tmp_path):
+    where.note(PINE, "wake", t=time.time() - 4); n = len(next((tmp_path / "t").glob("where-*")).read_text().splitlines()); guests.set_on(True, "telegram"); where._log("check", {}); assert len(next((tmp_path / "t").glob("where-*")).read_text().splitlines()) == n
 
 
 def test_the_area_in_home_assistant_wins(h, monkeypatch):

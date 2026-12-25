@@ -1174,6 +1174,7 @@ def start_ticker(archive: Path) -> None:
             try:
                 _timed_check(archive, why)
                 turns.flush()
+                where.clean()
             except Exception:
                 _stats["errors"] += 1
             why = "turn-chunk" if _kicked.wait(_f("OMI_ANSWER_TICK_S", "1")) else "tick"

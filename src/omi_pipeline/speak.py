@@ -310,7 +310,7 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
         item["whole_sent"] = True
         threading.Thread(target=_send_whole, args=(item, full), daemon=True, name="speak-whole").start()
     from . import aloud, turns
-    big = None if long or source in aloud.NOT_ANSWERS else aloud.for_worn(device, text)
+    big = None if source in aloud.NOT_ANSWERS else aloud.for_worn(device, text)
     with _cv:
         _expire(item["queued_at"])
         _items[item["id"]] = item
@@ -337,8 +337,11 @@ def _render(item: dict) -> None:
 
 def _was_aloud(item: dict, res: str, began: float, ended: float) -> None:
     """The room's big speakers had it. Only when it certainly wasn't sent does the phone say it."""
-    from . import turns
-    if res == "not sent":
+    from . import mode, turns
+    if res == "not sent" and not mode.speech_allowed():
+        _instead(item, "silent mode since")
+        turns.on_played(item["id"], None, None)
+    elif res == "not sent":
         with _cv:
             item["queued_at"] = time.time()
             _queue(item)

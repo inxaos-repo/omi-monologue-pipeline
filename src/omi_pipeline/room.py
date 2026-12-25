@@ -263,6 +263,9 @@ def late(device: str, text: str, wait: float = 7, say: str | None = None, big: b
                 if res != ["not sent"]:
                     box.append("speaker" if res == ["said"] else instead())
                     return
+                if not is_private(device) or not mode.speech_allowed():  # guests or silent mode since it began to wait
+                    box.append(instead())
+                    return
             th = duck.on_wake(dev, f"late:{time.time()}", player(dev)) if player(dev) else None  # beside the announcement: it never waits for this
             try:
                 ok = _announce(sat, spoken.reword(say or text))

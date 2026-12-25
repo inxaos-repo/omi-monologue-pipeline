@@ -10,10 +10,11 @@ One answer, one speaker. Sent = never said anywhere else; only if it certainly w
 
 Every answer there, "Done." as well (Damon, 2026-12-25), except: questions (the room speaker opens its microphone after those); "Paused.", "Stopped." and
 "Muted.", because nothing plays then to mix into, and it would start or switch on a player; and anything about a move, which takes this very player along.
-Those come from the speaker he asked. Also more than "chars" (260, a normal answer) characters, such as a story.
+Those come from the speaker he asked. The length doesn't matter (Damon, 2026-12-25): music plays there, so the answer comes from there.
 
 Time until he hears it: 2.9 s for AirPlay, measured, plus rendering, because the clip must be complete first: 1.1 s for a few words, 0.6 of the length for more.
-Home Assistant keeps finished clips, so a fixed line such as "Skipped." is rendered once.
+Music Assistant plays what it has after 30 s, so a long clip would be cut: Home Assistant renders it first (ready()) and keeps it, and then it is sent.
+1209 characters took 50 s to render (2026-12-25). A fixed line such as "Skipped." is rendered once.
 """
 from __future__ import annotations
 
@@ -56,7 +57,7 @@ def usable(room: str | None) -> dict | None:
 def target(room: str | None, text: str, kind: str | None = None) -> dict | None:
     from . import duck, where
     c = rooms().get(where.key(room))
-    if not c or len(text) > int(c.get("chars", 260)) or text.rstrip().endswith("?") or kind in MOVES or text.strip().lower() in QUIET or not usable(room):
+    if not c or text.rstrip().endswith("?") or kind in MOVES or text.strip().lower() in QUIET or not usable(room):
         return None
     base = duck.real_level(duck._get(c["volume"]))
     if base is None:
@@ -77,7 +78,7 @@ def for_worn(device: str, text: str | None = None, kind: str | None = None) -> d
 def start(t: dict, text: str, done) -> threading.Thread:
     """Beside the turn. done(result, began, ended): said | unknown (sent, no answer) | not sent."""
     from . import duck
-    key = duck.hold_voice(t["volume"], t["level"])  # before the turn ends: the music must not come up in between
+    key = duck.hold_voice(t["volume"], t["level"], most=90 + len(text) / 5)  # before the turn ends: the music must not come up in between
 
     def work():
         began, res = time.time(), "not sent"
@@ -98,20 +99,39 @@ def start(t: dict, text: str, done) -> threading.Thread:
     return th
 
 
+def ready(text: str, tts: str) -> bool:
+    """Home Assistant renders the whole clip and keeps it, so the player has it at once. No sound. False = no clip: nothing was sent anywhere."""
+    from . import media
+    t0 = time.time()
+    try:
+        path = (media._ha("POST", "/api/tts_get_url", {"engine_id": tts, "message": text}, timeout=20) or {})["path"]
+        n = media._fetch(path, timeout=30 + len(text) / 8)
+        if n > 1000:
+            return True
+        why = f"only {n} bytes"
+    except Exception as e:  # noqa: BLE001
+        why = f"{type(e).__name__}: {e}"
+    print(f"[omi-aloud] no clip after {time.time() - t0:.1f} s: {why}", flush=True)
+    return False
+
+
 def _say(t: dict, text: str) -> str:
     from . import haact
-    if not _playing(t["player"]):  # Music Assistant would switch it on for this
+    tts = t.get("tts", "tts.xtts_bridge")
+    if not usable(t["room"]) or not ready(text, tts):
+        return "not sent"
+    if not usable(t["room"]):  # guests or silent mode since then, or the music has stopped: Music Assistant would switch the player on for this
         return "not sent"
     rec = {"room": t["room"], "text": text, "t0": time.time(), "end": None}
     with _lock:
         said.append(rec)
         del said[:-20]
     try:
-        r = haact.call("music_assistant", "play_announcement", {"message": text, "tts_entity_id": t.get("tts", "tts.xtts_bridge"), "use_pre_announce": False,
+        r = haact.call("music_assistant", "play_announcement", {"message": text, "tts_entity_id": tts, "use_pre_announce": False,
                                                                 "announce_volume": round(t["level"] * 100)}, entities=[t["player"]], path="fast", transcript="[answer]")
         took = time.time() - rec["t0"]
         if r.get("unknown"):  # it may be playing still
-            time.sleep(max(0.0, min(40.0, float(os.environ.get("OMI_ALOUD_LEAD_S", "6")) + len(text) / 9 - took)))
+            time.sleep(max(0.0, float(os.environ.get("OMI_ALOUD_LEAD_S", "6")) + len(text) / 9 - took))
         return "said" if r.get("ok") else "unknown" if r.get("unknown") or took > SURE_S else "not sent"
     finally:
         rec["end"] = time.time()

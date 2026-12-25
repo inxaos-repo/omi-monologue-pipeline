@@ -343,7 +343,9 @@ _BLOCKING = {("music_assistant", "play_announcement"), ("music_assistant", "play
              ("assist_satellite", "start_conversation"), ("assist_satellite", "ask_question"), ("media_player", "play_media"), ("remote", "send_command"), ("update", "install")}
 
 
-def _patience(domain: str, service: str) -> float:
+def _patience(domain: str, service: str, data: dict | None = None) -> float:
+    if (domain, service) == ("music_assistant", "play_announcement"):  # answers when it has been said; the clip itself is ready by then
+        return max(float(os.environ.get("OMI_HASS_SLOW_S", "42")), 30 + len(str((data or {}).get("message") or "")) / 9)
     if (domain, service) in _BLOCKING or domain in ("tts", "script"):
         return float(os.environ.get("OMI_HASS_SLOW_S", "42"))  # the tool itself waits 50 s, the gateway 60 s
     return float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
@@ -351,7 +353,7 @@ def _patience(domain: str, service: str) -> float:
 
 def _ws_call(domain: str, service: str, data: dict, target: dict | None) -> dict:
     t = float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
-    wait = _patience(domain, service)
+    wait = _patience(domain, service, data)
     msg = {"type": "call_service", "domain": domain, "service": service, "service_data": data or {}}
     if target:
         msg["target"] = target
@@ -378,7 +380,7 @@ def _rest_call(domain: str, service: str, data: dict, target: dict | None) -> di
     t = dict(target or {})
     if isinstance(t.get("entity_id"), list) and len(t["entity_id"]) == 1:
         t["entity_id"] = t["entity_id"][0]
-    wait = _patience(domain, service)
+    wait = _patience(domain, service, data)
     slow = {"timeout": wait} if wait > float(os.environ.get("OMI_HASS_TIMEOUT_S", "5")) else {}
     try:
         out = media._ha("POST", f"/api/services/{domain}/{service}", {**data, **t}, **slow) or []

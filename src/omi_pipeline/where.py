@@ -7,8 +7,8 @@ leaving). Others can be noted the same way; they are logged, and count once gues
 The device he wears says WHAT he asked, never where. A room device that is silent proves nothing: it may not have heard him, and Home Assistant refuses a second
 wake with the same words within 2 s. Several rooms and nothing that separates them = unknown.
 
-Every guess is logged with its clues in $OMI_TELEMETRY_DIR/where-<day>.jsonl, and again when a later clue agrees or not. Kept OMI_WHERE_DAYS (14) days.
-Nothing is noted while guest mode is on.
+Every guess is logged with its clues in $OMI_TELEMETRY_DIR/where-<day>.jsonl, and again when a later clue agrees or not. Kept OMI_WHERE_DAYS (7) days, by the
+date in the name; 0 = no history: nothing is written and what is there goes. Nothing is noted or written while guest mode is on.
 """
 from __future__ import annotations
 
@@ -52,19 +52,39 @@ def key(room: str | None) -> str:
 
 
 def _log(kind: str, d: dict) -> None:
-    from . import turns
+    from . import guests, turns
+    if _f("OMI_WHERE_DAYS", 7) <= 0 or guests.on():
+        return
     try:
         p = turns._dir()
         p.mkdir(parents=True, exist_ok=True)
         f = p / f"where-{time.strftime('%Y-%m-%d')}.jsonl"
-        if not f.exists():
-            for old in p.glob("where-*.jsonl"):
-                if time.time() - old.stat().st_mtime > _f("OMI_WHERE_DAYS", 14) * 86400:
-                    old.unlink(missing_ok=True)
         with f.open("a") as o:
             o.write(json.dumps({"ts": round(time.time(), 3), "log": kind, **d}) + "\n")
     except OSError:
         pass
+
+
+_cleaned = [0.0]
+
+
+def clean(now: float | None = None) -> int:
+    """Old history goes, also on days without a clue. May be asked every second; it looks once an hour."""
+    from . import turns
+    now = now or time.time()
+    if 0 <= now - _cleaned[0] < 3600:
+        return 0
+    _cleaned[0], n = now, 0
+    days = max(0, int(_f("OMI_WHERE_DAYS", 7)))
+    first = time.strftime("%Y-%m-%d", time.localtime(now - (days - 1) * 86400)) if days else "9999"  # today is one of the days
+    try:
+        for old in turns._dir().glob("where-*.jsonl"):
+            if old.stem[6:] < first:
+                old.unlink(missing_ok=True)
+                n += 1
+    except OSError:
+        pass
+    return n
 
 
 def note(device: str, kind: str, room: str | None = None, t: float | None = None, strength: float | None = None) -> None:
@@ -142,3 +162,4 @@ def reset() -> None:  # tests
     with _lock:
         _clues.clear()
         _open.clear()
+    _cleaned[0] = 0.0

@@ -208,7 +208,7 @@ def _save() -> None:  # under _lock
     if not p:
         return
     try:
-        o = {e: {k: d[k] for k in ("orig", "level", "t", "ours") if d.get(k) is not None} for e, d in {**_owed, **_dips}.items()}
+        o = {e: {k: d[k] for k in ("orig", "level", "t", "ours", "until") if d.get(k) is not None} for e, d in {**_owed, **_dips}.items()}
         if not o:
             p.unlink(missing_ok=True)
             return
@@ -217,6 +217,29 @@ def _save() -> None:  # under _lock
         os.replace(tmp, p)
     except OSError as e:
         _log(f"not saved: {e}")
+
+
+AGAIN_S, AGAIN_MOST_S = 2.0, 90.0
+_watch = [None]  # what the last process left; reset() ends the looking
+
+
+def _still_speaking(d: dict, end: float) -> None:
+    """The last process ended while Bob spoke through this player. The announcement goes on, and at its end the player puts back what it found: the dip."""
+    e = d["entity"]
+    newer = lambda: e in _dips or (k := _known.get(e)) is not None and abs(k["level"] - d["orig"]) > 0.001  # noqa: E731
+    with _lock:
+        if time.time() > end or d.get("watch") is not _watch[0] or newer():
+            return
+        owed = e in _owed  # the first restore is still being tried
+    v = None if owed else _reported(_get(e))
+    if v is not None and abs(v - d["level"]) <= NEAR < abs(v - d["orig"]):
+        with _io:
+            with _lock:
+                if newer() or e in _owed:
+                    return
+            ok = _set(e, d["orig"], None, "restore")
+        _log(f"{e} was put back to the dip after a restart; restored {d['orig']:.2f} ok={ok}")
+    _later(AGAIN_S, _still_speaking, d, end)
 
 
 def recover() -> int:
@@ -230,7 +253,12 @@ def recover() -> int:
     for e, d in old.items():
         if isinstance(d, dict) and time.time() - float(d.get("t", 0)) < KEEP_S:
             n += 1
-            _undo({"entity": e, "orig": float(d["orig"]), "level": float(d["level"]), "t": d["t"], **({"ours": d["ours"]} if d.get("ours") else {})}, None, "restart")
+            d = {"entity": e, "orig": float(d["orig"]), "level": float(d["level"]), "t": d["t"], **{k: d[k] for k in ("ours", "until") if d.get(k)}}
+            _undo(d, None, "restart")
+            if d.get("ours"):
+                _watch[0] = _watch[0] or object()
+                d["watch"] = _watch[0]
+                _later(AGAIN_S, _still_speaking, d, time.time() + max(AGAIN_MOST_S, d.get("until", 0) - time.time()))
     with _lock:
         _save()
     return n
@@ -300,8 +328,13 @@ def _arm(d: dict) -> None:  # under _lock
     if d.get("timer"):
         d["timer"].cancel()
     since = d.get("said") or d["t"]  # a new question after a long answer has its own minute
-    left = min(_env("OMI_DUCK_MAX_S", 20.0), since + 60 - time.time(), d["t"] + _env("OMI_DUCK_TALK_S", 180.0) - time.time())
+    left = min(_env("OMI_DUCK_MAX_S", 20.0), since + 60 - time.time(), _most(d) - time.time())
     d["timer"] = _later(left, _timeout, d["entity"])
+
+
+def _most(d: dict) -> float:
+    """Until when a dip may last while an answer is being said."""
+    return max(d["t"] + _env("OMI_DUCK_TALK_S", 180.0), d.get("until", 0))
 
 
 def _talking(device: str) -> bool:
@@ -323,7 +356,7 @@ def _timeout(entity: str) -> None:
     if not d:
         return
     try:
-        talking = time.time() - d["t"] < _env("OMI_DUCK_TALK_S", 180.0) and any(_talking(h) for h in holders)
+        talking = time.time() < _most(d) and any(_talking(h) for h in holders)
     except Exception:  # noqa: BLE001
         talking = False
     with _lock:
@@ -331,7 +364,7 @@ def _timeout(entity: str) -> None:
             return  # over in the meantime
         if talking:
             d["said"] = time.time()
-            d["timer"] = _later(min(2.0, _env("OMI_DUCK_MAX_S", 20.0), d["t"] + _env("OMI_DUCK_TALK_S", 180.0) - time.time()), _timeout, entity)
+            d["timer"] = _later(min(2.0, _env("OMI_DUCK_MAX_S", 20.0), _most(d) - time.time()), _timeout, entity)
             return
     _finish(entity, None, "timeout")
 
@@ -370,9 +403,9 @@ def on_turn_end(device: str | None) -> None:
 VOICE = "voice:"
 
 
-def hold_voice(entity: str, ours: float) -> str:
+def hold_voice(entity: str, ours: float, most: float = 0.0) -> str:
     """Bob speaks through this player's own speakers next, at level ours. Whatever puts a level back meanwhile puts back the dip, so the dip stays until
-    release_voice. Without a dip the level now is remembered the same way."""
+    release_voice. Without a dip the level now is remembered the same way. most = the seconds this may take at the very most."""
     key = f"{VOICE}{time.time():.6f}"
     with _io:
         now = level(_get(entity))
@@ -385,6 +418,7 @@ def hold_voice(entity: str, ours: float) -> str:
             if d is not None:
                 d["holders"].add(key)
                 d["ours"] = ours
+                d["until"] = max(d.get("until", 0), time.time() + most)
                 _arm(d)
                 _save()
     return key
@@ -398,11 +432,12 @@ def release_voice(entity: str, key: str) -> None:
             if not d or key not in d["holders"]:
                 return
             d["holders"].discard(key)
-            if any(h.startswith(VOICE) for h in d["holders"]):
-                return  # the next answer is waiting
             by_hand = d.pop("by_hand", None)
+            d.pop("raised", None)
             if by_hand is not None:  # he turned the knob while Bob spoke: the music moves by as much
                 d["orig"] = round(max(0.05, min(d["orig"] + by_hand - d["ours"], d["orig"] + 0.10)), 4)
+            if any(h.startswith(VOICE) for h in d["holders"]):
+                return _save()  # the next answer is waiting
             left, flat = set(d["holders"]), d.pop("flat", False)
             _save()
         if left:
@@ -523,4 +558,4 @@ def reset() -> None:  # tests
                 d["timer"].cancel()
         for t in (_dips, _owed, _known, _seen):
             t.clear()
-    _caller = _getter = None
+    _caller = _getter = _watch[0] = None
