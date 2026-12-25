@@ -935,6 +935,53 @@ def ack_due(w: dict, chunks: list[dict], now: float) -> bool:
     return now - arrived >= _f("OMI_WAKE_ACK_QUIET_S", "1.5")
 
 
+DIDNT_CATCH = "Sorry, I didn't catch that."
+
+
+def _drop(device: str, wake: dict, why: str, say: str | None = None) -> None:
+    """A wake that gets no answer still leaves a turn with the reason, and gives the music its level back. say: what he hears instead."""
+    now = time.time()
+    print(f"[heybob] {device}: no answer to {wake.get('question')!r}: {why}", flush=True)
+    rec = {"ts": now, "device": device, "question": wake.get("question"), "chunk": wake.get("chunk"), "detected_at": wake.get("detected_at"),
+           "kind": "dropped", "reason": why, **({"spoken": say} if say else {})}
+    try:
+        turns.start(device, wake, now)
+        if say:
+            _say(device, say, "voice-fragment")
+        _log(rec)
+        if not turns.awaits_voice(device):
+            turns.end(device, f"dropped: {why}")
+    except Exception as e:  # noqa: BLE001
+        print(f"[heybob] dropped turn: {type(e).__name__}: {e}", flush=True)
+    finally:
+        _stats["dropped"] = _stats.get("dropped", 0) + 1
+        if not turns.awaits_voice(device):
+            from . import duck
+            duck.on_turn_end(device)
+
+
+def _no_words(w: dict, chunks: list[dict], now: float) -> bool:
+    """The phone heard "Hey Bob" and nothing came after it: its speech end has arrived, or he had the 12 s to think and more, and all of it
+    is transcribed."""
+    if w.get("question") or not w.get("wake_ms") or w.get("_pending"):
+        return False
+    since = now - w["wake_ms"] / 1000
+    if since > 60 or any(c.get("wake_stitch_pending") for c in chunks if c["end"] >= w["detected_at"]):
+        return False
+    eou_at = _eou_arrived(w, chunks)
+    return since > 16 or eou_at is not None and now - eou_at >= _f("OMI_WAKE_EMPTY_S", "2")
+
+
+def _turn(device: str, wake: dict, be=None) -> None:
+    """handle() in its thread: a crash is said, not swallowed."""
+    try:
+        handle(device, wake, be)
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        _drop(device, wake, f"error: {type(e).__name__}", "Sorry, something went wrong.")
+
+
 def check(archive: Path, device: str | None = None, now: float | None = None, be=None) -> list[dict]:
     """Find completed, unanswered wake questions and answer each in a thread."""
     if not enabled():
@@ -943,7 +990,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
     win = _f("OMI_ANSWER_WINDOW_S", "180")
     chunks = recent.load(archive, now - win, now + 60, device)
     devs = sorted({c["device"] for c in chunks})
-    started = []
+    started, dropped = [], []
     for d in devs:
         cs = [c for c in chunks if c["device"] == d]  # find_wake skips bob-playback text itself
         ledger.tag(cs)
@@ -978,6 +1025,13 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 _stats["outreach_answers"] = _stats.get("outreach_answers", 0) + 1
             continue
         w = {**w, "_pending": recent.pending(archive, d, now)}
+        if _no_words(w, cs, now):
+            with _lock:
+                first = k not in _done
+                _done[k] = now
+            if first and ledger.claim(k, now):
+                _drop(d, w, "no words after the wake", DIDNT_CATCH)
+            continue
         fi = fast_intent(w)
         if fi:  # complete fast-path command: endpoint now, drop trailing lyrics/noise chunks
             w = {**w, "question": fi["question"], "question_complete": True, "unfinished": False,
@@ -1014,10 +1068,13 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 _first[d] = {"base": w.get("_key") or _key(d, w), "q": fi["question"], "at": now, "used": False}
             elif k.endswith(":and") and d in _first:
                 _first[d]["used"] = True
-            ev = ledger.admit("omi-wake-followup" if w.get("followup") else "omi-wake", d, str(w.get("question") or ""), key=k, ts=now)
+            ev = ledger.admit("omi-wake-followup" if w.get("followup") else "omi-wake", d, str(w.get("question") or ""), key=k, ts=now,
+                              heard=w["wake_ms"] / 1000 if w.get("wake_ms") else w.get("detected_at"))
             if not ev["act"]:
                 _stats["dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed"] = \
                     _stats.get("dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed", 0) + 1
+                if ev["reason"] != "duplicate-key":  # that one has its turn already
+                    dropped.append((d, w, f"{ev['reason']} of {ev.get('ref')}"))
                 continue
             w = {**w, "ledger": {"event_id": ev["event_id"], "reason": ev["reason"]}}
         with _lock:
@@ -1031,6 +1088,8 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 _stats["ledger_" + why] = _stats.get("ledger_" + why, 0) + 1
                 if w.get("followup"):
                     followup.close(d, "ledger-" + why)
+                else:
+                    dropped.append((d, w, why))
                 continue
             w = {**w, "_lkey": k, "_grace": {"cancel": threading.Event(), "committed": False}}
             _inflight[d] = {"k": k, "base": w.get("_key") or _key(d, w), "q": str(w.get("question") or ""),
@@ -1042,8 +1101,10 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 _done.pop(old, None)
             for old in [x for x, t in _acked.items() if now - t > 3600]:
                 _acked.pop(old, None)
-        threading.Thread(target=handle, args=(d, w, be), daemon=True, name=f"heybob-{d}").start()
+        threading.Thread(target=_turn, args=(d, w, be), daemon=True, name=f"heybob-{d}").start()
         started.append({"device": d, **w})
+    for x in dropped:
+        _drop(*x)
     return started
 
 
