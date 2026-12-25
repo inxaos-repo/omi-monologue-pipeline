@@ -79,12 +79,11 @@ def _where(p: dict) -> str:
     """"in the loft", "downstairs", "on the Kitchen display": in the words he uses."""
     from . import media, musicmove, room
     a = p.get("attributes") or {}
-    n = a.get("source") if p["entity_id"] == media.PREFERRED else a.get("friendly_name")
-    n = re.sub(r"\s*\(music assistant\)$", "", str(n or ""), flags=re.I).strip()
+    n = str(a.get("source") or "").strip() if p["entity_id"] == media.PREFERRED else musicmove.clean_name(p)
     for c in room.speakers().values():
         if c.get("player") == p["entity_id"] and c.get("name"):
             return f"in the {c['name'].lower()}"
-    t = next((t for t in musicmove.TARGETS if musicmove._base(t[1]) == n.lower()), None)
+    t = next((t for t in musicmove.TARGETS if n and n.lower() in (b := musicmove._base(t[1]), musicmove.MA_NAME.get(b))), None)
     return musicmove._at(t[3]) if t else f"on {'' if n.lower().startswith('the ') else 'the '}{n}" if n else ""
 
 
@@ -93,6 +92,7 @@ def playing(device: str | None, states: list[dict]) -> str | None:
     certain: the agent can look further, and a wrong "nothing is playing" is worse than a slower answer (2026-12-25)."""
     from . import media, musicmove, room
     every = media._single([s for s in states if str(s.get("entity_id")).startswith("media_player.")])
+    every = musicmove.after_move(every)
     ps = [p for p in every if (media._ma(p) or p["entity_id"] == media.PREFERRED) and not media.is_feed(p)]
     own = room.player(device)
     rx = musicmove._base((musicmove.target((room.music(device) or room.name(device)).lower()) or {}).get("source")) if own else None
