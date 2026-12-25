@@ -99,10 +99,19 @@ def fetch() -> str:
         return r.read(2_000_000).decode("utf-8", "replace")
 
 
-def note(question: str, now: datetime | None = None, fetcher=None) -> str:
-    """Prompt block for a question that looks like a calendar question, else ''."""
+# A speaker others can hear: nothing from the calendar, not even that there is or isn't something (Damon, 2026-12-25).
+HIDE = ("never say an event's name, time, place or number of events, nor whether he is free or busy")
+
+
+def note(question: str, now: datetime | None = None, fetcher=None, shared: bool = False, tools: bool = True) -> str:
+    """Prompt block for a question that looks like a calendar question, else ''. shared: others can hear it, so the calendar isn't even read.
+    tools: the agent has tell_damon; else its final reply goes to Telegram."""
     if not ASKS.search(question or ""):
         return ""
+    if shared:
+        send = "send the answer with house__tell_damon" if tools else "write the answer in your final reply, which only Damon reads"
+        return (f"[Damon's calendar is private on this speaker: {HIDE}. If they asked about it, don't ask first: read it with "
+                f"calendar__calendar_list, {send}, and say only \"I've put that in Telegram.\" If that failed, say it didn't work.]")
     now = now or datetime.now(tz())
     head = f"[Damon's calendar, read only. Now: {now:%A, %B} {now.day}, {_clock(now)}."
     try:

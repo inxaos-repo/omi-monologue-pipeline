@@ -405,10 +405,12 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
     mine = room.one_brain(device) and room.is_private(device)
     if not g and not door and agent != "main" and (device == "shared" or room.is_room(device) and not mine):
         g = room.ha_gate(domain, service, ents, data)
-    if not g and agent != "main":
+    if not g:
         from . import mode, spoken
-        said, speaks = _strings(data), domain in ("tts", "assist_satellite")
-        why = (spoken.AS_MEDIA if any(map(spoken.tts_media, said)) else
+        said = _strings(data)
+        # the companion app reads a notification aloud when its message is TTS
+        speaks = domain in ("tts", "assist_satellite") or domain == "notify" and any(x.strip().upper() == "TTS" for x in said)
+        why = (spoken.WAKES if speaks and any(map(spoken.wakes, said)) else None) if agent == "main" else (spoken.AS_MEDIA if any(map(spoken.tts_media, said)) else
                spoken.REFUSED if (speaks or domain == "script") and any(map(spoken.secret, said)) else  # a script may say its inputs
                spoken.WAKES if (speaks or domain == "script") and any(map(spoken.wakes, said)) else
                "NOT SPOKEN: silent mode is on. Answer in text." if speaks and not mode.speech_allowed() else None)

@@ -112,10 +112,26 @@ ROOM_RULES = (
     "- Never say aloud: what is in messages, email, notes or voice notes, health data, money, "
     "passwords or codes, or other people's details. Look it up first; when you have it, say 'I've put that in Telegram' and write it in "
     "your final reply: only Damon reads that.\n"
-    "- The calendar may be read aloud: event name, time and place only, never what is in an event's notes (codes, "
-    "links, health, money). Adding, moving or deleting events needs Damon's OK.\n"
+    "{calendar} Adding, moving or deleting events needs Damon's OK.\n"
     "- General questions (facts, places, people in the news, how things work) are always fine to answer aloud."
 )
+
+_CAL_OPEN = ("- The calendar may be read aloud: event name, time and place only, never what is in an event's notes (codes, "
+             "links, health, money).")
+
+
+def room_rules(room: str, shared: bool) -> str:
+    """shared: guest mode, or a speaker that isn't on Damon's list. His calendar is private there."""
+    from . import roomcal
+    return ROOM_RULES.format(room=room, calendar=f"- Damon's calendar is private here: {roomcal.HIDE}." if shared else _CAL_OPEN)
+
+
+def room_read_only(room: str, shared: bool) -> str:
+    """For the backup answer, which has no tools: it can neither read the calendar nor send anything."""
+    from . import roomcal
+    return ROOM_READ_ONLY_SYSTEM.format(room=room, calendar=(
+        f"- Damon's calendar is private here: {roomcal.HIDE}. Asked about it, say only \"I can't get that right now.\"" if shared else _CAL_OPEN))
+
 
 ROOM_READ_ONLY_SYSTEM = (
     "You are Bob, Damon's assistant, answering through a speaker in a room of his house. " + ROOM_RULES +

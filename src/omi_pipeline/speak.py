@@ -102,6 +102,11 @@ def item_ttl(item: dict) -> float:
     return ttl()
 
 
+def original(item: dict) -> str:
+    """What Bob wrote, for Telegram: the spoken text may have lost a wake phrase."""
+    return item.get("full") or item.get("text", "")
+
+
 def _on_expired(item: dict, now: float) -> None:
     """Drop cleanly: log speech_expired, close the turn's reply, Telegram only for non-trivial lines."""
     age = round(now - item.get("queued_at", now), 1)
@@ -111,7 +116,7 @@ def _on_expired(item: dict, now: float) -> None:
     del expired_log[:-50]
     print(f"[omi-speak] speech_expired {item.get('id')} source={item.get('source')} age={age}s "
           f"(phone did not poll)", flush=True)
-    text = item.get("text", "")
+    text = original(item)
     # agent ('api') replies already went to Telegram via the hook; acks/confirmations are trivial
     fallback = item.get("source") in ("voice-answer", "followup") and len(text) >= int(
         os.environ.get("OMI_SPEAK_EXPIRED_TG_MIN_CHARS", "60"))
@@ -149,7 +154,7 @@ def _instead(item: dict, why: str) -> None:
     if item.get("source") in TEXT_SOURCES:
         from . import voiceguard
         try:
-            ok = voiceguard.telegram_send(f"🔇 ({why}) {item['text']}")
+            ok = voiceguard.telegram_send(f"🔇 ({why}) {original(item)}")
         except Exception:  # noqa: BLE001
             ok = False
     with _cv:
@@ -256,10 +261,10 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     if not mode.speech_allowed():
         return _silenced(room.split(device)[0], text, source)
     from . import spoken
-    text = spoken.reword(text)  # every answer, question and late result passes here; Telegram copies keep the original
+    full, text = text, spoken.reword(text)  # every answer, question and late result passes here; Telegram copies keep the original
     if room.is_room(device):
-        return _to_room(device, text, source)
-    item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text,
+        return _to_room(device, text, source, full)
+    item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text, "full": full,
             "voice": voice or os.environ.get("OMI_TTS_VOICE", "bob"),
             "queued_at": time.time(), "source": source}
     with _cv:
@@ -275,10 +280,10 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     return item
 
 
-def _to_room(device: str, text: str, source: str) -> dict:
+def _to_room(device: str, text: str, source: str, full: str) -> dict:
     """Room speaker: the line goes back to the waiting text turn (HA speaks it), never into a phone queue."""
     from . import room, turns
-    item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text, "voice": "", "queued_at": time.time(),
+    item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text, "full": full, "voice": "", "queued_at": time.time(),
             "source": source}
     item["room"] = "taken" if room.offer(item) else "late"  # offer() strips the turn tag from item["device"]
     if item["room"] == "taken":
