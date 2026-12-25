@@ -19,7 +19,8 @@ the line within OMI_PHONE_FETCH_S (15), and must report that it played. Otherwis
 
 Env: OMI_TTS_URL (e.g. http://<ix-host>:8040/v1/audio/speech; unset -> /v1/speak* return 503),
 OMI_TTS_MODEL (bosonai/higgs-tts-3-4b), OMI_TTS_VOICE (bob), OMI_SPEAK_TTL_S (120),
-OMI_SPEAK_MAX_CHARS (600; Higgs max-model-len is 2048 tokens).
+OMI_SPEAK_MAX_CHARS (1500, about 95 s; the turn is closed after 120 s), OMI_TTS_PART_CHARS (380: longer text is rendered in
+parts, see longspeech.py).
 """
 from __future__ import annotations
 
@@ -58,7 +59,7 @@ def ttl() -> float:
 
 
 def max_chars() -> int:
-    return int(os.environ.get("OMI_SPEAK_MAX_CHARS", "600"))
+    return int(os.environ.get("OMI_SPEAK_MAX_CHARS", "1500"))
 
 
 # Per-source freshness: a short spoken reply is only worth playing soon after it was queued. When the
@@ -75,12 +76,27 @@ def managed(device: str | None) -> bool:
 
 def _confirm_by(item: dict) -> float:
     """By when a fetched line must have been reported as played: rendering, playing (about 15 characters a second) and some slack."""
-    return item["delivered_at"] + float(os.environ.get("OMI_PHONE_CONFIRM_S", "20")) + len(item.get("text", "")) / 10
+    by = item["delivered_at"] + float(os.environ.get("OMI_PHONE_CONFIRM_S", "20")) + len(item.get("text", "")) / 10
+    if broke := item.get("broke_at"):  # the connection is gone: what the phone has is over soon, and it says so if it still can
+        by = min(by, max(broke, item["delivered_at"] + item.get("sent_s", 0)) + 10)
+    return by
+
+
+def broke(item: dict, sent: int) -> None:
+    with _cv:
+        item.update(broke_at=time.time(), sent_s=sent / 2 / SAMPLE_RATE)
+        _cv.notify_all()
 
 
 def _busy(device: str, now: float) -> bool:
     """The phone is playing an earlier line, so it can't fetch the next one yet. Caller holds _cv."""
     return any(v["device"] == device and v.get("delivered_at") and not v.get("outcome") and now < _confirm_by(v) for v in _items.values())
+
+
+def playing(device: str) -> bool:
+    """A line is being played on this phone, or was fetched and not reported yet."""
+    with _cv:
+        return _busy(device, time.time())
 
 
 def _too_old(item: dict, now: float) -> bool:
@@ -151,7 +167,9 @@ def _instead(item: dict, why: str) -> None:
             return
         item["outcome"] = "sending"
     ok = None
-    if item.get("source") in TEXT_SOURCES:
+    if item.get("whole_sent"):  # too long to say in full, so Telegram had all of it already
+        ok = True
+    elif item.get("source") in TEXT_SOURCES:
         from . import voiceguard
         try:
             ok = voiceguard.telegram_send(f"🔇 ({why}) {original(item)}")
@@ -251,22 +269,46 @@ NEXT = ("If you are answering a [ROOM SPEAKER REQUEST] or [VOICE REQUEST]: it wa
         "found, or could not be said aloud: write that instead.")
 
 
+MORE = " That's as much as I can say in one go. I'm sending the whole text to Telegram."
+MORE_TEST = " That's as much as I can say in one go."
+
+
+def shorten(text: str, limit: int, more: str = "") -> str:
+    """At most `limit` characters, ending with a whole sentence where there is one, never inside a word."""
+    from . import longspeech
+    if len(text) <= limit:
+        return text
+    room = limit - len(more)
+    p = longspeech.parts(text, room)[0]
+    return (p if p[-1] in ".!?\u2026\"'\u201d\u2019)" else p.rstrip(",;:\u2014\u2013- ") + ".") + more
+
+
+def _send_whole(item: dict, text: str) -> None:
+    from . import voiceguard
+    ok = voiceguard.telegram_send(f"\U0001f399\ufe0f {text}")
+    print(f"[omi-speak] {item['id']}: too long to say in full, whole text to Telegram: ok={ok}", flush=True)
+
+
 def enqueue(device: str, text: str, voice: str | None = None, source: str = "api") -> dict:
     text = " ".join((text or "").split())
     if not text:
         raise ValueError("empty text")
-    if len(text) > max_chars():
-        raise ValueError(f"text > {max_chars()} chars")
     from . import mode, room
     if not mode.speech_allowed():
         return _silenced(room.split(device)[0], text, source)
     from . import spoken
-    full, text = text, spoken.reword(text)  # every answer, question and late result passes here; Telegram copies keep the original
+    full, long = text, len(text) > max_chars()
+    if long:
+        text = shorten(text, max_chars(), MORE_TEST if room.is_test(device) else MORE)
+    text = spoken.reword(text)  # every answer, question and late result passes here; Telegram copies keep the original
     if room.is_room(device):
-        return _to_room(device, text, source, full)
+        return _to_room(device, text, source, full, long)
     item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text, "full": full,
             "voice": voice or os.environ.get("OMI_TTS_VOICE", "bob"),
             "queued_at": time.time(), "source": source}
+    if long:
+        item["whole_sent"] = True
+        threading.Thread(target=_send_whole, args=(item, full), daemon=True, name="speak-whole").start()
     with _cv:
         _expire(item["queued_at"])
         _items[item["id"]] = item
@@ -280,16 +322,18 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     return item
 
 
-def _to_room(device: str, text: str, source: str, full: str) -> dict:
+def _to_room(device: str, text: str, source: str, full: str, long: bool = False) -> dict:
     """Room speaker: the line goes back to the waiting text turn (HA speaks it), never into a phone queue."""
     from . import room, turns
     item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text, "full": full, "voice": "", "queued_at": time.time(),
-            "source": source}
+            "source": source, "whole_sent": long and not room.is_test(device)}
     item["room"] = "taken" if room.offer(item) else "late"  # offer() strips the turn tag from item["device"]
     if item["room"] == "taken":
         with _cv:
             _items[item["id"]] = item  # spoken_since()/last_spoken()
         turns.on_speak(item["device"], item)
+    if item["whole_sent"] and item.get("late_to") != "telegram" and (item["room"] == "taken" or item.get("late_to")):
+        threading.Thread(target=_send_whole, args=(item, full), daemon=True, name="speak-whole").start()
     return item
 
 
@@ -341,10 +385,11 @@ class _PrerenderReader:
         return self
 
     def __exit__(self, *a):
-        pass
+        self.close()
 
     def close(self):
-        pass
+        if not self._p.done:  # the listener is gone: don't render the rest for nobody
+            self._p.cancel()
 
     @property
     def broken(self) -> bool:
@@ -589,7 +634,75 @@ def open_tts(item: dict, timeout: float = 30):
             turns.on_tts(str(item.get("id", "")))
             return _CachedPcm(f.read_bytes())
         return _TeePcm(_open_tts_live(item, timeout), f)
+    from . import longspeech
+    texts = longspeech.parts(item.get("text", ""), int(os.environ.get("OMI_TTS_PART_CHARS", str(longspeech.LIMIT))))
+    if len(texts) > 1:
+        return _InParts(item, texts, timeout)
     return _open_tts_live(item, timeout)
+
+
+class _InParts:
+    """One line rendered in several requests, one at a time, read as one stream. The first part starts as fast as a short line does, and a part
+    renders in about 60 % of the time it plays, so the next one is there before it is needed."""
+
+    def __init__(self, item: dict, texts: list[str], timeout: float):
+        from . import longspeech
+        self._item, self._texts, self._t, self._i = item, texts, timeout, 0
+        self._edges, self._out, self._over = longspeech.Edges(), b"", False
+        self._cur = self._open()
+
+    def _open(self):
+        return _open_tts_live({**self._item, "text": self._texts[self._i]}, self._t)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+    def close(self):
+        if self._cur is not None:
+            self._cur.__exit__(None, None, None)
+            self._cur = None
+
+    def _next(self) -> bytes:
+        """The next piece of the current part, b"" at its end. A part that fails before its first sound is asked for once more."""
+        try:
+            if self._cur is None:
+                self._cur = self._open()
+            b = self._cur.read(8192)
+            if b or self._edges.total:
+                return b
+            why = "no audio"
+        except (OSError, ValueError) as e:
+            if self._edges.total:
+                raise
+            why = type(e).__name__
+        print(f"[omi-speak] {self._item.get('id')} part {self._i + 1}/{len(self._texts)}: {why}, once more", flush=True)
+        self.close()
+        time.sleep(0.3)
+        self._cur = self._open()
+        b = self._cur.read(8192)
+        if not b:
+            raise OSError("a part of the line has no audio")
+        return b
+
+    def read(self, n: int = 8192) -> bytes:
+        from . import longspeech
+        while not self._out and not self._over:
+            if b := self._next():
+                self._out = self._edges.feed(b)
+                continue
+            if (s := self._edges.total / 2 / SAMPLE_RATE) > 30:
+                print(f"[omi-speak] {self._item.get('id')} part {self._i + 1}: {s:.1f} s, its end may be missing", flush=True)
+            self.close()
+            if self._i + 1 < len(self._texts):
+                self._out = self._edges.join(longspeech.pause_ms(self._texts[self._i]))
+                self._i += 1
+            else:
+                self._out, self._over = self._edges.end(), True
+        b, self._out = self._out[:n], self._out[n:]
+        return b
 
 
 def prewarm(voice: str | None = None) -> int:

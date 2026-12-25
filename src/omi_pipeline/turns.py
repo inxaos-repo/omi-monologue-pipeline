@@ -283,9 +283,13 @@ def end(device: str, reason: str) -> None:
 
 def flush(now: float | None = None) -> None:
     now = time.time() if now is None else now
+    from . import speak
+    with _lock:
+        devs = list(_open)
+    saying = {d for d in devs if speak.playing(d)}  # a long answer: the turn ends when it has been said
     with _lock:
         for dev, tr in list(_open.items()):
-            if now - tr["_t"].get("endpoint", now) > _timeout():
+            if dev not in saying and now - tr["_t"].get("endpoint", now) > _timeout():
                 _finish_locked(_open.pop(dev), "timeout")
         for k, tr in list(_by_item.items()):
             if "closed" in tr:
@@ -327,8 +331,10 @@ def _observe(metric: str, label: str, v: float) -> None:
 def _finish_locked(tr: dict, reason: str) -> dict:
     tr["closed"] = reason
     try:
-        from . import duck
-        duck.on_turn_end(tr.get("device"))
+        from . import duck, room
+        dev = tr.get("device")
+        if not (reason == "superseded" or duck.woke_since(dev, tr["_t"].get("endpoint")) or reason == "room-answered" and room.ends_dip(dev)):
+            duck.on_turn_end(dev)  # else his next question holds it, or the answer is still to be said
     except Exception:
         pass
     ts = tr.pop("_t")

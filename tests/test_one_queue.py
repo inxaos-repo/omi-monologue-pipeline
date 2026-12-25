@@ -455,5 +455,6 @@ def test_the_old_move_does_not_end_the_dip_of_a_new_question(slow, monkeypatch):
 
 def test_a_turn_that_was_not_acknowledged_still_ends_its_dip(house, monkeypatch):
     ended = []; monkeypatch.setattr(duck, "on_turn_end", lambda d: ended.append(d))
-    room.run("pinevoice", "Pause my music.")
-    assert until(lambda: ended)
+    room.run("pinevoice", "Pause my music."); ended.clear()
+    room.on_satellite({"entity_id": SAT, "new_state": {"state": "responding"}}); assert ended == []  # the answer is being said
+    room.on_satellite({"entity_id": SAT, "new_state": {"state": "idle"}}); assert ended == ["pinevoice"]

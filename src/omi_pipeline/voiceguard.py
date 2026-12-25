@@ -179,7 +179,10 @@ def telegram_send(text: str) -> bool:
     tok = os.environ.get("OMI_TELEGRAM_BOT_TOKEN", "")
     if not tok:
         return False
-    body = urllib.parse.urlencode({"chat_id": CONFIRM_CHAT_ID, "text": text[:4000]}).encode()
+    if len(text) > 4000:  # Telegram takes 4096: in several messages, cut between words
+        cut = max(text.rfind("\n", 2000, 4000), text.rfind(" ", 0, 4000)) + 1 or 4000
+        return telegram_send(text[:cut].rstrip()) and telegram_send(text[cut:].lstrip())
+    body = urllib.parse.urlencode({"chat_id": CONFIRM_CHAT_ID, "text": text}).encode()
     try:
         with urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/sendMessage", body, timeout=10) as r:
             return r.status == 200

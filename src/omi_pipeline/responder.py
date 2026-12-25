@@ -103,6 +103,12 @@ FINAL = ("After your tool calls, answer with these 8 characters and nothing else
 FINAL_SILENT = "Nothing is spoken now, so your final reply is the answer: it is sent to Damon's Telegram. Write it in full."
 
 
+def _long() -> str:
+    """Short is the rule; a story isn't. The number leaves room, so that the end is said too."""
+    return (f"Length: short, as always. Only if they ask for something long (a story, reading something out, a full explanation) this wins over the "
+            f"1-3 sentences rule: say all of it aloud, in ONE speak call, at most {speak.max_chars() - 100} characters, with a proper ending.")
+
+
 class OpenClawAnswer:
     """One Bob voice path: POST /hooks/agent to Bob's gateway as the read-only "voice" agent.
 
@@ -119,7 +125,7 @@ class OpenClawAnswer:
                       f"Say the answer with ONE omi__speak call: text = 1-2 short plain sentences, device = \"{to}\". Copy "
                       f"that device exactly (it changes every time) and never use omi-phone. Speak first when you already "
                       f"know the answer: they are waiting and stop listening after about 20 seconds. Always say something, also to a remark or small talk "
-                      f"(\"Glad to hear it.\"): without a line the speaker keeps waiting.")
+                      f"(\"Glad to hear it.\"): without a line the speaker keeps waiting. " + _long())
         shared = not room.is_private(device)
         cal = roomcal.note(question, shared=shared, tools=False)
         handoff = ("6. This is a test turn: never use sessions_send." if room.is_test(device) else
@@ -162,6 +168,7 @@ class OpenClawAnswer:
         return (f"[SPOKEN REQUEST]\n"
                 f"From: {where}. Heard by: {'everyone in the room' if shared else 'Damon'}. Speaker verified: no.\n"
                 f"Speak to: {'nobody, SILENT MODE is on: answer in text only' if not mode.speech_allowed() else 'device = ' + chr(34) + (room.reply_device(device) if room.is_room(device) else device) + chr(34)}\n"
+                + (f"{_long()}\n" if mode.speech_allowed() else "")
                 + (f"Music asked for without a room means {music['name']}: "
                    + (f"Music Assistant music plays on {room.player(device)}; " if room.player(device) else "")
                    + f"Spotify goes there with the music_move tool; the volume is {music['volume'][0]}.\n" if music and music.get("volume") else "")
@@ -190,7 +197,7 @@ class OpenClawAnswer:
                 + (f"2. SILENT MODE is on: do NOT call omi__speak and never speak; answer in text only.\n"
                    if not mode.speech_allowed() else
                    f"2. Speak the answer by calling the omi__speak tool once with text = 1-2 short plain "
-                   f"sentences (no markdown; also for a remark: \"Glad to hear it.\") and device = \"{device}\". Use the tool, never curl or HTTP.\n") +
+                   f"sentences (no markdown; also for a remark: \"Glad to hear it.\") and device = \"{device}\". Use the tool, never curl or HTTP. {_long()}\n") +
                 f"3. {FINAL if mode.speech_allowed() else FINAL_SILENT}\n"
                 f"4. If he asked for something, do it: use your own tools, or hand it off to main Bob with "
                 f"sessions_send (sessionKey {MAIN_SESSION}) including his words. A short 'On it' was already spoken for you, so "
@@ -304,7 +311,7 @@ def shape(answer: str) -> tuple[str, str | None]:
     limit = int(_f("OMI_ANSWER_SPOKEN_CHARS", "260"))
     if len(head) > limit or len(_sentences(head)) > 2:
         s = _sentences(head)
-        short = " ".join(s[:2]) if len(" ".join(s[:2])) <= limit else (s[0] if s else head)[:limit]
+        short = " ".join(s[:2]) if len(" ".join(s[:2])) <= limit else speak.shorten(s[0] if s else head, limit)
         details = (head + ("\n\n" + details if details else "")).strip()
         head = short
     return head, details
@@ -326,7 +333,7 @@ def answers(limit: int = 50) -> list[dict]:
 
 
 def _say(device: str, text: str, source: str) -> None:
-    speak.enqueue(device, text[: speak.max_chars()], source=source)
+    speak.enqueue(device, text, source=source)  # splits a long text, and ends an overlong one at a sentence
 
 
 def _hold_s(wake: dict) -> float:

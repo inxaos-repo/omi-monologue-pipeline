@@ -36,11 +36,11 @@ WALLACH_TOKEN_FILE = os.path.expanduser(os.environ.get("WALLACH_TOKEN_FILE", "~/
 TOKEN_FILE = os.path.expanduser(os.environ.get("OMI_INGEST_TOKEN_FILE", "~/.config/omi/ingest-token"))
 TOOL = {
     "name": "speak",
-    "description": "Speak a short answer (1-2 sentences, plain words, no markdown) aloud to Damon "
-                   "through his Omi phone app. Queues TTS; returns the queue id. In SILENT mode it refuses "
+    "description": "Speak an answer (plain words, no markdown) aloud to Damon: 1-2 sentences, or all of it if he asked for "
+                   "something long, such as a story. Plays through his Omi phone app or the speaker in `device`. Queues TTS; returns the queue id. In SILENT mode it refuses "
                    "(returns 'SILENT MODE: not spoken'): then give the answer in your text reply only.",
     "inputSchema": {"type": "object", "properties": {
-        "text": {"type": "string", "description": "What to say aloud. Keep it under ~260 chars."},
+        "text": {"type": "string", "description": "What to say aloud. Normally under ~260 characters; something long he asked for: at most 1400, in one call."},
         "device": {"type": "string", "default": "omi-phone", "description": "Target device id."}},
         "required": ["text"]},
 }

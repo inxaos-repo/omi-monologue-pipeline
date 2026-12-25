@@ -160,7 +160,7 @@ def ask(text: str, urgency: str = "normal", source: str = "main", device: str = 
         raise ValueError(spoken.REFUSED)
     now = now or time.time()
     oid = uuid.uuid4().hex[:12]
-    rec = {"id": oid, "turn_id": "out-" + oid, "ts": round(now, 3), "text": text[:600], "urgency": urgency,
+    rec = {"id": oid, "turn_id": "out-" + oid, "ts": round(now, 3), "text": text, "urgency": urgency,
            "source": source[:80], "device": device, "reply_to": reply_to, "ref": ref, "status": "queued",
            "surface": None, "answer": None, "answered": False, "latency_s": None, "fallback": None}
     ev = ledger.admit("omi-wake-outreach", device, text, key=f"outreach:{ref or oid}", ts=now, turn_id=rec["turn_id"])

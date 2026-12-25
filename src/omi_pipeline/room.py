@@ -83,6 +83,11 @@ def player(device: str | None) -> str | None:
     return _conf(device).get("player")
 
 
+def ends_dip(device: str | None) -> bool:
+    """This speaker's own state says when Bob has finished talking. The turn is over earlier: when Home Assistant has the text."""
+    return bool(_conf(device).get("satellite") and player(device)) and not is_test(device)
+
+
 def on_satellite(data: dict) -> None:
     """A state_changed event from HA: turn the room's own player down while its speaker listens and answers."""
     eid, new = str(data.get("entity_id") or ""), (data.get("new_state") or {}).get("state")
@@ -190,7 +195,7 @@ def offer(item: dict) -> bool:
             t["lines"].append(item)
             _cv.notify_all()
     if not ok and one_brain(dev) and not is_test(dev) and item.get("source") == "api":
-        item["late_to"] = late(dev, item.get("full") or item["text"])
+        item["late_to"] = late(dev, item.get("full") or item["text"], say=item["text"])
     elif not ok and not is_test(dev) and item.get("source") not in ("api", "voice-ack"):
         from . import voiceguard  # made here, not by the agent: Telegram doesn't have it yet
         voiceguard.telegram_send(f"🎙️ ({name(dev)} speaker, too late to say aloud) {item.get('full') or item['text']}")
@@ -217,10 +222,11 @@ def _announce(sat: str, text: str) -> bool | None:
         return None
 
 
-def late(device: str, text: str, wait: float = 7) -> str:
+def late(device: str, text: str, wait: float = 7, say: str | None = None) -> str:
     """A result that comes after the turn closed: said on the speaker that asked, else Telegram, never both.
     -> speaker | speaking (after `wait` s still at it; Telegram follows by itself if it fails) | unknown | telegram | lost.
     Needs the speaker's assist_satellite entity (none = Telegram only).
+    `say` = what is said when that differs from the text for Telegram.
     Not said on a shared speaker: the job may have started before guest mode, with Damon's notes."""
     from . import mode, outreach, spoken, voiceguard
     instead = lambda: "telegram" if voiceguard.telegram_send(f"🎙️ ({name(device)} speaker) {text}") else "lost"  # noqa: E731
@@ -230,10 +236,19 @@ def late(device: str, text: str, wait: float = 7) -> str:
     if sat and is_private(device) and not busy and mode.speech_allowed() and not outreach.quiet_hours():
         box: list[str] = []
 
-        def say():
-            ok = _announce(sat, spoken.reword(text))
+        def tell():
+            from . import duck
+            dev, t0 = split(device)[0], time.time()
+            th = duck.on_wake(dev, f"late:{time.time()}", player(dev)) if player(dev) else None  # beside the announcement: it never waits for this
+            try:
+                ok = _announce(sat, spoken.reword(say or text))
+            finally:
+                if th:
+                    th.join(5)
+                if not duck.woke_since(dev, t0):  # else his next question holds it
+                    duck.on_turn_end(dev)
             box.append("speaker" if ok else "unknown" if ok is None else instead())
-        th = threading.Thread(target=say, daemon=True, name="room-late")
+        th = threading.Thread(target=tell, daemon=True, name="room-late")
         th.start()
         th.join(wait)
         return box[0] if box else "speaking"
