@@ -200,12 +200,12 @@ def classify(text: str) -> dict | None:
 
 
 # ---------------------------------------------------------------- Home Assistant
-def _ha(method: str, path: str, body: dict | None = None):
+def _ha(method: str, path: str, body: dict | None = None, timeout: float | None = None):
     url = os.environ["OMI_HASS_URL"].rstrip("/") + path
     req = urllib.request.Request(url, json.dumps(body).encode() if body is not None else None,
                                  {"Authorization": f"Bearer {os.environ['OMI_HASS_TOKEN']}",
                                   "Content-Type": "application/json"}, method=method)
-    with urllib.request.urlopen(req, timeout=float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))) as r:
+    with urllib.request.urlopen(req, timeout=timeout or float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))) as r:
         raw = r.read()
     return json.loads(raw) if raw else None
 
@@ -704,6 +704,8 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
         d = {k: v for k, v in data.items() if k != "entity_id"}
         r = haact.call("media_player", svc, d, entities=[data["entity_id"]], path="fast", device=device,
                        turn_id=turn_id, transcript=transcript)
+        if r.get("unknown"):
+            return {"ok": False, "sent": True, "error": r["error"], "entity": data["entity_id"], "spoken": "I sent that, but the player hasn't answered yet."}
         if not r.get("ok"):
             raise RuntimeError(r.get("error") or "call failed")
         if svc == "volume_set":

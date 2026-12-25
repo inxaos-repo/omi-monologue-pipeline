@@ -238,9 +238,14 @@ def ha_tool(name, a):
     if name == "ha_call":
         if VOICE:
             a = {k: v for k, v in a.items() if k != "session_key"} | {"agent": "voice"}
-        r = _ingest("POST", "/v1/ha/call", {k: a.get(k) for k in ("domain", "service", "entity_id", "data", "agent",
-                                                                 "turn_id", "device", "transcript", "session_key")
-                                           if a.get(k) is not None}, timeout=50)
+        try:
+            r = _ingest("POST", "/v1/ha/call", {k: a.get(k) for k in ("domain", "service", "entity_id", "data", "agent",
+                                                                     "turn_id", "device", "transcript", "session_key")
+                                               if a.get(k) is not None}, timeout=50)
+        except TimeoutError:  # asked, no answer yet (not reached at all is a URLError)
+            r = {"unknown": True}
+        if r.get("unknown"):
+            return r.get("error") or "SENT, RESULT UNKNOWN: it was probably carried out. Don't send it again and don't say it failed; look at the state first.", False
         if r.get("gated"):
             return r["approval"], False
         if r.get("door") or "message" in r:  # the garage door: what it really did
