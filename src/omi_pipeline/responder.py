@@ -34,6 +34,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -219,20 +220,43 @@ class OpenClawAnswer:
             if not room.is_personal(device):
                 body["sessionKey"] = room.session_key(device)  # a lane of its own, apart from the phone's
             body.pop("channel"), body.pop("to")
-        req = urllib.request.Request(url, json.dumps(body).encode(), {
-            "Authorization": f"Bearer {os.environ['OMI_OPENCLAW_HOOK_TOKEN']}",
-            "Content-Type": "application/json", "Idempotency-Key": f"omi-{device}-{int(time.time() * 1000)}"},
-            method="POST")
-        try:
+
+        def post():
+            req = urllib.request.Request(url, json.dumps(body).encode(), {
+                "Authorization": f"Bearer {os.environ['OMI_OPENCLAW_HOOK_TOKEN']}",
+                "Content-Type": "application/json", "Idempotency-Key": f"omi-{device}-{int(time.time() * 1000)}"},
+                method="POST")
             with urllib.request.urlopen(req, timeout=_f("OMI_OPENCLAW_HOOK_TIMEOUT_S", "10")) as r:
                 d = json.loads(r.read() or b"{}")
             if not d.get("ok", True):
                 raise RuntimeError(f"hook not ok: {str(d.get('error'))[:120]}")
+        try:
+            try:
+                post()
+            except urllib.error.HTTPError as e:
+                if not session_changed(e):
+                    raise
+                print(f"[omi-answer] {device}: the gateway was still closing the last turn (HTTP 409), asking once more", flush=True)
+                _stats["hook_retries"] = _stats.get("hook_retries", 0) + 1
+                time.sleep(_f("OMI_OPENCLAW_HOOK_RETRY_S", "0.5"))
+                post()
         except Exception as e:  # HTTPError/URLError/timeouts/bad JSON -> interim direct backend
             _stats["fallbacks"] = _stats.get("fallbacks", 0) + 1
             _stats["last_hook_error"] = f"{type(e).__name__}: {e}"[:200]
+            print(f"[omi-answer] {device}: the agent was not reached, using the backup answer: {_stats['last_hook_error']}", flush=True)
             return self.fallback.answer(question, context, device)
         return None  # delegated: the agent speaks via omi__speak and replies in Telegram
+
+
+def session_changed(e: urllib.error.HTTPError) -> bool:
+    """A question right after an answer: 'Session "..." changed while starting work. Retry.' The gateway answers 409 before it has started
+    anything, so asking again can't run it twice. Nothing else is repeated: after a timeout or a 5xx it may be running."""
+    if e.code != 409:
+        return False
+    try:
+        return bool(re.search(r"target session changed|changed while starting work", str(json.loads(e.read() or b"{}").get("error"))))
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 BACKENDS = {"anthropic": AnthropicAnswer, "openclaw": OpenClawAnswer}
