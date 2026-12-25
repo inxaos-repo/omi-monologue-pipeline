@@ -343,7 +343,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 return self._reply(200 if r else 404, r or {"error": "unknown id"})
             if u.path == "/v1/speak/audio":
                 item = speak.get(q.get("id", ""))
-                if not item or item.get("outcome") not in (None, "said"):  # its text went to Telegram: not spoken after that
+                if speak.audio_refused(item):
                     return self._reply(404, {"error": "unknown or expired id"})
                 if not speak.tts_url():
                     return self._reply(503, {"error": "OMI_TTS_URL not set"})
@@ -372,8 +372,9 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                             n += len(chunk)
                 except (OSError, ValueError) as e:
                     log(f"speak {item['id']} stream aborted after {n} B: {e}")
-                    item["pcm_bytes"] = float("inf")  # whatever the phone got, it was not all of it
-                item.setdefault("pcm_bytes", n)
+                else:
+                    if n and not getattr(up, "broken", False):
+                        item["pcm_bytes"] = n  # the whole line; missing = it broke off
                 metrics.inc("omi_speak_rendered_total", device=item["device"])
                 log(f"speak {item['id']} rendered {n} B ({n / 2 / speak.SAMPLE_RATE:.1f}s audio) "
                     f"tts_first_byte={int((first or 0) * 1000)}ms total={int((time.time() - t0) * 1000)}ms")

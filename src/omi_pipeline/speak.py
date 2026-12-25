@@ -167,13 +167,23 @@ def on_played(item_id: str, data: dict) -> None:
         got = float(data.get("bytes") or 0)
     except (TypeError, ValueError):
         got = 0
-    if got <= 0 or got < 0.8 * item.get("pcm_bytes", 0):
+    whole = item.get("pcm_bytes")  # None: we never got to the end of it ourselves
+    if got <= 0 or whole is None or got < 0.8 * whole:
         threading.Thread(target=_instead, args=(item, "not fully spoken, playing it failed"), daemon=True).start()
         return
     with _cv:
         if not item.get("outcome"):
             item["outcome"] = "said"
         _cv.notify_all()
+
+
+def audio_refused(item: dict | None) -> bool:
+    """No audio for a line that is gone, whose text went to Telegram, or that was fetched so long ago that it would still be playing when
+    its text goes there."""
+    if not item or item.get("outcome") not in (None, "said"):
+        return True
+    late = time.time() - item.get("delivered_at", time.time()) > float(os.environ.get("OMI_PHONE_AUDIO_S", "10"))
+    return late and managed(item.get("device"))
 
 
 def result(item_id: str, wait: float = 0) -> dict | None:
@@ -330,6 +340,11 @@ class _PrerenderReader:
 
     def close(self):
         pass
+
+    @property
+    def broken(self) -> bool:
+        """The rendering stopped half-way, so the end of this audio is not the end of the line."""
+        return self._p.err is not None or self._p.cancelled
 
     def read(self, n: int = 8192) -> bytes:
         p = self._p

@@ -113,6 +113,67 @@ def test_a_report_without_the_whole_line_is_not_said(phone, report):
     assert phone.state(i, 3) == "telegram" and len(phone.tg) == 1
 
 
+class Broken:
+    """A renderer that stops half-way."""
+    def __init__(self, how):
+        self.how, self.n = how, 0
+
+    def __enter__(self): return self
+
+    def __exit__(self, *a): pass
+
+    def read(self, k=0):
+        self.n += 1
+        if self.n > 2:
+            raise self.how
+        return b"\x01\x00" * 4000
+
+
+@pytest.mark.parametrize("pre", ["0", "1"])
+def test_a_line_that_breaks_off_is_not_said(phone, monkeypatch, pre):
+    """The phone gets some audio, and the server never saw the end of it."""
+    import http.client
+    monkeypatch.setenv("OMI_TTS_PRERENDER", pre); monkeypatch.setattr(speak, "open_tts", lambda item: Broken(http.client.IncompleteRead(b"")))
+    i = phone.say()["id"]; phone.play(phone.fetch(1), bytes=16000)
+    assert phone.state(i, 3) == "telegram" and len(phone.tg) == 1
+
+
+def test_a_second_full_try_counts(phone):
+    i = phone.say()["id"]; item = phone.fetch(1); speak._items[i]["pcm_bytes"] = None
+    assert phone.play(item) == 200 and phone.state(i, 2) == "said" and phone.tg == []
+
+
+def test_audio_asked_for_late_is_refused_so_it_is_not_both(phone, monkeypatch):
+    monkeypatch.setenv("OMI_PHONE_CONFIRM_S", "5"); monkeypatch.setenv("OMI_PHONE_AUDIO_S", "0.3")
+    i = phone.say()["id"]; item = phone.fetch(1); time.sleep(0.5)
+    assert phone.state(i) == "playing" and phone.play(item) == 404
+    assert phone.state(i, 3) == "telegram" and len(phone.tg) == 1
+
+
+def test_as_shipped_audio_is_refused_after_10_seconds_and_only_for_phones_that_can_be_woken(phone):
+    now = time.time(); it = lambda age, d="pixel": {"device": d, "delivered_at": now - age}  # noqa: E731
+    assert not speak.audio_refused(it(9)) and speak.audio_refused(it(10.5)) and not speak.audio_refused(it(60, "tablet"))
+
+
+def test_a_question_that_never_plays_reaches_telegram_once(phone, monkeypatch):
+    from omi_pipeline import outreach
+    outreach.reset()
+    for n, f in (("_start_ticker", lambda: None), ("quiet_hours", lambda now=None: False), ("busy", lambda d, now=None: None), ("_mode", lambda: "normal")):
+        monkeypatch.setattr(outreach, n, f)
+    r = outreach.ask("Your token expires tomorrow. Renew it now?", device="pixel")
+    assert phone.state(r["speak_id"], 4) == "dropped" and phone.tg == []  # the speech is gone; the question has its own way
+    t0 = time.time()
+    for s in range(0, 400, 2):  # the ticker looks every 2 s
+        outreach.tick(t0 + s)
+        if phone.tg:
+            break
+    assert 100 <= s <= 116 and len(phone.tg) == 1 and "Your token expires" in phone.tg[0]
+    for s in range(400, 500, 2):
+        outreach.tick(t0 + s)
+    assert len(phone.tg) == 1 and outreach.get(r["id"])["status"] == "no-answer"
+    outreach.reset()
+
+
 def test_telegram_down_is_said_as_it_is(phone):
     phone.tg_ok = False
     assert phone.state(phone.say()["id"], 4) == "lost" and len(phone.tg) == 1
