@@ -32,9 +32,21 @@ TARGETS = [
     (r"(?:the )?whole house(?: speakers)?|everywhere|all (?:the )?(?:rooms|speakers)", "Whole House | Music Assistant", None,
      "the whole house"),
     (r"(?:the )?bedroom(?: speakers)?", "Bedroom Speakers | Music Assistant", None, "the bedroom"),
-    (r"(?:the )?(?:house and (?:the )?patio|patio)(?: speakers)?", "House and Patio | Music Assistant", None,
-     "the house and patio"),
+    (r"(?:the )?house and (?:the )?patio(?: speakers)?", "House and Patio | Music Assistant", None, "the house and patio"),
+    # one speaker each, known to Music Assistant only
+    (r"(?:the )?patio(?: speakers)?", "Patio Speakers", None, "the patio"),
+    (r"(?:the )?kitchen(?: display)?", "Kitchen display", None, "the kitchen"),
+    (r"(?:the |my )?office", "Office speaker", None, "the office"),
+    (r"(?:the )?garage", "Garage Mini", None, "the garage"),
+    (r"(?:the )?downstairs hall(?:way)?", "Downstairs Hallway speaker", None, "the downstairs hallway"),
+    (r"(?:the )?upstairs hall(?:way)?", "Upstairs Hallway speaker", None, "the upstairs hallway"),
+    (r"(?:the )?master bedroom", "Master Bedroom speaker", None, "the master bedroom"),
+    (r"(?:the )?(?:master )?bathroom", "Master Bathroom Mini", None, "the bathroom"),
+    (r"(?:the )?media ?room mini", "Media Room Mini", None, "the media room mini"),
 ]
+SINGLE = {t[1] for t in TARGETS[TARGETS.index(next(t for t in TARGETS if t[1] == "Patio Speakers")):]}
+# Spotify's name -> Music Assistant's, where they differ: "Media Room" is a receiver, and a TV and a small speaker are called much the same
+MA_NAME = {"media room": "media room receiver"}
 
 _VERB = r"(?:move|switch|send|put|take|shift|transfer)"
 # 'my music', 'the song', 'this spotify', 'it', 'this'. Truncated targets ('the down') never prefix-match:
@@ -85,6 +97,8 @@ def classify(text: str) -> dict | None:
         m = re.match(p, re.sub(rf"^(?:pause|stop) (?:{_MUSIC}) and (?:then )?", "", t))  # moving pauses it anyway
         if m:
             tg = target(m.group("t"))
+            if tg and tg["source"] in SINGLE and not re.search(r"\b(?:music|spotify|songs?|audio|playback|tunes)\b", t):
+                return None  # "put it in the kitchen" need not be about music
             if tg:
                 return {"action": "music_move", **tg}
     return None
@@ -135,6 +149,12 @@ def _attr(s: dict | None, k: str):
     return ((s or {}).get("attributes") or {}).get(k)
 
 
+def _ma_name(s: dict) -> str:
+    """Home Assistant puts the device's name before the player's: "Media Room Receiver Media Room Receiver (Music Assistant)"."""
+    n = re.sub(r"\s*\(music assistant\)$", "", " ".join(str(_attr(s, "friendly_name") or "").lower().split()))
+    return re.sub(r"^(.+) \1$", r"\1", n)
+
+
 def _ma_player(states: list[dict], cmd: dict) -> dict | None:
     """The Music Assistant player for this target: the one on its receiver, else the one with the target's name."""
     from . import duck
@@ -142,7 +162,8 @@ def _ma_player(states: list[dict], cmd: dict) -> dict | None:
     if cmd.get("volume"):
         hit = [s for s in ma if duck.volume_of(s["entity_id"]) == cmd["volume"][0]]
     else:
-        hit = [s for s in ma if str(_attr(s, "friendly_name") or "").strip().lower() == _base(cmd["source"])]
+        name = _base(cmd["source"])
+        hit = [s for s in ma if _ma_name(s) == MA_NAME.get(name, name)]
     return hit[0] if len(hit) == 1 else None
 
 
