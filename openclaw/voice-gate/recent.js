@@ -6,16 +6,32 @@ export const DEFAULTS = {
   rooms: {}, // room speaker device -> room name; any other device counts as his phone or pendant
   timeoutMs: 300, cacheMs: 3000, pauseMs: 30_000, windowMin: 60, maxLines: 8, maxChars: 1500, maxBytes: 262_144,
 };
-// The same rule as said.py and spoken.py in omi-ingest (#141): change them together. A line that names one of these things stays out, whatever
+// The same rule as said.py and spoken.py in omi-ingest (#141, #152): change them together. A line that names one of these things stays out, whatever
 // else it says, because a value can look like a word, a year or a time.
 const WHAT = String.raw`(?:pass ?(?:words?|codes?|phrases?|keys?)|pins?(?: codes?| numbers?)?|otp|(?:api|access|secret|recovery|private|license|encryption|product) keys?|(?:access |api |auth |login )?tokens?|credentials?|combination|(?:verification|security|door|gate|garage|alarm|safe|lock|access|login|log-in|backup|recovery|entry|key ?pad|unlock|two[- ]factor|2fa|confirmation|one[- ]time) codes?)`;
 const NOT = String.raw`(?:in|on|at|not|no|now|saved|stored|sent|set|the|a|an|your|yours|expired|wrong|correct|right|still|out|too|missing|being|needed|required|invalid|valid|working|changed|unchanged|only|under|there|here|private|fine|ok|okay|good|up|ready|old|new|something|never|always|from|for|where|what|how|about|and|or|that|this|it|kept|written|due|okayed|accepted|rejected|blocked|hidden|gone|available|unavailable|managed|rotated|reset)\b`;
-const NUM = "(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)", MON = String.raw`(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?`;
+const NUM = "(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)";
+const TEENS = "(?:ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fourty|fifty|sixty|seventy|eighty|ninety)";
+const MON = String.raw`(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?`;
 const re = (parts, ...v) => new RegExp(String.raw(parts, ...v), "i");
-const GUARDED = /\b(?:wi-?\s?fis?|gates?|safes?|vaults?|alarms?|(?:\w+)?cards?|accounts?|(?:pass|pin)[ -]?(?:words?|codes?|phrases?|numbers?)?|pins?|(?:\w+)?codes?|keypads?|lock ?box(?:es)?|routers?|ssid)\b/i;
-const DOORS = /\b(?:doors?|locks?|garage|network|hotspot|phone|bank|login|key)\b/i, VALUE = re`\d|\b(?:${NUM})\b`; // these only together with a value
+const GUARDED = /\b(?:wi-?\s?fis?|gates?|safes?|vaults?|alarms?|(?:\w+)?cards?|accounts?|(?:pass|pin)[ -]?(?:words?|codes?|phrases?|numbers?)?|pins?|(?:\w+)?codes?|keypads?|lock ?box(?:es)?|routers?|ssid|(?:log(?:s|ged|ging)?|sign(?:s|ed|ing)?)[ -]?(?:in|on)s?|dead ?bolts?|unlock(?:s|ed|ing)?|socials?|ssn)\b/i;
+const DOORS = /\b(?:doors?|locks?|garage|network|hotspot|phone|bank|key)\b/i, VALUE = re`\d|\b(?:${NUM}|${TEENS}|double|triple)\b`; // these only together with a value
 const HARMLESS = new RegExp(String.raw`\b\d{1,2}:\d\d(?::\d\d)?(?: ?[ap]\.?m\b)?|\b\d{3,4} ?[ap]\.?m\b|\b\d{1,2}/\d{1,2}(?:/(?:\d\d)?\d\d)?\b|\b${MON} \d{1,2}(?:st|nd|rd|th)?\b|\b\d{1,2}(?:st|nd|rd|th)? (?:of )?${MON}\b|(?<![\d-])(?<!\d )(?:19|20)\d\d(?![\d-])(?! \d)`, "gi");
 const LONG = re`(?:\d[ .,-]*){4,}|\b(?:(?:${NUM})[ ,.-]+){3,}(?:${NUM})\b`;
+const RUN = new RegExp(String.raw`\b(?:(?:\d+|${NUM}|${TEENS}|double|triple|hundred|thousand)\b[ ,.-]*)+`, "gi"), UNIT = new RegExp(`^${NUM}$`);
+// Four digits or more in one go, spelled or not: "double four seven seven", "forty eight twenty one", "4 8 2 1".
+const spelled = (s) => (s.match(RUN) ?? []).some((run) => {
+  let n = 0, more = 0, tens = false;
+  for (const w of run.toLowerCase().match(/\d+|[a-z]+/g)) {
+    if (w === "double" || w === "triple") { more = w === "double" ? 1 : 2; tens = false; continue; }
+    if (w === "hundred" || w === "thousand") { tens = false; continue; }
+    const unit = UNIT.test(w);
+    if (unit && tens && w !== "zero" && w !== "oh") { tens = false; continue; } // the 8 of "forty eight" is in the two digits already
+    const size = /^\d/.test(w) ? w.length : unit ? 1 : 2;
+    n += size + more * size; more = 0; tens = w.endsWith("ty");
+  }
+  return n >= 4;
+});
 const SECRET = [
   re`\b(?:${WHAT}|secrets?|(?:\w+)?codes?|combinations?|combo|cv[vc]|iban)\b`,
   /\b(?:card|account|routing|safe|gate|wi-?fi|bank|lock|alarm)\b[^.!?\n]{0,30}\b(?:numbers?|digits?|keys?|login)\b/i,
@@ -33,7 +49,7 @@ const PLAIN = re`^(?:please )?(?:(?:turn|switch) (?:on|off) ${GL}|(?:turn|switch
 const norm = (s) => String(s ?? "").normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\p{Pd}/gu, "-").replace(/\p{Nd}/gu, (d) => (/\d/.test(d) ? d : "0")).replace(/[’‘]/g, "'").replace(/\s+/g, " ").trim();
 export const secret = (...lines) => {
   const l = lines.map(norm).map((x) => (PLAIN.test(x) ? "" : x)), s = l.join("\n");
-  return GUARDED.test(s) || (DOORS.test(s) && VALUE.test(s)) || LONG.test(s.replace(HARMLESS, " ")) || SECRET.some((r) => r.test(s) || l.some((x) => r.test(x)));
+  return GUARDED.test(s) || (DOORS.test(s) && VALUE.test(s)) || LONG.test(s.replace(HARMLESS, " ")) || spelled(s.replace(HARMLESS, " ; ")) || SECRET.some((r) => r.test(s) || l.some((x) => r.test(x)));
 };
 // Quoted data on one line: nothing in it can close the quote or the note.
 export const clean = (s, n) => {
@@ -130,8 +146,8 @@ export class Recent {
     for (const x of fresh) {
       const { r } = x, room = this.c.rooms[x.device], said = r.spoken || x.reply;
       if (secret(r.question, said)) { hidden++; continue; }
-      const who = room ? `${clean(room, 30)} speaker${guests ? ", possibly someone else" : ""}` : "phone/Omi, room unknown";
-      const did = r.ok === false || r.error ? `FAILED${said ? `, Bob said "${clean(said, 140)}"` : ""}` : said ? `${r.ok === true ? "done, " : ""}Bob said "${clean(said, 140)}"`
+      const who = room ? `${clean(room, 30)} speaker${guests || r.shared ? ", possibly someone else" : ""}` : `phone/Omi, room unknown${r.shared ? ", possibly someone else" : ""}`;
+      const did = r.ok === false || r.error ? `FAILED${said ? `, Bob's reply was "${clean(said, 140)}"` : ""}` : said ? `${r.ok === true ? "done, " : ""}Bob's reply was "${clean(said, 140)}"`
         : r.ok === true ? "done" : r.kind === "delegated" ? "passed to voice Bob, his answer is not known here" : "result not known";
       lines.push(`- ${clock(x.ts)} (${who}): "${clean(r.question, 160)}" -> ${did}`);
     }
@@ -147,6 +163,7 @@ export class Recent {
 
   where(all, guests, now) {
     for (const x of [...all].reverse()) {
+      if (x.r.shared) continue; // asked while guests were here, perhaps by one of them: says nothing about where Damon is
       const room = this.c.rooms[x.device], e = x.r.entities, age = `${clock(x.ts)}, ${ago(now - x.ts)} before this message`;
       if (room) return `Latest location clue: ${guests ? "someone, not surely Damon," : "he"} spoke to the ${clean(room, 30)} speaker (${age}).`;
       if (x.r.kind === "ha" && x.r.ok === true && x.r.service === "light.turn_on" && Array.isArray(e) && e.length === 1) {
