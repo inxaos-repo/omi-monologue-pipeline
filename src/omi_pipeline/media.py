@@ -54,7 +54,7 @@ SERVICES = {
     "pause": ("media_pause", {}), "play": ("media_play", {}), "stop": ("media_stop", {}),
     "mute": ("volume_mute", {"is_volume_muted": True}), "unmute": ("volume_mute", {"is_volume_muted": False}),
 }
-VOLUME = ("volume_up", "volume_down", "volume_set", "mute", "unmute")
+VOLUME = ("volume_up", "volume_down", "volume_set", "volume_by", "mute", "unmute")
 SPOKEN = {"next": "Skipped.", "previous": "Going back.", "pause": "Paused.", "play": "Playing.",
           "stop": "Stopped.", "mute": "Muted.", "unmute": "Unmuted."}
 
@@ -112,9 +112,68 @@ def _num(s: str) -> int | None:
     return n if 0 <= n <= 100 else None
 
 
+# --- louder or quieter by a number: "increase the loft receiver volume by 10", "turn it up 10 steps", "another 10"
+_ONES = {w: i for i, w in enumerate(("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+                                     "seventeen eighteen nineteen").split(), 1)}
+_N = r"(?P<n>\d{1,3}|(?:twenty|thirty|forty|fifty)(?: (?:one|two|three|four|five|six|seven|eight|nine))?|" + "|".join(sorted(_ONES, key=len, reverse=True)) + r")"
+_UNIT = r"(?: ?(?P<u>%|percent|per cent|steps?|notch(?:es)?|points?|clicks?|ticks?))?"
+_UP = r"(?:increase|raise|boost|bump(?: up)?|crank(?: up)?|turn up|push up|bring up)"
+_DOWN = r"(?:decrease|reduce|lower|drop|turn down|bring down)"
+_BY = [(1, re.compile(rf"^{_UP} (?P<o>.+?)(?: by)? {_N}{_UNIT}$")), (-1, re.compile(rf"^{_DOWN} (?P<o>.+?)(?: by)? {_N}{_UNIT}$")),
+       (1, re.compile(rf"^(?:(?:turn|bump|crank|bring|push) )?(?P<o>.+?) up(?: by)? {_N}{_UNIT}$")),
+       (-1, re.compile(rf"^(?:(?:turn|bring|take) )?(?P<o>.+?) down(?: by)? {_N}{_UNIT}$")),
+       (1, re.compile(rf"^(?:make )?(?P<o>it|the music|the volume) {_N}{_UNIT} (?:louder|higher)$")),
+       (-1, re.compile(rf"^(?:make )?(?P<o>it|the music|the volume) {_N}{_UNIT} (?:quieter|softer|lower)$"))]
+_TO = re.compile(rf"^(?:set|put|turn|bring|raise|lower|increase|decrease|reduce) (?P<o>.+?)(?: up| down)? (?:to|at) {_N}{_UNIT}$")
+_AGAIN = re.compile(rf"^(?:another {_N}{_UNIT}|{_N.replace('?P<n>', '?P<n2>')}{_UNIT.replace('?P<u>', '?P<u2>')} more)(?: (?P<d>up|down|louder|quieter))?$")
+AMOUNT = re.compile(rf"^(?:by\b|(?:another )?{_N}\b)")  # "turn it up" ... "by 10": the number belongs to it
+AGAIN_S = 120
+_last_by: dict = {}  # the last louder/quieter by voice: {dir, unit, target, device, t}
+
+
+def _place(o: str) -> str | None:
+    """What is to be louder: "" = what plays, a receiver's entity id, None = something else ("the heat", "the kitchen lights")."""
+    from . import musicmove
+    if not re.search(r"\b(?:volume|music|sound|audio|song|spotify|receiver)\b|^(?:it|that|this)$", o):
+        return None
+    o = " ".join(re.sub(r"\b(?:volume|music|sound|audio|song|spotify|it|that|this|my|the|of|on|in|for|level)\b", " ", o).split())
+    if not o:
+        return ""
+    known = _loud()[1]
+    rx = ((musicmove.target(o) or {}).get("volume") or [None])[0]
+    return rx if rx in known else next(iter(known)) if o == "receiver" and len(known) == 1 else None
+
+
+def _by(t: str) -> dict | None:
+    if len(t.split()) > 14 or re.search(r"\bto\b", t):  # "to 50" is a level, not a step
+        return None
+    if m := _AGAIN.match(t):
+        if not _last_by or time.time() - _last_by["t"] > AGAIN_S:
+            return None  # another ten of what? not for here
+        d = {"up": 1, "louder": 1, "down": -1, "quieter": -1}.get(m["d"], _last_by["dir"])
+        n, u, place = m["n"] or m["n2"], m["u"] or m["u2"], _last_by["target"]
+        extra = {"again": True, "unit": _last_by["unit"]} if not u else {"again": True}
+    else:
+        d, m = next(((d, m) for d, rx in _BY if (m := rx.match(t))), (0, None))
+        if not m or (place := _place(m["o"])) is None:
+            return None
+        n, u, extra = m["n"], m["u"], {}
+    n = _ONES.get(n) or _num(n)
+    if not n:
+        return None
+    unit = "percent" if u in ("%", "percent", "per cent") else "step"
+    return {"cmd": "volume_by", "by": d * n, "unit": unit, "target": place, **extra}
+
+
 def classify(text: str) -> dict | None:
     """-> {"cmd": ..., ["level": 0-100]} or None (fall through to the answer backend)."""
-    t = _norm(text)
+    t = by = _norm(text)
+    if t and not _QUESTION.match(t):
+        prev = None
+        while prev != by:
+            prev, by = by, re.sub(rf" ?\b{_FILLER}$", "", re.sub(rf"^{_FILLER}\b ?", "", by)).strip()
+        if by and not _QUESTION.match(by) and (c := _by(by)):
+            return c
     if not t or len(t.split()) > 9 or _QUESTION.match(t):
         return None
     t = re.sub(rf"^{_FILLER}\b ?", "", t)
@@ -124,8 +183,10 @@ def classify(text: str) -> dict | None:
     m = _VOL_RE.match(re.sub(r" ?(?:please|thanks)$", "", t))
     if m:
         n = _num(m.group(1) or m.group(2) or "")
-        if n is not None:
-            return {"cmd": "volume_set", "level": n}
+        if n is not None:  # a bare number is on the player's own scale; "half" and "max" are not
+            return {"cmd": "volume_set", "level": n, **({"percent": True} if re.search(r"%|percent|per cent|half|max|full", t) else {})}
+    if (m := _TO.match(by)) and (place := _place(m["o"])) is not None and (n := _ONES.get(m["n"]) or _num(m["n"])) is not None:
+        return {"cmd": "volume_set", "level": n, **({"percent": True} if m["u"] in ("%", "percent", "per cent") else {}), **({"target": place} if place else {})}
     core = _strip(t)
     # 'turn it up' -> 'turn up' after object strip; 'turn the music down' likewise
     # 2nd pass: drop every object/app/device word too ('pause the music' -> 'pause')
@@ -303,6 +364,43 @@ def to_resume(q: str) -> bool:
 
 # --- a receiver plays through real speakers: no big jumps by voice (a misheard "volume 100")
 STEP, JUMP = 0.05, 0.10
+NAMED = 0.25  # "by 15": the amount he names, at most this much louder in one go
+
+
+def steps(entity: str) -> int:
+    """How many steps its own scale has, from OMI_VOLUME_STEPS: {"media_player.<receiver>": 80}. A bare number is on that scale, the number
+    on its display: "40" is half, "by 10" is ten of them. Without a setting it is per cent. "40 percent" is always per cent."""
+    try:
+        return max(1, int(json.loads(os.environ.get("OMI_VOLUME_STEPS") or "{}").get(entity) or 100))
+    except (ValueError, AttributeError, TypeError):
+        return 100
+
+
+def _on_scale(n: int, scale: int) -> float:
+    """The level for step n. Players cut the decimals off after multiplying, and 0.29 * 100 is 28.999."""
+    lvl = round(n / scale, 4)
+    return lvl if int(lvl * scale) == n else round(lvl + 0.1 / scale, 4)
+
+
+def shown(entity: str, lvl: float, percent: bool = False) -> str:
+    """A level in the words he uses for this player."""
+    return f"{lvl * 100:.0f} percent" if percent and steps(entity) != 100 else f"{lvl * steps(entity):.0f}"
+
+
+_ups: dict[str, dict] = {}  # receiver -> {level, n, t}: volume_up calls in a row by the agent
+UPS_S = 15
+
+
+def _up_too_far(e: str, cur: float) -> bool:
+    """volume_up names no level, so ten in a row passed the limit for one go: 0.5 -> 0.625 (2026-12-25). Counted, because Home Assistant
+    shows a new level late."""
+    now, u = time.time(), _ups.get(e)
+    if not u or now - u["t"] > UPS_S:
+        u = _ups[e] = {"level": cur, "n": 0, "t": now}
+    if max(cur, u["level"] + u["n"] / steps(e)) + 1 / steps(e) > u["level"] + JUMP + 0.001:
+        return True
+    u.update(n=u["n"] + 1, t=now)
+    return False
 
 
 def _loud() -> tuple[set, set]:
@@ -354,6 +452,19 @@ def agent_volume(domain: str, service: str, entities: list[str], data: dict, dev
     """For the voice agent's own calls: why this one may not run, or None. The only way it can set a volume is media_player.volume_set
     with a number, on players named by their entity id; at most 10 % louder than now where a receiver may be behind it. A group only while
     it shows its members and all of them are ordinary single players."""
+    if (domain, service) == ("media_player", "volume_up"):
+        from . import duck, haact
+        for e in entities:
+            if not on_receiver(e):
+                continue
+            duck.release_for_volume(device)
+            try:
+                cur = duck.level(haact.state_of(duck.loud_of(haact.state_of(e) or {"entity_id": e})))
+            except Exception:  # noqa: BLE001
+                cur = None
+            if cur is None or _up_too_far(e, cur):
+                return "NOT DONE: that is as much louder as goes in one go. Tell him so; go higher only when he asks again."
+        return None
     if (domain, service) != ("media_player", "volume_set"):
         return ("NOT DONE: a volume can only be set with media_player.volume_set. Leave it out of this call."
                 if domain != "siren" and _volume_keys(data) else None)
@@ -369,7 +480,7 @@ def agent_volume(domain: str, service: str, entities: list[str], data: dict, dev
     for e in entities:
         try:
             st = haact.state_of(e)
-            real = haact.state_of(duck.volume_of(e)) if on_receiver(e) else None
+            real = haact.state_of(duck.loud_of(st)) if st and on_receiver(e) else None
         except Exception:  # noqa: BLE001
             st = real = None
         if not st:
@@ -412,19 +523,37 @@ def plan(cmd: dict, player: dict) -> tuple[str, dict, str]:
         svc, extra = SERVICES[c]
         return svc, {"entity_id": eid, **extra}, SPOKEN[c]
     cur = (player.get("attributes") or {}).get("volume_level")
+    if c == "volume_by":
+        return _plan_by(cmd, eid, 0.5 if cur is None else float(cur))
+    scale = 100 if cmd.get("percent") else steps(eid)
     if on_receiver(eid):
         cur = float(cur)
-        lvl = cmd["level"] / 100 if c == "volume_set" else cur + (STEP if c == "volume_up" else -0.1)
-        lvl, short = round(min(1.0, max(0.0, lvl), cur + JUMP), 3), lvl > cur + JUMP + 0.001
+        lvl = cmd["level"] / scale if c == "volume_set" else cur + (STEP if c == "volume_up" else -0.1)
+        lvl, short = round(min(1.0, max(0.0, lvl), cur + JUMP), 4 if steps(eid) != 100 else 3), min(lvl, 1.0) > cur + JUMP + 0.001
         return "volume_set", {"entity_id": eid, "volume_level": lvl}, (
-            f"I stopped at {lvl * 100:.0f}. Say it again to go higher." if short else f"Volume {lvl * 100:.0f}.")
+            f"I stopped at {shown(eid, lvl, cmd.get('percent'))}. Say it again to go higher." if short else f"Volume {shown(eid, lvl, cmd.get('percent'))}.")
     if c == "volume_set":
-        lvl = cmd["level"] / 100
+        lvl = cmd["level"] / scale
     else:
         cur = 0.5 if cur is None else float(cur)
         lvl = cur + (0.1 if c == "volume_up" else -0.1)
     lvl = round(min(1.0, max(0.0, lvl)), 2)
     return "volume_set", {"entity_id": eid, "volume_level": lvl}, f"Volume {round(lvl * 100)}."
+
+
+def _plan_by(cmd: dict, eid: str, cur: float) -> tuple[str, dict, str]:
+    """One call to the level that many steps away, on the player's own scale. On a receiver or Spotify never more than NAMED louder in one go."""
+    scale = steps(eid)
+    at, by = round(cur * scale), cmd["by"] if cmd["unit"] == "step" else round(cmd["by"] * scale / 100) or (1 if cmd["by"] > 0 else -1)
+    top = min(scale, int((cur + NAMED) * scale + 0.01)) if on_receiver(eid) and by > 0 else scale
+    to = max(0, min(at + by, max(top, at)))
+    did, data = abs(to - at), {"entity_id": eid, "volume_level": _on_scale(to, scale)}
+    if not did:
+        return "volume_set", data, "It's as loud as it goes." if by > 0 else "It's at zero already."
+    size = f"{did} step{'s' if did > 1 else ''}" if scale != 100 and cmd["unit"] == "step" else ""
+    if to < at + by and to < scale:
+        return "volume_set", data, f"Up {size or did}, the most in one go. Say it again to go higher."
+    return "volume_set", data, f"{'Up' if by > 0 else 'Down'} {size}." if size else f"Volume {shown(eid, to / scale, cmd['unit'] == 'percent')}."
 
 
 def track(state: dict | None) -> str | None:
@@ -459,28 +588,34 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
             duck.release_for_volume(device)  # "louder" counts from the real level, not from the dip
         st = haact.states(max_age=0) or []  # live mirror, else a fresh fetch
         by = {s.get("entity_id"): s for s in st}
+        named = cmd.get("target") or None
+        if cmd.get("again") and _last_by.get("device") != device:
+            return {"ok": False, "error": "nothing to repeat here", "spoken": "Tell me louder or quieter, and by how much."}
+        if named and not duck.awake(by.get(named)):
+            return {"ok": False, "error": "receiver is off", "entity": named, "spoken": "That receiver is off."}
         if cmd["cmd"] in VOLUME:
-            player = by.get(volume_player) if duck.awake(by.get(volume_player)) else resolve(st, cmd["cmd"])
+            player = by[named] if named else by.get(volume_player) if duck.awake(by.get(volume_player)) else resolve(st, cmd["cmd"])
             if player:
-                v = by.get(duck.volume_of(player["entity_id"]))
+                v = by.get(duck.loud_of(player))
                 player = duck.corrected(v if duck.awake(v) else player)
         else:
             own = by.get(room_player) or {}
             player = own if own.get("state") in (("playing", "paused") if cmd["cmd"] == "play" else ("playing",)) else (
                 cmd["cmd"] == "play" and resumable(st) or resolve(st, cmd["cmd"]))
-        if not (player and player["entity_id"] in (room_player, volume_player)) and (ask := several(st)):
+        if not (player and player["entity_id"] in (room_player, volume_player, named)) and (ask := several(st)):
             return {"ok": False, "error": "several queues play", "spoken": ask}
         if not player:
             return {"ok": False, "error": "no active player", "spoken": "Nothing's playing."}
         if cmd["cmd"] == "play" and player.get("state") == "playing":  # ledger: already true -> no-op
             return {"ok": True, "already": f"{player['entity_id']} already playing", "entity": player["entity_id"],
                     "spoken": "It's already playing.", "track_before": track(player)}
-        if cmd["cmd"] in ("volume_up", "volume_down", "volume_set") and on_receiver(player["entity_id"]) and (
+        if cmd["cmd"] in ("volume_up", "volume_down", "volume_set", "volume_by") and on_receiver(player["entity_id"]) and (
                 (player.get("attributes") or {}).get("volume_level") is None):
             return {"ok": False, "error": "receiver level unknown", "entity": player["entity_id"], "spoken": "I can't see how loud it is now, so I left it."}
-        if cmd["cmd"] in ("volume_up", "volume_set") and any(map(on_receiver, (player.get("attributes") or {}).get("group_members") or [])):
+        louder = cmd["cmd"] == "volume_up" or cmd["cmd"] == "volume_by" and cmd["by"] > 0
+        if (louder or cmd["cmd"] == "volume_set") and any(map(on_receiver, (player.get("attributes") or {}).get("group_members") or [])):
             now = (player.get("attributes") or {}).get("volume_level")
-            if cmd["cmd"] == "volume_up" or now is None or cmd["level"] / 100 > now:  # one step for a group can be a big one for a member
+            if louder or now is None or cmd["level"] / 100 > now:  # one step for a group can be a big one for a member
                 return {"ok": False, "error": "group with a receiver", "entity": player["entity_id"],
                         "spoken": "That's playing on several speakers, the receiver too, so I left it. Name the one to turn up."}
         svc, data, spoken = plan(cmd, player)
@@ -492,6 +627,10 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
             raise RuntimeError(r.get("error") or "call failed")
         if svc == "volume_set":
             musicmove.new_level(data["entity_id"], data["volume_level"])
+            if cmd["cmd"] != "volume_set":  # for "another 10"
+                _last_by.clear()
+                _last_by.update(dir=-1 if cmd["cmd"] == "volume_down" or cmd.get("by", 1) < 0 else 1, unit=cmd.get("unit", "step"),
+                                target=named or "", device=device, t=time.time())
         return {"ok": True, "context_id": r.get("context_id"), "service": f"media_player.{svc}", "entity": data["entity_id"], "data": data,
                 "spoken": spoken, "track_before": track(player)}
     except Exception as e:

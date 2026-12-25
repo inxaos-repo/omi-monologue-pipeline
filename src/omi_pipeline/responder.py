@@ -491,7 +491,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
     if mc:  # voice media transport control: act on HA directly, no LLM round-trip
         turns.mark(device, "dispatch")
         def _media_run():
-            if mc.get("cmd") in ("volume_up", "volume_down", "volume_set", "mute", "unmute"):
+            if mc.get("cmd") in media.VOLUME:
                 from . import duck  # the command owns the volume now: un-duck first, no later restore
                 duck.release_for_volume(device)
             return media.execute(mc, device=device, turn_id=tid, transcript=q,
@@ -913,6 +913,8 @@ def fast_intent(w: dict) -> dict | None:
         if mm:
             return {"question": q, "kind": "music_move", "cmd": mm}
         mc = media.classify(q) if media.enabled() else None
+        if mc and mc["cmd"] in ("volume_up", "volume_down") and media.AMOUNT.match(media._norm(" ".join(parts[i:]))):
+            continue  # "turn it up" ... "by 10": the next piece says how much
         if mc:
             return {"question": q, "kind": "media", "cmd": mc}
         hc = haact.classify(q) if haact.enabled() else None

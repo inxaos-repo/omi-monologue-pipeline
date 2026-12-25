@@ -126,6 +126,26 @@ def volume_of(entity: str) -> str:
         return entity
 
 
+def loud_of(state: dict) -> str:
+    """The same for what plays now: Spotify played straight on a receiver is as loud as that receiver. Its own number stays behind there: it
+    said 0.49 while the receiver was at 0.6, and a dip that put 0.49 back took the music down (2026-12-25)."""
+    from . import media, musicmove
+    e = state["entity_id"]
+    if e == media.PREFERRED and not media.is_feed(state):
+        src = musicmove._base((state.get("attributes") or {}).get("source"))
+        rx = next((vol[0] for _, s, vol, _ in musicmove.TARGETS if vol and src and musicmove._base(s) == src), None)
+        if rx in media._loud()[1]:
+            return rx
+    return volume_of(e)
+
+
+def real_level(state: dict | None) -> float | None:
+    """How loud it is when nobody talks: during a dip, the level it goes back to."""
+    with _lock:
+        d = _dips.get((state or {}).get("entity_id") or "") or _owed.get((state or {}).get("entity_id") or "")
+    return d["orig"] if d else level(state)
+
+
 def awake(state: dict | None) -> bool:
     return bool(state) and state.get("state") not in ("off", "standby", "unavailable", "unknown", None)
 
@@ -143,12 +163,15 @@ def _playing(player: str | None = None) -> dict | None:
         if p and set((p.get("attributes") or {}).get("group_members") or []) - {p["entity_id"]}:
             return None  # a group: its volume is an average, and setting it down and up again need not give each speaker its own back
         if p:
-            if (v := volume_of(p["entity_id"])) != p["entity_id"]:
+            if (v := loud_of(p)) != p["entity_id"]:
                 s = _get(v)
                 return s if awake(s) else None
             fresh = _get(p["entity_id"])  # confirm + current volume (single entity, cheap)
             return fresh if fresh and fresh.get("state") == "playing" else None
     s = _get(media.PREFERRED)
+    if s and s.get("state") == "playing" and (v := loud_of(s)) != s["entity_id"]:
+        s = _get(v)
+        return s if awake(s) else None
     return s if s and s.get("state") == "playing" and not media.is_feed(s) else None
 
 
