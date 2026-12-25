@@ -5,6 +5,7 @@ Three ways, and "moved" is said only while the target really plays:
 - Spotify can see the target: pause, select the source, check it took, play. (Loft: the receiver's volume after that, Spotify resets it.)
 - Spotify can't see it: Music Assistant plays the same thing there. It can only load what it knows: the playlist by its exact name, from this
   song on, else the song alone. Spotify plays on until the new place has started, so a failed start costs nothing.
+After a failed start nothing is started again; the answer says what plays now.
 A move never makes the target louder than it was, nor than its usual level. Every HA call goes through haact.call (logged, gated).
 """
 from __future__ import annotations
@@ -244,12 +245,11 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     def plays(eid, ok=lambda s: True, tries=6, every=1.0):
         """Playing at two looks in a row: a player can say "playing" for a moment before it gives up."""
         n = 0
-        look = levels.lower if eid != old["entity"] else old["levels"].lower
-        look()  # Spotify brings its own volume along: 50 -> 76 for some seconds on 2026-12-24
+        levels.lower()  # Spotify brings its own volume along: 50 -> 76 for some seconds on 2026-12-24
         for _ in range(tries):
             for _ in range(2):
                 sleep(every / 2)
-                look()
+                levels.lower()
             s = _state(get_state, eid)
             n = n + 1 if s.get("state") == "playing" and ok(s) else 0
             if n == 2:
@@ -263,24 +263,20 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         st = []
     ma, where = _ma_player(st, cmd), _at(cmd["name"])
     levels = _Levels.of(cmd, ma, get_state, c)
-    old = {"entity": None, "levels": _Levels([], None, get_state, c)}  # the place it plays now, once it has been stopped
 
-    def back(entity: str, source: str | None = None) -> str:
-        """The start failed: is the old place still playing? If not, one try to start it again. -> what to say about it."""
-        s2 = _state(get_state, entity)
-        if s2.get("state") == "playing" and (entity != SPOTIFY or not media.is_feed(s2) and _attr(s2, "source") == source):
-            return "It's still playing where it was."
-        old.update(entity=entity)
-        if entity == SPOTIFY and source and _attr(s2, "source") != source:
-            c("select_source", SPOTIFY, {"source": source})
-            sleep(waits[0])
-        c("media_play", entity)
-        here = lambda x: entity != SPOTIFY or not source or _attr(x, "source") == source  # noqa: E731
-        return "It's playing where it was again." if plays(entity, here) else "The music has stopped."
+    def left(entity: str, source: str | None = None) -> str:
+        """The start failed: what plays now? It only looks. Nothing is started again: he may have paused it or picked another place
+        meanwhile, which can't be told from a failure, and Spotify could come on loud in the wrong room."""
+        now = _state(get_state, entity)
+        if now.get("state") in (None, "unavailable", "unknown"):
+            return ""
+        if now["state"] != "playing" or entity == SPOTIFY and media.is_feed(now):
+            return " The music has stopped."
+        if entity != SPOTIFY or _attr(now, "source") == source:
+            return " It's still playing where it was."
+        return "" if _base(_attr(now, "source")) == _base(cmd["source"]) else " Spotify is playing somewhere else now."
     was_playing = s.get("state") == "playing" and not media.is_feed(s)
-    if was_playing:
-        old["levels"] = _Levels([v[0] for _, src, v, _ in TARGETS if v and _base(src) == _base(_attr(s, "source"))], None, get_state, c)
-    spotify_back = lambda: " " + back(SPOTIFY, _attr(s, "source")) if was_playing else ""  # noqa: E731
+    spotify_left = lambda: left(SPOTIFY, _attr(s, "source")) if was_playing else ""  # noqa: E731
     refused = {"ok": False, "gated": True, "error": "approval needed", "spoken": (  # noqa: E731
         f"Playing {where} goes through Music Assistant, and from this speaker that needs your OK first. I didn't move it. Your phone can do it.")}
     done = {"ok": True, "spoken": f"Music moved to {cmd['name']}." if cmd["name"] != "downstairs" else "Music moved downstairs.", "source": cmd["source"]}
@@ -293,13 +289,12 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         if queue[0]["entity_id"] == ma["entity_id"]:
             return {"ok": True, "already": True, "spoken": f"Already playing {where}."}
         src_id = queue[0]["entity_id"]
-        old["levels"] = _Levels([duck.volume_of(src_id)], None, get_state, c)
         r = c("transfer_queue", ma["entity_id"], {"source_player": src_id, "auto_play": True}, "music_assistant", _slow_call)
         if r.get("gated"):
             return refused
         if not r.get("ok") or not plays(ma["entity_id"], tries=20):
             f = failed(r.get("error") or "target not playing")
-            return {**f, "spoken": f"{f['spoken']} {back(src_id)}"}
+            return {**f, "spoken": f"{f['spoken']}{left(src_id)}"}
         levels.settle()
         return {**done, "service": "music_assistant.transfer_queue", "entities": [ma["entity_id"]]}
 
@@ -315,15 +310,15 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
             sleep(waits[0])
         r = c("select_source", SPOTIFY, {"source": src})
         if not r.get("ok"):
-            return {"ok": False, "spoken": "Couldn't reach Spotify." + spotify_back(), "error": r.get("error")}
+            return {"ok": False, "spoken": "Couldn't reach Spotify." + spotify_left(), "error": r.get("error")}
         sleep(waits[1])
         got = _attr(_state(get_state, SPOTIFY), "source")
         if got != src:
-            return {"ok": False, "spoken": f"Spotify didn't switch to {cmd['name']}." + spotify_back(), "error": f"source is {got!r}"}
+            return {"ok": False, "spoken": f"Spotify didn't switch to {cmd['name']}." + spotify_left(), "error": f"source is {got!r}"}
         levels.lower()
         r = c("media_play", SPOTIFY)
         if not plays(SPOTIFY, lambda x: _attr(x, "source") == src):
-            return {"ok": False, "spoken": f"Spotify wouldn't start {where}." + (spotify_back() or " Say play, or start it in the app."),
+            return {"ok": False, "spoken": f"Spotify wouldn't start {where}." + (spotify_left() or " Say play, or start it in the app."),
                     "error": r.get("error") or "not playing after play"}
         for _ in range(int(waits[2] * 2) if cmd.get("volume") else 0):  # Spotify's own volume can come late
             sleep(0.5)
@@ -358,7 +353,7 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     if not r.get("ok") or not plays(ma["entity_id"], lambda x: not title or _attr(x, "media_title") == title, tries=20):
         c("media_stop", ma["entity_id"])  # it must not start by itself later
         f = failed(err or "target not playing")
-        return {**f, "spoken": f["spoken"] + spotify_back()}
+        return {**f, "spoken": f["spoken"] + spotify_left()}
     levels.settle()
     now = _state(get_state, SPOTIFY)
     if now.get("state") == "playing" and not media.is_feed(now) and _attr(now, "source") == _attr(s, "source"):
@@ -369,7 +364,7 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         if not sought and _state(get_state, ma["entity_id"]).get("state") != "playing":
             c("media_stop", ma["entity_id"])
             f = failed("stopped after seek")
-            return {**f, "spoken": f["spoken"] + spotify_back()}
+            return {**f, "spoken": f["spoken"] + spotify_left()}
     note = " ".join(x for x in ("Only this song, though: I couldn't take the rest of the list along." if kind == "track" else "",
                                 "It starts from the beginning of the song." if not sought else "") if x)
     text = f"Playing {where}, through Music Assistant." + (f" {note}" if note else "")

@@ -223,10 +223,17 @@ def _ingest(method, path, body=None, timeout=15):
         return {"ok": False, "error": f"HTTP {e.code}: {e.read()[:300].decode(errors='replace')}"}
 
 
+MOVE_WAIT_S = 50  # a start that fails can take longer, but the gateway may stop a tool call after 60 s, and then nobody knows
+
+
 def ha_tool(name, a):
     if name == "music_move":
-        r = _ingest("POST", "/v1/ha/music_move", {k: a.get(k) for k in ("target", "turn_id", "device", "transcript", "dry")
-                                                 if a.get(k) is not None}, timeout=120)  # a start that fails takes its time
+        try:
+            r = _ingest("POST", "/v1/ha/music_move", {k: a.get(k) for k in ("target", "turn_id", "device", "transcript", "dry")
+                                                     if a.get(k) is not None}, timeout=MOVE_WAIT_S)
+        except TimeoutError:  # asked, no answer yet (not reached at all is a URLError)
+            return ("STILL RUNNING: the move has started and is not finished; the result is not known yet. Don't say it failed or that it "
+                    "moved, and don't start it again. Say that you are still working on it."), False
         return json.dumps(r), not (r.get("ok") or r.get("dry"))
     if name == "ha_call":
         if VOICE:

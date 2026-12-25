@@ -218,49 +218,79 @@ def test_the_looks_only_lower_and_the_one_step_up_comes_once(house):
     assert [d["volume_level"] for _, s, d in house.calls if s == "volume_set"] == [0.3]
 
 
-# --- a start that fails must not leave silence
-def test_the_old_place_plays_again_after_a_failed_start(house):
-    house.s[SP]["state"] = "playing"; house.dead = {DOWN}
-    inner = house.call
-
-    def call(domain, svc, data, target):  # Music Assistant takes Spotify away, then does not start
-        r = inner(domain, svc, data, target)
-        if svc == "play_media":
-            house.s[SP]["state"] = "idle"; house.s[SP]["attributes"]["source"] = None
+# --- a start that fails: nothing is started again, and the answer says what plays now
+def after(house, svc, then):
+    """The house, with something else happening right after our call of this service."""
+    def call(domain, s, data, target):
+        r = house.call(domain, s, data, target)
+        if s == svc:
+            then()
         return r
-    r = house.run("move the music to downstairs", caller=call)
-    assert not r["ok"] and r["spoken"].endswith("It's playing where it was again.") and house.s[SP]["state"] == "playing"
-    assert house.did("select_source", "media_play", "media_stop") == [(DOWN, "media_stop"), (SP, "select_source"), (SP, "media_play")]
-    assert house.s[SP]["attributes"]["source"] == "Pixel"
+    return call
 
 
-def test_or_says_that_the_music_has_stopped(house):
-    house.s[SP]["state"] = "playing"; house.dead = {DOWN, SP}
-    r = house.run("move the music to the loft")
-    assert not r["ok"] and r["spoken"] == "Spotify wouldn't start in the loft. The music has stopped." and house.did("media_play") == [(SP, "media_play")] * 2  # one for the move, one try back
-    house.s[SP]["state"] = "paused"; house.s[SP]["attributes"]["source"] = "Pixel"  # nothing was playing: nothing to bring back
+def spotify(house, state, source):
+    house.s[SP]["state"] = state; house.s[SP]["attributes"]["source"] = source
+
+
+def test_the_loft_does_not_get_loud_when_the_old_place_is_gone(house):
+    """Review of 8f4a3ad: the Loft start failed, the old place could not be selected, and a second play took the receiver from 40 to 90 %."""
+    spotify(house, "playing", "Pixel"); house.s[RX]["attributes"]["volume_level"] = 0.4
+    house.dead = {SP}
+
+    def gone():  # from now on another play would work, loudly, in the Loft
+        house.dead = set(); house.loud = {RX: 0.9}; house.fail = {"select_source"}
+    r = house.run("move the music to the loft", caller=after(house, "media_play", gone))
+    assert not r["ok"] and r["spoken"] == "Spotify wouldn't start in the loft. The music has stopped."
+    assert house.did("media_play", "select_source") == [(SP, "select_source"), (SP, "media_play")]  # the move itself, nothing after it
+    assert house.s[RX]["attributes"]["volume_level"] == 0.4 and house.s[SP]["state"] == "paused"
+
+
+@pytest.mark.parametrize("state,source", [("paused", "Pixel"), ("paused", None), ("idle", None), ("playing", FEED)])
+def test_a_pause_during_the_move_stays_a_pause(house, state, source):
+    """By voice or in the app; it looks like a failure, so nothing is started."""
+    spotify(house, "playing", "Pixel"); house.dead = {DOWN}
+    r = house.run("move the music to downstairs", caller=after(house, "play_media", lambda: spotify(house, state, source)))
+    assert not r["ok"] and r["spoken"].endswith("shortly. The music has stopped.")
+    assert house.did("media_play", "select_source") == [] and house.s[SP]["state"] == state
+
+
+def test_another_place_picked_in_the_app_keeps_the_music(house):
+    spotify(house, "playing", "Pixel"); house.dead = {DOWN}
+    r = house.run("move the music to downstairs", caller=after(house, "play_media", lambda: spotify(house, "playing", "Kitchen")))
+    assert not r["ok"] and r["spoken"].endswith("Spotify is playing somewhere else now.")
+    assert house.did("media_play", "select_source", "media_pause") == [] and house.s[SP]["attributes"]["source"] == "Kitchen"
+    house.calls.clear(); spotify(house, "playing", "Pixel"); house.dead = {SP}  # the same on the way through Spotify
+    r = house.run("move the music to the loft", caller=after(house, "media_play", lambda: spotify(house, "playing", "Kitchen")))
+    assert not r["ok"] and r["spoken"].endswith("Spotify is playing somewhere else now.")
+    assert house.did("media_play") == [(SP, "media_play")] and house.s[SP]["attributes"]["source"] == "Kitchen" and house.s[SP]["state"] == "playing"
+
+
+@pytest.mark.parametrize("fail,says", [("select_source", "Couldn't reach Spotify. The music has stopped."), (None, "Spotify didn't switch to the loft. The music has stopped.")])
+def test_a_switch_that_fails_starts_nothing(house, fail, says):
+    spotify(house, "playing", "Pixel"); house.fail = {fail}
+    r = house.run("move the music to the loft", caller=after(house, "select_source", lambda: spotify(house, "paused", "Pixel")))
+    assert r["spoken"] == says and house.did("media_play") == []
+
+
+def test_nothing_is_claimed_that_cannot_be_seen(house):
+    spotify(house, "playing", "Pixel"); house.dead = {DOWN}
+    r = house.run("move the music to downstairs", caller=after(house, "play_media", lambda: spotify(house, "unavailable", None)))
+    assert r["spoken"].endswith("try again shortly.")
+    spotify(house, "paused", "Pixel")  # nothing was playing before: nothing has stopped
     assert "stopped" not in house.run("move the music to downstairs")["spoken"]
 
 
-@pytest.mark.parametrize("dead,says", [({DOWN}, "It's playing where it was again."), ({DOWN, LOFT}, "The music has stopped.")])
-def test_a_queue_that_does_not_arrive_goes_back(house, dead, says):
-    house.s[LOFT]["state"] = "playing"; house.s[SP]["state"] = "playing"; house.s[SP]["attributes"]["source"] = FEED; house.dead = dead
-    house.s[RX]["attributes"]["volume_level"] = 0.5; inner = house.call
+@pytest.mark.parametrize("state,says", [("idle", " The music has stopped."), ("paused", " The music has stopped."), ("playing", " It's still playing where it was.")])
+def test_a_queue_that_does_not_arrive(house, state, says):
+    house.s[LOFT]["state"] = "playing"; spotify(house, "playing", FEED); house.dead = {DOWN}; house.loud = {RX: 0.9}
+    house.s[RX]["attributes"]["volume_level"] = 0.4
 
-    def call(domain, svc, data, target):
-        r = inner(domain, svc, data, target)
-        if svc == "transfer_queue":
-            house.s[LOFT]["state"] = "idle"
-        if svc == "media_play":
-            house.s[RX]["attributes"]["volume_level"] = 0.8
-        return r
-    r = house.run("move the music to downstairs", caller=call)
-    assert not r["ok"] and r["spoken"].endswith(says) and house.did("media_play") == [(LOFT, "media_play")] and house.s[RX]["attributes"]["volume_level"] == 0.5
-
-
-def test_a_queue_still_playing_is_left_alone(house):
-    house.s[LOFT]["state"] = "playing"; house.s[SP]["state"] = "playing"; house.s[SP]["attributes"]["source"] = FEED; house.fail = {"transfer_queue"}
-    assert house.run("move the music to downstairs")["spoken"].endswith("It's still playing where it was.") and house.did("media_play") == []
+    def then():
+        house.s[LOFT]["state"] = state
+        house.s[RX]["attributes"]["volume_level"] = 0.4
+    r = house.run("move the music to downstairs", caller=after(house, "transfer_queue", then))
+    assert not r["ok"] and r["spoken"].endswith(says) and house.did("media_play") == [] and house.s[RX]["attributes"]["volume_level"] == 0.4
 
 
 # --- a house speaker before it has the shared agent
@@ -398,14 +428,41 @@ def test_play_music_fetches_spotify_but_resume_goes_on_where_it_was(house, loft_
     assert "loft" in loft_speaker("Play some music.").lower() and house.did("select_source") and house.s[RX]["attributes"]["volume_level"] == 0.4
 
 
-def test_the_agents_tool_waits_long_enough(monkeypatch):
+@pytest.fixture
+def tool(monkeypatch, tmp_path):
     import importlib.machinery
     import importlib.util
     from pathlib import Path
-    p = str(Path(__file__).parent.parent / "mcp" / "omi-speak-mcp")
-    ld = importlib.machinery.SourceFileLoader("omi_speak_mcp_t", p)
+    ld = importlib.machinery.SourceFileLoader("omi_speak_mcp_t", str(Path(__file__).parent.parent / "mcp" / "omi-speak-mcp"))
     m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m)
+    (tmp_path / "token").write_text("t"); monkeypatch.setattr(m, "TOKEN_FILE", str(tmp_path / "token"))
+    return m
+
+
+def test_a_move_that_takes_long_is_still_running_not_failed(tool, monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    asked, go_on = [], threading.Event()
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def do_POST(self):
+            asked.append(self.rfile.read(int(self.headers["content-length"])))
+            go_on.wait(5)
+    s = HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=s.serve_forever, daemon=True).start()
+    assert tool.MOVE_WAIT_S == 50  # under the gateway's 60 s, and under 130 s
+    monkeypatch.setattr(tool, "BASE", f"http://127.0.0.1:{s.server_address[1]}"); monkeypatch.setattr(tool, "MOVE_WAIT_S", 0.3)
+    text, error = tool.ha_tool("music_move", {"target": "downstairs"})
+    go_on.set(); s.shutdown()
+    assert text.startswith("STILL RUNNING") and "don't start it again" in text and not error and len(asked) == 1
+
+
+def test_other_ends_of_a_move_are_told_as_they_are(tool, monkeypatch):
+    import urllib.error
+    monkeypatch.setattr(tool, "BASE", "http://127.0.0.1:9")
+    with pytest.raises(urllib.error.URLError):  # never reached: a failure, not a running move
+        tool.ha_tool("music_move", {"target": "downstairs"})
     seen = []
-    monkeypatch.setattr(m, "_ingest", lambda *a, timeout=15: seen.append(timeout) or {"ok": True})
-    m.ha_tool("music_move", {"target": "downstairs"})
-    assert seen == [120]
+    monkeypatch.setattr(tool, "_ingest", lambda *a, timeout=15: seen.append(timeout) or {"ok": False, "error": "x"})
+    assert tool.ha_tool("music_move", {"target": "downstairs"})[1] is True and seen == [50]
