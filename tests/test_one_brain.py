@@ -39,6 +39,11 @@ def test_silent_mode_and_test_turns(monkeypatch):
     assert "SILENT MODE" in b.prompt("x", "", PE) and "omi-phone" not in b.prompt("x", "", "omi-phone")
 
 
+def refuse(*a):
+    import urllib.error
+    raise urllib.error.HTTPError("http://ha", 500, "busy", None, None)
+
+
 def test_a_late_result_goes_to_telegram_when_the_speaker_cannot_announce(srv, env):  # noqa: F811
     code, r = post(f"{srv}/v1/speak?device=voice-pe-t1a2b3c4d", {"text": "Jellyfin is back up."})
     assert code == 200 and r["late"] == "telegram" and env == ["🎙️ (living room speaker) Jellyfin is back up."]
@@ -48,13 +53,13 @@ def test_a_late_result_is_announced_once_and_not_over_a_new_question(srv, env, m
     monkeypatch.setenv("OMI_PRIVATE_DEVICES", "omi-phone,voice-pe")
     calls = []
     monkeypatch.setenv("OMI_ROOM_SATELLITE", "assist_satellite.x")
-    monkeypatch.setattr(haact, "_default_call", lambda *a: calls.append(a) or {"ok": True})
+    monkeypatch.setattr("omi_pipeline.musicmove._slow_call", lambda *a: calls.append(a) or {})
     assert post(f"{srv}/v1/speak?device={PE}", {"text": "Done."})[1]["late"] == "speaker"
     assert calls == [("assist_satellite", "announce", {"message": "Done."}, {"entity_id": "assist_satellite.x"})] and env == []
     room._turns[PE] = {"id": "ffffffff", "device": PE, "at": 0, "open": True, "lines": []}
     assert room.late(PE, "Old.") == "telegram" and len(calls) == 1
     room._turns.clear()
-    monkeypatch.setattr(haact, "_default_call", lambda *a: {"ok": False})
+    monkeypatch.setattr("omi_pipeline.musicmove._slow_call", refuse)
     assert room.late(PE, "Failed.") == "telegram"
 
 
@@ -66,7 +71,7 @@ def test_undelivered_is_said_so(srv, monkeypatch):  # noqa: F811
 
 def test_test_speaker_never_announces_or_messages(srv, env, monkeypatch):  # noqa: F811
     monkeypatch.setenv("OMI_ROOM_SATELLITE", "assist_satellite.x")
-    monkeypatch.setattr(haact, "_default_call", lambda *a: pytest.fail("announced"))
+    monkeypatch.setattr("omi_pipeline.musicmove._slow_call", lambda *a: pytest.fail("announced"))
     assert post(f"{srv}/v1/speak?device=voice-pe-test", {"text": "x"})[1]["dropped"] == "late"
     assert post(f"{srv}/v1/tell?device=voice-pe-test", {"text": "x"})[1] == {"ok": True, "sent": False, "test": True}
     assert env == []

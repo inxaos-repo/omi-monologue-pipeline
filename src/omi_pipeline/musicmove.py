@@ -230,13 +230,15 @@ _watch_lock = threading.Lock()  # held for each look, so an ended watch does not
 _watching: tuple[threading.Event, _Levels] | None = None
 _heard = [0, ""]  # how many spoken music commands came so far, and the last one
 _newest = 0  # the count at which the newest move began
+_ended_by: dict[int, str] = {}  # count -> the command, for those that end a move: pause, stop, another move
 
 
 _moving: list[_Levels] = []  # moves under way
 
 
 def new_level(entity: str, level) -> None:
-    """A volume he asked for while a move runs: from then on that is the level the move keeps to, else it would undo it."""
+    """A volume he asked for while a move runs. For the receiver itself it becomes the level the move keeps to, at most RAISE higher than
+    before, else the move would undo it. Spotify's own level can only lower that: it may be the phone's, at 90 %."""
     try:
         level = float(level)
     except (TypeError, ValueError):
@@ -244,10 +246,11 @@ def new_level(entity: str, level) -> None:
     from . import duck
     for lv in list(_moving):
         for e in lv.before:
+            was = lv.before[e]
             if e in (entity, duck.volume_of(entity)):
-                lv.before[e] = level
-            elif entity == SPOTIFY and lv.usual is not None:
-                lv.before[e] = level + 0.02  # Spotify and the receiver it plays on differ a little
+                lv.before[e] = level if was is None else min(level, was + RAISE)
+            elif entity == SPOTIFY and lv.usual is not None and was is not None:
+                lv.before[e] = min(was, level + 0.02)  # Spotify and the receiver it plays on differ a little
 
 
 def _watch(levels: _Levels) -> None:
@@ -296,6 +299,15 @@ def heard(service: str) -> None:
     elif service not in ("mute", "unmute", "volume_mute"):
         with _lock:
             _heard[:] = [_heard[0] + 1, service]
+            _note_end(service)
+
+
+def _note_end(service: str) -> None:
+    kind = service.removeprefix("media_")
+    if kind in ("pause", "stop", "move"):
+        _ended_by[_heard[0]] = kind
+        for k in sorted(_ended_by)[:-20]:
+            del _ended_by[k]
 
 
 def execute(cmd: dict, *, device=None, turn_id=None, transcript=None, caller=None, get_state=None, states=None,
@@ -311,6 +323,7 @@ def execute(cmd: dict, *, device=None, turn_id=None, transcript=None, caller=Non
     try:
         with _lock:  # an earlier move that has not started yet gives way
             _heard[:] = [_heard[0] + 1, "move"]
+            _note_end("move")
             n = _newest = _heard[0]
         end_watch()
         return {"handled": True, **_move(cmd, device, turn_id, transcript, caller, get_state or _default_get_state, states, sleep, waits, n, box)}
@@ -383,12 +396,21 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         if entity != SPOTIFY or _attr(now, "source") == source:
             return " It's still playing where it was."
         return "" if _base(_attr(now, "source")) == _base(cmd["source"]) else " Spotify is playing somewhere else now."
+    def ended() -> str | None:
+        """He paused, stopped or moved it somewhere else since this move began."""
+        return next((v for k, v in sorted(_ended_by.items(), reverse=True) if k > n), None)
+
+    def given_up() -> dict | None:
+        """It does not play there, and that is what he asked for: no failure, and nothing to tell him."""
+        why = {"pause": "You said pause", "stop": "You said stop", "move": "You asked for another place"}.get(ended() or "")
+        return {"ok": False, "stopped": True, "known": True, "error": f"ended by {ended()}", "spoken": f"{why}, so I left it at that."} if why else None
+
     def overtaken() -> dict | None:
         """A music command came in since this move began: don't start it any more."""
         if _heard[0] == n:
             return None
         why = {"pause": "You said pause", "stop": "You said stop"}.get(_heard[1].removeprefix("media_"), "Another music command came in")
-        return {"ok": False, "stopped": True, "known": why != "Another music command came in", "error": f"stopped: {_heard[1]} came in", "spoken": f"{why}, so I didn't start it {where}."}
+        return {"ok": False, "stopped": True, "known": bool(ended()), "error": f"stopped: {_heard[1]} came in", "spoken": f"{why}, so I didn't start it {where}."}
     was_playing = s.get("state") == "playing" and not media.is_feed(s)
     spotify_left = lambda: left(SPOTIFY, _attr(s, "source")) if was_playing else ""  # noqa: E731
     refused = {"ok": False, "gated": True, "error": "approval needed", "spoken": (  # noqa: E731
@@ -411,6 +433,8 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         if r.get("gated"):
             return refused
         if not r.get("ok") or not plays(ma["entity_id"], tries=20):
+            if gone := given_up():
+                return gone
             return {"ok": False, "error": r.get("error") or "target not playing", "spoken": f"Music Assistant couldn't move it {_to(cmd['name'])}.{left(src_id)}"}
         levels.settle()
         return {**done, "service": "music_assistant.transfer_queue", "entities": [ma["entity_id"]]}
@@ -439,6 +463,8 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
             return gone
         r = start("media_play", SPOTIFY)
         if not plays(SPOTIFY, lambda x: _attr(x, "source") == src):
+            if gone := given_up():
+                return gone
             return {"ok": False, "spoken": f"Spotify wouldn't start {where}." + (spotify_left() or " Say play, or start it in the app."),
                     "error": r.get("error") or "not playing after play"}
         for _ in range(int(waits[2] * 2) if cmd.get("volume") else 0):  # Spotify's own volume can come late
@@ -472,7 +498,12 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
             break
         err = r.get("error")  # the playlist may no longer hold this song: then the song alone
     if not r.get("ok") or not plays(ma["entity_id"], lambda x: not title or _attr(x, "media_title") == title, tries=20):
+        gone = given_up()
+        if gone and ended() != "move":
+            return gone  # paused there: "resume" goes on with it
         c("media_stop", ma["entity_id"])  # it must not start by itself later
+        if gone:
+            return gone
         f = failed(err or "target not playing")
         return {**f, "spoken": f["spoken"] + spotify_left()}
     levels.settle()
@@ -483,6 +514,8 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     if pos >= 15:
         sought = c("media_seek", ma["entity_id"], {"seek_position": round(pos, 1)}).get("ok") and plays(ma["entity_id"])
         if not sought and _state(get_state, ma["entity_id"]).get("state") != "playing":
+            if gone := given_up():
+                return gone
             c("media_stop", ma["entity_id"])
             f = failed("stopped after seek")
             return {**f, "spoken": f["spoken"] + spotify_left()}

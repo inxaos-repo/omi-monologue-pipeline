@@ -421,7 +421,9 @@ def handle(device: str, wake: dict, be=None) -> dict:
         return rec
     finally:
         try:
-            if rec is None or not turns.awaits_voice(device) and (rec.get("kind") != "delegated" or not mode.speech_allowed()):
+            if room.is_acknowledged(device):
+                pass  # the speaker was free long ago: a dip now belongs to his next question, and ends with that
+            elif rec is None or not turns.awaits_voice(device) and (rec.get("kind") != "delegated" or not mode.speech_allowed()):
                 from . import duck
                 duck.on_turn_end(device)
         except Exception as e:  # noqa: BLE001
@@ -476,8 +478,8 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         turns.mark(device, "dispatch")
         r = _act_and_say(lambda: musicmove.execute(mm, device=device, turn_id=tid, transcript=q),
                          f"Moving the music to {mm.get('name') or 'there'}.", device, "voice-music-move", kind="music_move")
-        tg = _tg(device, f"🎵 {q} -> {r.get('source') or mm['source']}: "
-                                      f"{'ok' if r['ok'] else r.get('error')}", done=r['ok'])
+        tg = False if r.get("after") or r.get("known") else _tg(  # he was told already, or ended it himself
+            device, f"🎵 {q} -> {r.get('source') or mm['source']}: {'ok' if r['ok'] else r.get('error')}", done=r['ok'])
         rec.update(kind="music_move", music_cmd=mm, ok=r["ok"], error=r.get("error"), spoken=r["spoken"], service=r.get("service"), after=r.get("after"),
                    telegram=tg, answer_latency_s=round(time.time() - t0, 2))
         _stats["music_move"] = _stats.get("music_move", 0) + 1

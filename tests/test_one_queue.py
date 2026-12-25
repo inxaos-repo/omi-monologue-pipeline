@@ -14,6 +14,8 @@ SP, RX, LOFT, DOWN = musicmove.SPOTIFY, musicmove.LOFT_RX, "media_player.loft_ma
 M = ["media_player.max_ma", "media_player.living_ma", "media_player.hall_ma"]
 Q = "929b4f98-be85-462e-ae1a-137a8c26a4fc"
 SAT = "assist_satellite.loft"
+TV = "media_player.media_room_tv_ma"
+REAL_TG = responder._tg
 ONKYO = "Onkyo TX-NR686 ED2853"
 
 
@@ -34,6 +36,9 @@ class Trace(House):
             RX: {"state": "on", "attributes": {"source": "NETWORK", "volume_level": 0.375}}, LOFT: ma("idle", "up0009", "Loft Receiver (Music Assistant)", 0.37),
             DOWN: ma("playing", Q, "The Downstairs", 0.72, "group", M, **song), **{e: ma("playing", Q, e, 0.7, **song) for e in M},
             "media_player.max_cast": cast("Max"), "media_player.group_cast": cast("The Downstairs"), "media_player.tv": {"state": "off", "attributes": {}},
+            # known to Music Assistant, but playing by itself: no queue (recorded at 20:08:28)
+            TV: {"state": "playing", "attributes": {"app_id": "spotify", "source": "Spotify", "mass_player_type": "player", "active_queue": None, "group_members": [], "friendly_name": "Media Room TV",
+                                                    "media_title": "I Found You", "media_content_id": "spotify:track:3XqKG7rNKxQWmtRiQsOcsI"}},
             SP: {"state": "playing", "attributes": {"source": FEED, "source_list": [*LIST], "volume_level": 1.0, "media_title": "I Found You", "media_content_id": "spotify:track:3XqKG7rNKxQWmtRiQsOcsI"}},
             SAT: {"state": "processing", "attributes": {}}}
         self.moves = True
@@ -48,7 +53,12 @@ class Trace(House):
             self.calls.append((e, svc, data)); return {"ok": True}
         r = super().call(domain, svc, data, target)
         if svc == "transfer_queue" and self.moves:
-            self.group("idle"); self.s[e]["attributes"].update(active_queue="up0009", media_title="I Found You", media_position=27)
+            src = data["source_player"]
+            if src == DOWN:
+                self.group("idle")
+            else:
+                self.s[src]["state"] = "idle"
+            self.s[e]["attributes"].update(active_queue="up0009", media_title="I Found You", media_position=27)
         if e == DOWN and svc in ("media_pause", "media_play"):
             self.group("paused" if svc == "media_pause" else "playing")
         return r
@@ -136,7 +146,7 @@ def test_two_queues_are_not_guessed(house):
 def test_quick_commands_go_to_the_group(house, dev):
     run = lambda c, **k: media.execute({"cmd": c, **k}, device=dev, room_player=LOFT if dev == "pinevoice" else None)  # noqa: E731
     assert run("next")["entity"] == run("previous")["entity"] == run("volume_down")["entity"] == run("pause")["entity"] == DOWN
-    house.s[SP]["state"] = "paused"
+    house.s[SP]["state"] = "paused"; house.s[TV]["state"] = "idle"  # with the TV on, "play" is for the TV
     assert run("play")["entity"] == DOWN
     run("pause"); house.group("off"); house.s[SP]["state"] = "idle"  # Music Assistant stopped the group after a while
     assert run("play")["entity"] == DOWN and SP not in {c[0] for c in house.calls}
@@ -276,3 +286,174 @@ def test_the_watch_still_runs_after_the_quick_answer(slow, monkeypatch):
     slow.say(); slow.finish(); slow.s[RX]["attributes"]["volume_level"] = 0.9
     assert until(lambda: slow.s[RX]["attributes"]["volume_level"] == 0.375)
     musicmove.end_watch()
+
+
+# --- review of bf08835
+@pytest.mark.parametrize("q,first", [("volume_set", 0.9), ("volume_down", None)])
+def test_spotifys_level_does_not_lift_the_receivers_limit(house, q, first):
+    """Spotify on the phone at 100 %, receiver at 37.5: "turn it down" made Spotify's 90 % the receiver's limit, and it went to 71."""
+    house.group("idle"); house.s[TV]["state"] = "idle"; house.s[SP]["attributes"].update(source="Pixel", volume_level=1.0); house.loud = {RX: 0.9}; at = []
+
+    def sleep(s):
+        if house.did("select_source") and not at:
+            at.append(1); musicmove.new_level(SP, first or 0.9)
+    real = house.call
+
+    def call(domain, svc, data, target):
+        r = real(domain, svc, data, target)
+        if svc == "select_source":
+            sleep(0)
+        return r
+    r = musicmove.execute(go("Move my music to the loft."), device="pinevoice", get_state=house.get, sleep=sleep, caller=call)
+    assert r["ok"] and at and house.s[RX]["attributes"]["volume_level"] == 0.375
+
+
+@pytest.mark.parametrize("entity,level,was,limit", [(SP, 0.9, 0.375, 0.375), (SP, 0.2, 0.375, 0.22), (RX, 0.45, 0.375, 0.45), (RX, 1.0, 0.375, 0.475), (LOFT, 1.0, 0.375, 0.475), (RX, 0.2, 0.375, 0.2), (SP, 0.9, None, None), ("media_player.tv", 0.1, 0.375, 0.375), (RX, "x", 0.375, 0.375)])
+def test_what_a_spoken_level_does_to_the_limit(house, entity, level, was, limit):
+    lv = musicmove._Levels([RX], 0.7125, house.get, lambda *a: None); lv.before[RX] = was; musicmove._moving.append(lv)
+    musicmove.new_level(entity, level)
+    assert lv.before[RX] == (pytest.approx(limit) if limit is not None else None)
+
+
+@pytest.mark.parametrize("app,src", [("spotify", "Spotify"), ("youtube", "YouTube"), (None, None)])
+def test_a_tv_that_plays_by_itself_is_no_queue(house, app, src):
+    house.s[TV]["attributes"].update(app_id=app, source=src)
+    assert [p["entity_id"] for p in media.ma_queues(house.all(), "playing")] == [DOWN] and media.several(house.all()) is None
+    assert media.execute({"cmd": "next"}, device="omi-phone")["entity"] == DOWN
+    house.calls.clear(); assert house.run()["ok"] and house.moved() == [(LOFT, "transfer_queue", {"source_player": DOWN, "auto_play": True})]
+
+
+def test_a_tv_alone_is_not_handed_over(house):
+    house.group("idle"); house.s[SP]["state"] = "idle"; house.s[SP]["attributes"]["source"] = None
+    house.run()
+    assert "transfer_queue" not in [c[1] for c in house.calls]
+
+
+def test_a_failure_is_reported_once(slow, monkeypatch):
+    monkeypatch.setattr(responder, "_tg", REAL_TG); slow.fail = {"transfer_queue"}; slow.moves = False
+    slow.say(); slow.finish()
+    assert len(slow.spoken()) == 1 and slow.tg == []
+
+
+def test_a_failure_that_cannot_be_said_is_one_telegram_message(slow, monkeypatch):
+    monkeypatch.setattr(responder, "_tg", REAL_TG); monkeypatch.setenv("OMI_AFTER_WAIT_S", "0.3"); slow.fail = {"transfer_queue"}; slow.moves = False
+    slow.say(); slow.finish("listening")
+    assert slow.spoken() == [] and len(slow.tg) == 1 and "HTTP" not in slow.tg[0]
+
+
+def test_a_failure_on_the_phone_still_has_its_record(house, monkeypatch):
+    monkeypatch.setattr(responder, "_tg", REAL_TG); monkeypatch.setattr(responder, "_say", lambda *a: None); house.fail = {"transfer_queue"}; house.moves = False
+    responder.handle("omi-phone", {"question": "Move my music to the loft.", "chunk": None, "detected_at": time.time(), "context": "", "endpoint_reason": "eou"}, None)
+    assert len(house.tg) == 1
+
+
+PATIO = "media_player.patio_ma"
+
+
+@pytest.mark.parametrize("way", ["queue", "carried", "spotify"])
+@pytest.mark.parametrize("what", ["pause", "stop", "agent pause", "move"])
+def test_what_he_did_during_the_move_is_not_a_failure(house, monkeypatch, what, way):
+    """Through the room, with the real Telegram line: he paused it, stopped it or sent it elsewhere just after it was handed over."""
+    monkeypatch.setattr(responder, "_tg", REAL_TG); monkeypatch.setenv("OMI_ACTION_SPEAK_WAIT_S", "0.02")
+    house.s[PATIO] = ma("idle", "q9", "Patio", 0.5); house.s[TV]["state"] = "idle"; began, done = {"queue": "transfer_queue", "carried": "play_media", "spotify": "media_play"}[way], []
+    if way != "queue":
+        house.group("idle"); house.s[SP]["attributes"]["source"] = "Pixel"; monkeypatch.setattr(musicmove, "playlist_uri", lambda n: None)
+    if way == "carried":
+        house.s[SP]["attributes"]["source_list"] = ["Pixel"]
+    second, real = [], musicmove.execute
+
+    def sleep(s):
+        time.sleep(0.005)
+        if not house.did(began) or done:
+            return
+        done.append(1)
+        if what == "move":
+            second.append(real(go("Move my music to the patio."), device="omi-phone", get_state=house.get, sleep=lambda s: None))
+        elif what == "agent pause":
+            haact.call("media_player", "media_pause", {}, entities=[SP if way == "spotify" else LOFT], device="omi-phone")
+        else:
+            media.execute({"cmd": what}, device="omi-phone")
+        for e in (SP, LOFT):
+            house.s[e]["state"] = "paused"
+    got = []
+
+    def execute(c, **k):
+        got.append(real(c, **{**k, "sleep": sleep})); return got[-1]
+    monkeypatch.setattr(responder.musicmove, "execute", execute)
+    house.s[SAT]["state"] = "idle"
+    room.run("pinevoice", "Move my music to the loft.")
+    assert until(lambda: got and not [t for t in threading.enumerate() if t.name.startswith("room-pine")], 5)
+    assert done and got[0]["known"] and not got[0]["ok"] and [c for c in house.calls if c[1] == "announce"] == []
+    assert house.tg == [] and (what != "move" or second)
+
+
+def test_a_skip_during_the_move_does_not_hide_a_failure(house):
+    house.dead = {LOFT}
+    r = musicmove.execute(go("Move my music to the loft."), device="pinevoice", get_state=house.get, sleep=lambda s: musicmove.heard("media_next_track"))
+    assert not r["ok"] and not r.get("known") and "couldn't move it" in r["spoken"]
+
+
+@pytest.fixture
+def ha_http(monkeypatch, env):  # noqa: F811
+    """A Home Assistant that answers an announcement when it has been said."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from omi_pipeline import hawire
+    box = type("B", (), {"asked": [], "takes": 0.0, "code": 200, "tg": env})()
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def do_POST(self):
+            box.asked.append(self.rfile.read(int(self.headers["content-length"]))); time.sleep(box.takes)
+            try:
+                self.send_response(box.code); self.send_header("content-length", "2"); self.end_headers(); self.wfile.write(b"[]")
+            except OSError:
+                pass
+    s = ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=s.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OMI_HASS_URL", f"http://127.0.0.1:{s.server_address[1]}"); monkeypatch.setenv("OMI_HASS_TOKEN", "t"); monkeypatch.setenv("OMI_PRIVATE_DEVICES", "voice-pe"); monkeypatch.setenv("OMI_ROOM_SATELLITE", "assist_satellite.x")
+    monkeypatch.setattr("omi_pipeline.mode.speech_allowed", lambda: True); monkeypatch.setattr("omi_pipeline.outreach.quiet_hours", lambda now=None: False); room.reset()
+
+    def down(*a):
+        raise hawire.WSError("no socket")
+    monkeypatch.setattr(haact, "_ws_call", down)
+    yield box
+    s.shutdown()
+
+
+def test_a_long_announcement_is_said_once_and_not_sent_too(ha_http):
+    ha_http.takes = 8.5  # longer than the 5 s and 8 s of an ordinary call
+    how = room.late("voice-pe", "A long message.", *([30] if room.late.__defaults__ else []))
+    assert how == "speaker"
+    assert len(ha_http.asked) == 1 and ha_http.tg == []
+
+
+def test_no_answer_at_all_is_unknown_and_not_both(ha_http, monkeypatch):
+    monkeypatch.setenv("OMI_MOVE_CALL_S", "0.4"); ha_http.takes = 1.0
+    assert room.late("voice-pe", "Done.") == "unknown" and len(ha_http.asked) == 1 and ha_http.tg == []
+
+
+def test_a_refusal_goes_to_telegram_once(ha_http):
+    ha_http.code = 500
+    assert room.late("voice-pe", "Done.") == "telegram" and len(ha_http.asked) == 1 and len(ha_http.tg) == 1
+
+
+@pytest.mark.parametrize("code,sent", [(200, 0), (500, 1)])
+def test_a_caller_is_not_kept_waiting(ha_http, code, sent):
+    ha_http.takes, ha_http.code = 0.6, code
+    t = time.monotonic()
+    assert room.late("voice-pe", "Done.", wait=0.1) == "speaking" and time.monotonic() - t < 0.5
+    assert until(lambda: not [t for t in threading.enumerate() if t.name == "room-late"]) and len(ha_http.asked) == 1 and len(ha_http.tg) == sent
+
+
+def test_the_old_move_does_not_end_the_dip_of_a_new_question(slow, monkeypatch):
+    monkeypatch.setattr(musicmove, "execute", lambda c, **k: slow.go_on.wait(5) and {"ok": True, "spoken": "x", "source": "s"}); ended = []
+    monkeypatch.setattr(duck, "on_turn_end", lambda d: ended.append(d))
+    slow.say(); ended.clear()  # its own end is over; now he says the wake word again and the music is down
+    slow.finish()
+    assert ended == []
+
+
+def test_a_turn_that_was_not_acknowledged_still_ends_its_dip(house, monkeypatch):
+    ended = []; monkeypatch.setattr(duck, "on_turn_end", lambda d: ended.append(d))
+    room.run("pinevoice", "Pause my music.")
+    assert until(lambda: ended)

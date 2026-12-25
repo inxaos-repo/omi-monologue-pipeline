@@ -157,8 +157,8 @@ def is_feed(state: dict | None) -> bool:
 
 
 def _ma(p: dict) -> bool:
-    a = p.get("attributes") or {}
-    return a.get("app_id") == "music_assistant" or bool(a.get("mass_player_type"))
+    """Does Music Assistant play here? Its entity alone doesn't say so: a TV it knows can play Spotify or YouTube by itself."""
+    return (p.get("attributes") or {}).get("app_id") == "music_assistant"
 
 
 def ma_queues(states: list[dict], *want: str) -> list[dict]:

@@ -72,7 +72,7 @@ def test_prompt_session_and_music_of_each(monkeypatch):
 
 def test_late_answer_on_the_speaker_that_asked(monkeypatch, env):  # noqa: F811
     said = []
-    monkeypatch.setattr(haact, "_default_call", lambda *a: said.append(a[3]["entity_id"]) or {"ok": True})
+    monkeypatch.setattr("omi_pipeline.musicmove._slow_call", lambda *a: said.append(a[3]["entity_id"]) or {})
     room._turns[PE] = {"id": "f" * 8, "device": PE, "at": 0, "open": True, "lines": []}  # the other room is talking
     assert room.late(LOFT + "-t1a2b3c4d", "Done.") == "speaker" and said == [S_LOFT]
     assert room.late(PE, "Done.") == "telegram" and "living room speaker" in env[-1]
