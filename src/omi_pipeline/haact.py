@@ -566,6 +566,10 @@ def search(q: str, domain: str | None = None, limit: int = 15) -> list[dict]:
         if st in ("unavailable", "unknown") or st is None:
             score -= 200
         r = {"entity_id": eid, "name": name, "state": st}
+        if eid.startswith("media_player."):
+            from . import duck
+            if (v := duck.real_level(s)) is not None:
+                r["volume_level"] = v  # else the agent has no way to know it, and goes up blindly
         if s.get("_aliases"):
             r["aliases"] = s["_aliases"]
         if s.get("_area"):
