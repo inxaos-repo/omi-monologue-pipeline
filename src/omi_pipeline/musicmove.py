@@ -138,7 +138,7 @@ def _base(name) -> str:
 
 
 def _at(name: str) -> str:
-    return name if name in ("downstairs", "upstairs") else f"in {name}"
+    return name if name in ("downstairs", "upstairs") else f"{'on' if name == 'the patio' else 'in'} {name}"
 
 
 def _to(name: str) -> str:
@@ -147,6 +147,30 @@ def _to(name: str) -> str:
 
 def _attr(s: dict | None, k: str):
     return ((s or {}).get("attributes") or {}).get(k)
+
+
+def clean_name(s: dict) -> str:
+    """The same as he would say it: "Media Room Receiver"."""
+    n = re.sub(r"\s*\(music assistant\)$", "", " ".join(str(_attr(s, "friendly_name") or "").split()), flags=re.I)
+    return re.sub(r"^(.+) \1$", r"\1", n, flags=re.I)
+
+
+SETTLE_S = 10
+_moved: dict = {}  # the last move that worked: where to, and when
+
+
+def after_move(states: list[dict]) -> list[dict]:
+    """Just after a move the old place can still say "playing" for some seconds, and "pause" was asked back: "2 places". While the new place
+    plays, the old one counts as stopped."""
+    from . import media
+    if not _moved or time.time() - _moved["t"] > SETTLE_S:
+        return states
+    to = _moved["to"]
+    if not any(s.get("entity_id") == to and s.get("state") == "playing" for s in states):
+        return states
+    q = next((_attr(s, "active_queue") for s in states if s.get("entity_id") == to), None)
+    old = lambda s: s.get("entity_id") != to and s.get("state") == "playing" and s.get("entity_id") in _moved["old"] and not (q and _attr(s, "active_queue") == q)  # noqa: E731
+    return [{**s, "state": "idle"} if old(s) and (s["entity_id"] == SPOTIFY or media._ma(s)) else s for s in states]
 
 
 def _ma_name(s: dict) -> str:
@@ -221,6 +245,10 @@ class _Levels:
         if cmd.get("volume"):
             return cls([cmd["volume"][0]], cmd["volume"][1], get, call)
         return cls((list(_attr(ma, "group_members") or []) or [ma["entity_id"]]) if ma else [], None, get, call)
+
+    def unknown(self) -> bool:
+        """Nothing holds the loudness of a speaker here: it shows no level (it is off) and has no usual one. One that is gone can't play."""
+        return self.usual is None and any(v is None and _state(self.get, e).get("state") != "unavailable" for e, v in self.before.items())
 
     def _level(self, e: str) -> float | None:
         from . import duck
@@ -347,7 +375,10 @@ def execute(cmd: dict, *, device=None, turn_id=None, transcript=None, caller=Non
             _note_end("move")
             n = _newest = _heard[0]
         end_watch()
-        return {"handled": True, **_move(cmd, device, turn_id, transcript, caller, get_state or _default_get_state, states, sleep, waits, n, box)}
+        r = _move(cmd, device, turn_id, transcript, caller, get_state or _default_get_state, states, sleep, waits, n, box)
+        if r.get("ok") and r.get("entities") and n == _newest:
+            _moved.update(to=r["entities"][0], old=box.get("old") or (), t=time.time())
+        return {"handled": True, **r}
     except Exception as e:
         return {"handled": True, "ok": False, "spoken": "Couldn't move the music.",
                 "error": f"{type(e).__name__}: {e}"[:200]}
@@ -398,9 +429,10 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     duck.release_for_volume(device)  # the old room back to its level first; the new one has its own
     s = _state(get_state, SPOTIFY)
     try:
-        st = (states or haact.states)(max_age=0) or []
+        st = after_move((states or haact.states)(max_age=0) or [])
     except Exception:  # noqa: BLE001 - then only the Spotify way is open
         st = []
+    box["old"] = {x["entity_id"] for x in st if x.get("state") == "playing" and str(x.get("entity_id")).startswith("media_player.")}
     ma, where = _ma_player(st, cmd), _at(cmd["name"])
     levels = _Levels.of(cmd, ma, get_state, c)
     box["moving"] = levels
@@ -437,6 +469,8 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     refused = {"ok": False, "gated": True, "error": "approval needed", "spoken": (  # noqa: E731
         f"Playing {where} goes through Music Assistant, and from this speaker that needs your OK first. I didn't move it. Your phone can do it.")}
     done = {"ok": True, "spoken": f"Music moved to {cmd['name']}." if cmd["name"] != "downstairs" else "Music moved downstairs.", "source": cmd["source"]}
+    too_open = {"ok": False, "error": "level unknown", "spoken": (  # noqa: E731
+        f"I can't see how loud {cmd['name']} is set while it's off, so it could start very loud. I left the music alone. Turn it on first, then ask me again.")}
     failed = lambda err: {"ok": False, "error": err, "spoken": (  # noqa: E731
         f"Music Assistant couldn't start it {where}. Spotify sometimes refuses it for a few minutes after another device was paused, so try again shortly.")}
 
@@ -449,6 +483,8 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
             return {"ok": False, "error": "no such Music Assistant player", "spoken": f"Music Assistant can't reach {cmd['name']} right now, so I left the music where it is."}
         if queue[0]["entity_id"] == ma["entity_id"] and queue[0]["state"] == "playing":
             return {"ok": True, "already": True, "spoken": f"Already playing {where}."}
+        if levels.unknown():
+            return too_open
         src_id = queue[0]["entity_id"]
         r = start("transfer_queue", ma["entity_id"], {"source_player": src_id, "auto_play": True}, "music_assistant", _slow_call)
         if r.get("gated"):
@@ -500,6 +536,8 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     track, title = str(_attr(s, "media_content_id") or ""), _attr(s, "media_title")
     if s.get("state") not in ("playing", "paused") or not re.fullmatch(r"spotify:track:\w+", track):
         return {"ok": False, "error": "nothing to carry over", "spoken": f"Spotify can't see {cmd['name']}, and I don't know what to play there. Name a song or a playlist."}
+    if levels.unknown():
+        return too_open
     ways, name = [(track, "track", None)], _attr(s, "media_playlist")
     try:
         uri = playlist_uri(name) if name else None
