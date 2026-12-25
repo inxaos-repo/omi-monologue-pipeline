@@ -390,7 +390,8 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         ev = ledger.admit("omi-wake-pe", device, text, key=f"{device}:{t['id']}", ts=now)
         if not ev["act"]:
             print(f"[omi-room] {device}: no answer to {text!r}: {ev['reason']} of {ev.get('ref')}", flush=True)
-            responder._log({"ts": now, "device": device, "question": text, "kind": "dropped", "reason": f"{ev['reason']} of {ev.get('ref')}"})
+            responder._log({"ts": now, "device": device, "question": text, "kind": "dropped", "reason": f"{ev['reason']} of {ev.get('ref')}",
+                            **({} if is_private(device) else {"shared": True})})  # perhaps a guest's words
             return {**out, "kind": "duplicate"}
         wake["ledger"] = {"event_id": ev["event_id"], "reason": ev["reason"]}
     prev = _last.get(device)
