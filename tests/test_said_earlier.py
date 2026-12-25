@@ -227,7 +227,7 @@ def test_any_other_time_is_not_understood_and_said_so(log, d):
     assert "NOT UNDERSTOOD" in p and "MATCHES" not in p and quoted(p) == [], d
 
 
-@pytest.mark.parametrize("q", ["What did I last ask you?", "What was the first thing I asked you?", "What did I ask you the other day?", "What did I just ask you?", "Did I ask you to set the volume to 40?", "What did I ask you earlier?"])
+@pytest.mark.parametrize("q", ["What did I last ask you?", "What was the first thing I asked you?", "What did I just ask you?", "Did I ask you to set the volume to 40?", "What did I ask you earlier?"])
 def test_no_time_is_the_whole_log(q):
     assert said.when(q, datetime.fromtimestamp(NOW, said.tz()))[2] == "the last 7 days"
 
@@ -258,3 +258,24 @@ def test_a_guests_dropped_repeat_is_marked(log, monkeypatch, on):
     assert r["kind"] == "dropped" and bool(r.get("shared")) == on
     if on:
         assert "What's playing" not in said.note("What did I ask you in the last hour?", PHONE, now + 5).split("QUOTED")[-1]
+
+
+# --- review of e254933
+@pytest.mark.parametrize("q,s", [(q, "Okay.") for q in ("The wifi is hunter22", "the gate is 1984", "the safe is 12:34", "The gate is forty eight twenty one", "Wi-Fi: correct horse battery", "wi fi is bluebird", "my account is damon at home", "the card is in the drawer 4 1 1 1",
+                                 "My PIN is nineteen eighty four", "the alarm is December 24", "Remember the passcode sunflower", "the front door is 1984", "The garage is twelve thirty four", "the bank card ends in 7", "The pass phrase is open sesame", "The lockbox is 0420")]
+                         + [("What did I tell you?", "The wifi is hunter22."), ("Okay?", "The gate is 1984.")])
+def test_a_line_that_names_a_guarded_thing_stays_out(log, q, s):
+    log([rec("2026-12-24 08:00:00", q, spoken=s)]); p = prompt("What did I ask you yesterday?")
+    assert quoted(p) == [] and q not in p and s not in p.replace("Okay.", "")
+
+
+@pytest.mark.parametrize("d", ["yesterday between 7 and 9", "yesterday before lunch", "the other day", "the other night", "yesterday after dinner", "yesterday from 7 to 9", "yesterday around 7", "when I came home", "while I was cooking", "one day", "a while ago", "during lunch yesterday", "yesterday 7 to 9",
+                               "between seven and nine yesterday", "yesterday by 7", "before I left yesterday", "yesterday until noon", "after the party", "some time ago", "that night"])
+def test_a_vague_period_is_not_understood(log, d):
+    for q in (f"What did I ask you about my music {d}?", f"What did I ask you {d}?"):
+        p = prompt(q); assert "NOT UNDERSTOOD" in p and "MATCHES" not in p and quoted(p) == [], q
+
+
+@pytest.mark.parametrize("q", ["Did I ask you before?", "What did I ask you before?", "What did I ask you yesterday about the volume to 40?", "Did I ask you to play 5 songs yesterday?", "When did I last ask you about my music?", "What did I ask you about my music yesterday?"])
+def test_these_are_still_understood(log, q):
+    assert "NOT UNDERSTOOD" not in prompt(q)

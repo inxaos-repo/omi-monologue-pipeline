@@ -37,6 +37,11 @@ _SKIP = {"merged", "dictation", "suppressed"}
 _SECRETLIKE = re.compile(rf"\b(?:{spoken._WHAT}|secrets?|(?:\w+)?codes?|combinations?|combo|cv[vc]|iban)\b"
                          r"|\b(?:card|account|routing|safe|gate|wi-?fi|bank|lock|alarm)\b[^.!?\n]{0,30}\b(?:numbers?|digits?|keys?|login)\b"
                          r"|\b(?:numbers?|digits?|keys?|login)\b[^.!?\n]{0,30}\b(?:card|account|safe|gate|wi-?fi|bank|lock|alarm)\b", re.I)
+# A line that names one of these stays out, whatever else it says: a value can look like a word, a year or a time ("the safe is 12:34").
+_GUARDED = re.compile(r"\b(?:wi-?\s?fis?|gates?|safes?|vaults?|alarms?|(?:\w+)?cards?|accounts?|(?:pass|pin)[ -]?(?:words?|codes?|phrases?|numbers?)?|pins?|(?:\w+)?codes?|keypads?|lock ?box(?:es)?|routers?|ssid)\b", re.I)
+# these only together with something that can be a value
+_DOORS = re.compile(r"\b(?:doors?|locks?|garage|network|hotspot|phone|bank|login|key)\b", re.I)
+_VALUE = re.compile(rf"\d|\b(?:{spoken._NUM})\b", re.I)
 _MON3 = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
 # times, dates and years; any other four digits may be a code
 _HARMLESS = re.compile(rf"\b\d{{1,2}}:\d\d(?::\d\d)?(?: ?[ap]\.?m\b)?|\b\d{{3,4}} ?[ap]\.?m\b|\b\d{{1,2}}/\d{{1,2}}(?:/(?:\d\d)?\d\d)?\b|\b{_MON3} \d{{1,2}}(?:st|nd|rd|th)?\b|\b\d{{1,2}}(?:st|nd|rd|th)? (?:of )?{_MON3}\b"
@@ -60,7 +65,12 @@ _LEFT = re.compile(rf"\d{{1,2}}(?:st|nd|rd|th)\b(?! (?:time|thing|question|reque
                    rf"|\b(?:{'|'.join(m for m in _MONTHS if m not in ('march', 'may'))})\b|\b(?:in|on|since|last|this) (?:march|may)\b|\b(?:{'|'.join(_DAYS)})s?\b|\b(?:weeks?|weekends?|months?|years?|fortnight|decade)\b"
                    r"|\b(?:half past|quarter (?:to|past|after)|midnight|noon|lunch ?time|dinner ?time|bed ?time|dawn|dusk|sunrise|sunset)\b|\b(?:days?|hours?|minutes?) (?:ago|earlier|before)\b|\b(?:last|past|first) (?:\w+ )?(?:days|hours|minutes)\b"
                    r"|\b(?:thanksgiving|easter|new year'?s?|valentine'?s?|labor day|memorial day|my birthday)\b|\b(?:tomorrow|next (?:morning|night|day))\b"
-                   r"|\b(?:before|after|since|until|till|between|from|about|for|regarding)(?: the)? §|§ (?:and|or|to|until|till) §|§.*\b(?:morning|afternoon|evening|night)\b")
+                   r"|\b(?:before|after|since|until|till|between|from|about|for|regarding)(?: the)? §|§ (?:and|or|to|until|till) §|§.*\b(?:morning|afternoon|evening|night)\b"
+                   # "between 7 and 9", "before lunch", "when I came home", "the other day": some time, but not one we can look up
+                   r"|\b(?:between|during|until|till|since|while)\b|(?<!^)\bwhen\b|\b(?:before|after)\b(?! *$)(?! *§ *$)"
+                   r"|\b(?:the )?other (?:day|night|morning|afternoon|evening|week)\b|\b(?:one|some|that|another|same) (?:day|night|morning|afternoon|evening|time)\b|\b(?:a while|long|ages|some time) (?:ago|back)\b|\ba while back\b"
+                   rf"|\b(?:around|about|by|past|near|from) (?:\d{{1,2}}|{_HOURS})\b(?! ?(?:percent|%|songs?|minutes?|hours?|times?|points?|steps?|degrees?))|\b(?:\d{{1,2}}|{_HOURS}) (?:to|and|or|till|until) (?:\d{{1,2}}|{_HOURS})\b"
+                   r"|\b(?:breakfast|lunch|dinner|supper|brunch|bed ?time)\b")
 
 
 def when(q: str, now: datetime) -> tuple[datetime, datetime, str, str] | None:
@@ -192,7 +202,7 @@ def _quote(s) -> str:
 
 def _secret(rec: dict) -> bool:
     s = f"{rec.get('question') or ''}\n{rec.get('spoken') or ''}"
-    return bool(_SECRETLIKE.search(s) or _LONG.search(_HARMLESS.sub(" ", s)) or spoken._RANDOM.search(s) or any(r.search(x) for r in spoken._RULES for x in s.split("\n")))
+    return bool(_GUARDED.search(s) or _DOORS.search(s) and _VALUE.search(s) or _SECRETLIKE.search(s) or _LONG.search(_HARMLESS.sub(" ", s)) or spoken._RANDOM.search(s) or any(r.search(x) for r in spoken._RULES for x in s.split("\n")))
 
 
 def _records(since: float, until: float) -> list[dict]:
