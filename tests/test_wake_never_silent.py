@@ -11,6 +11,10 @@ PHONE = "omi-phone"
 W = 1798223957.574  # the wake, phone clock
 
 
+def stem(t):  # local time, as the server names them
+    return f"omi-{PHONE}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(t))}"
+
+
 @pytest.fixture
 def phone(tmp_path, monkeypatch):
     arch = tmp_path / "archive"; arch.mkdir()
@@ -25,23 +29,23 @@ def phone(tmp_path, monkeypatch):
     monkeypatch.setattr(responder, "_say", lambda d, t, src=None: box.said.append((d, t)))
     monkeypatch.setattr(duck, "on_turn_end", lambda d: box.ended.append(d))
 
-    def put(name, start, end, text, got, **k):
-        fn = f"omi-{PHONE}-20261225-{name}.chunk.json"
+    def put(start, end, text, got, **k):
+        fn = f"{stem(start)}.chunk.json"
         (arch / fn).write_text(json.dumps({"device": PHONE, "start": start, "end": end, "transcript": text, "received_at": got, "turn": True, "wake_ms": int(W * 1000), **k})); recent.note(arch, fn)
 
     def check(at):
         responder.check(arch, now=at)
         time.sleep(0.05)
     box.put, box.check = put, check
-    box.wake = lambda text="Hey Bob.": put("103914", W - 3.574, W - 1.074, text, W - 0.451, preroll=True)
-    box.words = lambda text="What's playing?", **k: put("103917", W - 0.574, W + 1.326, text, W + 1.25, preroll=False, eou=True, **k)
+    box.wake = lambda text="Hey Bob.": put(W - 3.574, W - 1.074, text, W - 0.451, preroll=True)
+    box.words = lambda text="What's playing?", **k: put(W - 0.574, W + 1.326, text, W + 1.25, preroll=False, eou=True, **k)
     box.turns = lambda: [(t["transcript"], t.get("closed"), t.get("reason")) for t in turns.recent(10)]
     yield box
     ledger.reset(); turns.reset()
 
 
 def stitched(text="Hey Bob. What's playing?"):
-    return {"wake_stitch": {"from": f"omi-{PHONE}-20261225-103914", "text": text, "skip_s": 0.33, "audio_s": 4.07, "ms": 1230}}
+    return {"wake_stitch": {"from": stem(W - 3.574), "text": text, "skip_s": 0.33, "audio_s": 4.07, "ms": 1230}}
 
 
 def test_the_same_question_again_on_the_phone_is_answered(phone):
