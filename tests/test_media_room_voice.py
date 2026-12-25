@@ -70,7 +70,7 @@ def test_musicmove_classify():
 def test_musicmove_execute_loft_volume_after_play(monkeypatch):
     monkeypatch.setattr(haact, "write", lambda rec: rec)
     monkeypatch.setattr(haact, "configured", lambda: True)
-    st = {"state": "playing", "attributes": {"source": "Media Room",
+    st = {"state": "playing", "attributes": {"source": "Media Room", "volume_level": 0.5,
                                              "source_list": ["Media Room", "Onkyo TX-NR686 ED2853"]}}
     calls = []
 
@@ -78,6 +78,11 @@ def test_musicmove_execute_loft_volume_after_play(monkeypatch):
         calls.append(s)
         if s == "select_source":
             st["attributes"]["source"] = data["source"]
+        if s == "media_play":
+            st["state"], st["attributes"]["volume_level"] = "playing", 0.9  # Spotify resets it
+        if s == "volume_set":
+            assert data == {"volume_level": 0.5}  # as it was, not the usual 0.7125
+            st["attributes"]["volume_level"] = 0.5
         return {"context": {"id": "c"}}
     r = musicmove.execute(musicmove.classify("move the music to the loft"), caller=caller,
                           get_state=lambda e: st, sleep=lambda s: None)

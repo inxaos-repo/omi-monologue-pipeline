@@ -188,7 +188,12 @@ def phone_wake(chunks: list[dict]) -> None:
             run = open_run[c["device"]] = []
             runs.append(run)
         run.append(c)
+    woke: set = set()  # wakes that have their chunk: a later stray piece of the same turn is no new wake
     for run in runs:
+        ms = {x["wake_ms"] for x in run if x.get("wake_ms")}
+        if ms & woke:
+            continue
+        woke |= ms
         if not any(x["wake"] for x in run):
             run[0]["wake"] = run[0]["phone_wake"] = True
             if run[0].get("preroll") is False:
@@ -232,6 +237,7 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
             return None
         ms = list(WAKE_RE.finditer(ws.get("text") or ""))
         return ws["text"][ms[-1].end():].strip() if ms else None
+    names, wake_chunk = [c["name"]], c["name"]
     prev_end = c["end"]
     ended = False  # issue #49 endpointing fix: an explicit end-of-question signal was seen
     for x in chunks[i + 1:]:
@@ -246,12 +252,18 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
         sq = stq(x)
         if sq is not None:
             st = sq
+        else:
+            ws = x.get("wake_stitch") or {}  # one that begins at the first piece after "Hey Bob.": it holds what the pieces cut off
+            k = names.index(ws["from"]) if ws.get("from") in names and ws["from"] != wake_chunk else None
+            if k and not any(q[:k]) and len(ws.get("text") or "") > len(" ".join(q[k:])) and not has_wake(ws["text"]):
+                st = ws["text"].strip()
         if near_empty(x["text"]):
             if any(q) or st:
                 ended = True
                 break
             continue  # bare "Hey Bob." then a quiet chunk: still waiting for the question
         q.append(x["text"])
+        names.append(x["name"])
         prev_end = x["end"]
     question = " ".join(t for t in q if t).strip()
     stitched = bool(st) and len(st) >= len(question) * 0.5
