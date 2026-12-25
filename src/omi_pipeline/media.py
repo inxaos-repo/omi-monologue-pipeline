@@ -391,7 +391,8 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
     try:
         if not os.environ.get("OMI_HASS_URL") or not os.environ.get("OMI_HASS_TOKEN"):
             return {"ok": False, "error": "no HA config", "spoken": "Media control isn't set up."}
-        from . import duck, haact
+        from . import duck, haact, musicmove
+        musicmove.heard(cmd["cmd"])
         if cmd["cmd"] in VOLUME:
             duck.release_for_volume(device)  # "louder" counts from the real level, not from the dip
         st = haact.states(max_age=0) or []  # live mirror, else a fresh fetch

@@ -417,6 +417,9 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         if why := media.agent_volume(domain, service, ents, data, device):
             write({**base, "result": "refused: volume"})
             return {"ok": False, "error": why}
+    if path != "fast" and domain in ("media_player", "music_assistant"):
+        from . import musicmove
+        musicmove.heard(service)
 
     def send():
         if domain != "media_player":

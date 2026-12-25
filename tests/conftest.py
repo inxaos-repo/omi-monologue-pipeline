@@ -3,6 +3,8 @@ import os
 # The dictation hold (sleep before acting, responder.handle) would slow every responder test.
 os.environ.setdefault("OMI_DICTATION_HOLD_S", "0")
 os.environ.setdefault("OMI_DUCK", "0")
+# No thread that looks at the loudness for 30 s after every tested move; its own tests switch it on.
+os.environ.setdefault("OMI_MOVE_WATCH_S", "0")
 # Ledger rows are queued to a writer thread in prod (Tier C #6); tests read the file directly.
 os.environ.setdefault("OMI_LEDGER_ASYNC", "0")
 os.environ.setdefault("OMI_VOCAB_ASYNC", "0")
