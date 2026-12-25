@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from omi_pipeline import duck, haact, media, musicmove, responder
+from omi_pipeline import duck, haact, ledger, media, musicmove, responder
 from test_speakers import LOFT, MA, PE, RX, SP, TV, agent, fed, loft  # noqa: F401
 
 PHONE, ONKYO = "omi-phone", "Onkyo TX-NR686 ED2853"
@@ -12,10 +12,10 @@ PHONE, ONKYO = "omi-phone", "Onkyo TX-NR686 ED2853"
 
 @pytest.fixture
 def house(fed, monkeypatch):  # noqa: F811
-    monkeypatch.setenv("OMI_VOLUME_STEPS", json.dumps({RX: 80})); media._last_by.clear(); media._ups.clear()
+    monkeypatch.setenv("OMI_VOLUME_STEPS", json.dumps({RX: 80})); media._last_by.clear(); media._asked.clear()
     monkeypatch.setattr(musicmove, "TARGETS", [(p, src, vol and (RX, vol[1]), n) for p, src, vol, n in musicmove.TARGETS])
     yield fed
-    media._last_by.clear(); media._ups.clear()
+    media._last_by.clear(); media._asked.clear()
 
 
 def say(q, dev=PHONE):
@@ -32,14 +32,15 @@ def test_one_call_on_the_receivers_own_scale(house, q):
     assert r["ok"] and calls == [(RX, "volume_set", 0.55)]
 
 
-def test_by_ten_is_ten_and_the_most_is_twenty(house):
+def test_by_ten_is_ten_and_the_most(house):
     put, st, calls = house
     st[RX] = ("on", 0.5); put()
     r = say("Increase the Loft Receiver Volume by 10.")
     assert calls == [(RX, "volume_set", 0.625)] and r["spoken"] == "Up 10 steps."
-    st[RX] = ("on", 0.3); put()
-    r = say("Turn it up by 50.")
-    assert calls == [(RX, "volume_set", 0.55)] and r["spoken"] == "Up 20 steps, the most in one go. Say it again to go higher."
+    for q in ("Turn it up by 50.", "Turn it up by 15.", "Turn it up by 40 percent."):  # from 63 of 80, 50 was full volume
+        st[RX] = ("on", 0.7875); put(); calls.clear()
+        r = say(q)
+        assert calls == [(RX, "volume_set", 0.9125)] and r["spoken"].endswith("the most in one go. Say it again to go higher."), q
 
 
 @pytest.mark.parametrize("q,lvl,said", [
@@ -177,7 +178,7 @@ def test_the_agent_cannot_step_past_the_limit(house):
     st[RX] = ("on", 0.5); put()
     got = [agent("media_player.volume_up", [RX])["ok"] for _ in range(10)]  # as at 18:23:31, all in one second
     assert got == [True] * 8 + [False] * 2 and len(calls) == 8
-    media._ups[RX]["t"] -= media.UPS_S + 1
+    ledger.admit("omi-wake", PHONE, "a bit louder please", key="n1")  # he asks again
     assert agent("media_player.volume_up", [RX])["ok"]
     assert all(agent("media_player.volume_up", [TV])["ok"] for _ in range(12)) and all(agent("media_player.volume_up", [RX], agent="main")["ok"] for _ in range(12))
 
@@ -192,3 +193,44 @@ def test_the_agent_can_see_the_level_also_during_a_dip(house):
     r = {x["entity_id"]: x for q in ("rx", "tv", "loft", "ma") for x in haact.search(q, "media_player")}
     assert r[RX]["volume_steps"] == 80 and "40 of 80" in r[RX]["volume_note"] and "40 = volume_level 0.5, by 10 = 0.125" in r[RX]["volume_note"]
     assert r[MA]["volume_is_set_on"] == RX and "volume_level" not in r[MA] and r[TV]["volume_steps"] == 100
+
+
+NAMES = [RX, MA, SP]
+
+
+@pytest.mark.parametrize("names", [[RX], [MA], [SP], NAMES])
+def test_the_agents_steps_count_for_the_device_not_the_name(house, names):
+    """28 calls went through by changing between the three names."""
+    put, st, calls = house
+    st[RX] = ("on", 0.4); put(MA, "idle"); put(SP, "playing", source=ONKYO)
+    ok = [n for i in range(30) if agent("media_player.volume_up", [n := names[i % len(names)]])["ok"]]
+    assert sum(1 / 80 if n == RX else 0.1 for n in ok) <= media.JUMP + 0.001
+
+
+@pytest.mark.parametrize("names", [[RX], NAMES])
+def test_a_burst_of_plus_ten_is_one_plus_ten(house, names):
+    put, st, calls = house
+    st[RX] = ("on", 0.4); put(MA, "idle"); put(SP, "playing", source=ONKYO); got = []
+    for i, want in enumerate((0.5, 0.6, 0.7, 0.8, 0.9, 1.0)):
+        if agent("media_player.volume_set", [names[i % len(names)]], {"volume_level": want})["ok"]:
+            got.append(want); st[RX] = ("on", want); put()
+    assert got == [0.5]
+    assert not agent("media_player.volume_up", [RX])["ok"]
+    ledger.admit("omi-wake-pe", PE, "louder still", key="n2")
+    assert agent("media_player.volume_set", [RX], {"volume_level": 0.6})["ok"]
+
+
+def test_the_agent_may_go_down_and_back(house):
+    put, st, calls = house
+    st[RX] = ("on", 0.5); put()
+    for want in (0.45, 0.4, 0.5):
+        assert agent("media_player.volume_set", [RX], {"volume_level": want})["ok"]
+        st[RX] = ("on", want); put()
+
+
+@pytest.mark.parametrize("a,b,same", [("Turn it up by 10.", "turn it up by ten", True), ("volume 25", "Volume twenty five", True), ("Volume twenty-five", "volume 25", True), ("volume 40", "volume forty", True), ("someone called", "some 1 called", False)])
+def test_two_spellings_are_one_sentence(a, b, same):
+    assert (ledger.norm(a) == ledger.norm(b)) == same
+    if same:
+        ledger.admit("omi-wake-pe", PE, a, key="s1" + a, ts=1000.0)
+        assert not ledger.admit("omi-wake", PHONE, b, key="s2" + a, ts=1002.0)["act"]

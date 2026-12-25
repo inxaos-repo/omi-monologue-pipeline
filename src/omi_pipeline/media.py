@@ -364,7 +364,7 @@ def to_resume(q: str) -> bool:
 
 # --- a receiver plays through real speakers: no big jumps by voice (a misheard "volume 100")
 STEP, JUMP = 0.05, 0.10
-NAMED = 0.25  # "by 15": the amount he names, at most this much louder in one go
+NAMED = 0.125  # "by 10" on a scale of 80. More than that is cut off and said: 15 is easily misheard as 50
 
 
 def steps(entity: str) -> int:
@@ -387,19 +387,27 @@ def shown(entity: str, lvl: float, percent: bool = False) -> str:
     return f"{lvl * 100:.0f} percent" if percent and steps(entity) != 100 else f"{lvl * steps(entity):.0f}"
 
 
-_ups: dict[str, dict] = {}  # receiver -> {level, n, t}: volume_up calls in a row by the agent
-UPS_S = 15
+_asked: dict[str, dict] = {}  # receiver -> {level, up, req, t}: how loud it was when the agent began on this request, and what it added
+ASKED_S = 120
 
 
-def _up_too_far(e: str, cur: float) -> bool:
-    """volume_up names no level, so ten in a row passed the limit for one go: 0.5 -> 0.625 (2026-12-25). Counted, because Home Assistant
-    shows a new level late."""
-    now, u = time.time(), _ups.get(e)
-    if not u or now - u["t"] > UPS_S:
-        u = _ups[e] = {"level": cur, "n": 0, "t": now}
-    if max(cur, u["level"] + u["n"] / steps(e)) + 1 / steps(e) > u["level"] + JUMP + 0.001:
+def _allowed(real: str, cur: float) -> dict:
+    """All the agent's calls for one request share one limit, whatever name of the player they use: ten times +10 went from 0.4 to 1.0, and
+    the receiver, Music Assistant and Spotify each had a count of their own. A new spoken request begins anew."""
+    from . import ledger
+    now, req, u = time.time(), ledger.last_request(), _asked.get(real)
+    if not u or u["req"] != req or now - u["t"] > ASKED_S:
+        u = _asked[real] = {"level": cur, "up": 0.0, "req": req, "t": now}
+    return u
+
+
+def _up_too_far(e: str, real: str, cur: float) -> bool:
+    """volume_up names no level, so ten in a row passed the limit for one go: 0.5 -> 0.625 (2026-12-25). Added up, because Home Assistant
+    shows a new level late. A receiver goes up one of its own steps; for another player Home Assistant takes 10 %."""
+    u, step = _allowed(real, cur), 1 / steps(real) if e in _loud()[1] else 0.1
+    if max(cur, u["level"] + u["up"]) + step > u["level"] + JUMP + 0.001:
         return True
-    u.update(n=u["n"] + 1, t=now)
+    u["up"] += step
     return False
 
 
@@ -459,10 +467,11 @@ def agent_volume(domain: str, service: str, entities: list[str], data: dict, dev
                 continue
             duck.release_for_volume(device)
             try:
-                cur = duck.level(haact.state_of(duck.loud_of(haact.state_of(e) or {"entity_id": e})))
+                real = duck.loud_of(haact.state_of(e) or {"entity_id": e})
+                cur = duck.level(haact.state_of(real))
             except Exception:  # noqa: BLE001
-                cur = None
-            if cur is None or _up_too_far(e, cur):
+                real, cur = e, None
+            if cur is None or _up_too_far(e, real, cur):
                 return "NOT DONE: that is as much louder as goes in one go. Tell him so; go higher only when he asks again."
         return None
     if (domain, service) != ("media_player", "volume_set"):
@@ -480,7 +489,8 @@ def agent_volume(domain: str, service: str, entities: list[str], data: dict, dev
     for e in entities:
         try:
             st = haact.state_of(e)
-            real = haact.state_of(duck.loud_of(st)) if st and on_receiver(e) else None
+            name = duck.loud_of(st) if st and on_receiver(e) else e
+            real = haact.state_of(name) if st and on_receiver(e) else None
         except Exception:  # noqa: BLE001
             st = real = None
         if not st:
@@ -489,9 +499,13 @@ def agent_volume(domain: str, service: str, entities: list[str], data: dict, dev
             return f"NOT DONE: {e} is a group whose speakers can't all be checked, or one of them is a receiver or Spotify. Name the speakers one by one."
         if on_receiver(e):
             cur = duck.level(real)
+            u = _allowed(name, cur) if cur is not None else None
+            if u and cur + 0.001 < want <= cur + JUMP + 0.001 and want > u["level"] + JUMP + 0.001:
+                return "NOT DONE: that is as much louder as goes in one go. Tell him so; go higher only when he asks again."
             if cur is None or want > cur + JUMP + 0.001:
                 top = "its level now is unknown" if cur is None else f"it is at {cur * 100:.0f}, so at most {(cur + JUMP) * 100:.0f} in one go"
                 return f"NOT DONE: too big a jump, {top}. Tell him the level it is at; go higher only when he asks again."
+            u["up"] = max(u["up"], want - u["level"])  # counts for a volume_up after it
     return None
 
 
