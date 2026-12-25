@@ -348,6 +348,23 @@ def after(device: str, text: str) -> str:
     return "telegram" if voiceguard.telegram_send(f"🎙️ ({name(device)} speaker) {text}") else "lost"
 
 
+# done or asked aloud in the room anyway: nothing in it that guests may not hear
+_HARMLESS = {"media", "music_move", "ha", "ha_done", "fast", "status", "mode", "confirmation"}
+
+
+def _guests_now(device: str, t: dict, kind: str | None) -> str | None:
+    """Guest mode came on while Bob worked on a question that was asked in private: the answer goes to Damon's Telegram. -> what is said instead."""
+    if not t["private"] or kind in _HARMLESS or is_private(device):
+        return None
+    from . import mode, voiceguard
+    full = " ".join(i.get("full") or i["text"] for i in t["lines"] if i.get("source") != "voice-ack")
+    ok = not full or is_test(device) or voiceguard.telegram_send(f"🎙️ ({name(device)} speaker, guest mode is on) {full}")
+    print(f"[omi-room] {device}: guest mode came on before the answer: to Telegram, ok={ok}", flush=True)
+    if not mode.speech_allowed():
+        return ""
+    return "I've put that in Telegram." if ok else "I can't say that aloud now, and Telegram didn't take it."
+
+
 def run(device: str, text: str, conversation_id: str | None = None, be=None, wait: float | None = None) -> dict:
     """One room turn. -> {text, continue, kind, turn_id, late}. Empty text = say nothing."""
     from . import followup, ledger, mode, responder, turns
@@ -357,7 +374,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if len(text) > 500:
         raise ValueError("text > 500 chars")
     now, test = time.time(), is_test(device)
-    t = {"id": uuid.uuid4().hex[:8], "device": device, "at": now, "open": True, "lines": [], "rec": None, "done": False}
+    t = {"id": uuid.uuid4().hex[:8], "device": device, "at": now, "open": True, "lines": [], "rec": None, "done": False, "private": is_private(device)}
     out = {"text": "", "continue": False, "kind": None, "turn_id": t["id"], "late": False}
     who = agent(device)  # changes with guest mode: nothing said to Damon alone may reach the shared agent
     for memory in (_asked, _last):
@@ -428,9 +445,12 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         out["text"] = "Sorry, something went wrong." if mode.speech_allowed() else ""
     elif kind == "mode" and not out["text"] and mode.speech_allowed():
         out["text"] = (t["rec"] or {}).get("mode_refused") or "Okay."
+    moved = _guests_now(device, t, kind) if out["text"] and not out["late"] and t["lines"] else None  # as late as possible: right before it is said
+    if moved is not None:
+        out["text"] = moved
     if not out["late"]:
         turns.end(device, "room-answered")
-    if out["text"] and not out["late"] and kind != "confirmation":
+    if out["text"] and not out["late"] and kind != "confirmation" and moved is None:
         _last[device] = {"q": text, "a": out["text"], "at": time.time(), "agent": who}
     if out["text"].endswith("?") and kind not in ("confirmation", "media") and mode.followup_allowed():
         out["continue"] = True
