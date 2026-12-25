@@ -568,8 +568,17 @@ def search(q: str, domain: str | None = None, limit: int = 15) -> list[dict]:
         r = {"entity_id": eid, "name": name, "state": st}
         if eid.startswith("media_player."):
             from . import duck
-            if (v := duck.real_level(s)) is not None:
-                r["volume_level"] = v  # else the agent has no way to know it, and goes up blindly
+            from .media import shown, steps
+            a, on = s.get("attributes") or {}, duck.volume_of(eid)
+            if on != eid:
+                r["volume_is_set_on"] = on  # the receiver it plays on
+            elif (v := duck.real_level(s)) is not None:  # else the agent has no way to know it, and goes up blindly
+                r.update(volume_level=v, volume_steps=steps(eid))
+                if steps(eid) != 100:
+                    r["volume_note"] = (f"its display says {shown(eid, v)} of {steps(eid)}. A number he names without \"percent\" is on that display: "
+                                        f"40 = volume_level {40 / steps(eid):g}, by 10 = {10 / steps(eid):g}. One volume_set call, never a row of volume_up")
+            if "is_volume_muted" in a:
+                r["muted"] = a["is_volume_muted"]
         if s.get("_aliases"):
             r["aliases"] = s["_aliases"]
         if s.get("_area"):

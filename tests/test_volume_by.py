@@ -32,18 +32,36 @@ def test_one_call_on_the_receivers_own_scale(house, q):
     assert r["ok"] and calls == [(RX, "volume_set", 0.55)]
 
 
-def test_by_ten_stops_at_the_limit_and_says_so(house):
+def test_by_ten_is_ten_and_the_most_is_twenty(house):
     put, st, calls = house
     st[RX] = ("on", 0.5); put()
     r = say("Increase the Loft Receiver Volume by 10.")
-    assert calls == [(RX, "volume_set", 0.6)] and r["spoken"] == "Up 8 steps, the most in one go. Say it again to go higher."
-    calls.clear(); say("Increase the Loft Receiver Volume by 10.")
-    assert calls == [(RX, "volume_set", 0.7)]
+    assert calls == [(RX, "volume_set", 0.625)] and r["spoken"] == "Up 10 steps."
+    st[RX] = ("on", 0.3); put()
+    r = say("Turn it up by 50.")
+    assert calls == [(RX, "volume_set", 0.55)] and r["spoken"] == "Up 20 steps, the most in one go. Say it again to go higher."
+
+
+@pytest.mark.parametrize("q,lvl,said", [
+    ("Volume 40.", 0.5, "Volume 40."), ("Set the volume to 40 percent.", 0.4, "Volume 40 percent."), ("Turn it up to 36.", 0.45, "Volume 36."), ("Set the loft receiver volume to 40.", 0.5, "Volume 40."),
+    ("Volume 45.", 0.55, "I stopped at 44. Say it again to go higher."), ("Volume 70 percent.", 0.55, "I stopped at 55 percent. Say it again to go higher."), ("Volume half.", 0.5, "Volume 50 percent."),
+    ("Volume 100.", 0.55, "I stopped at 44. Say it again to go higher."), ("Turn it up.", 0.5, "Volume 40."), ("Turn it down.", 0.35, "Volume 28."), ("Volume 20.", 0.25, "Volume 20.")])
+def test_a_bare_number_is_the_one_on_the_display(house, q, lvl, said):
+    put, st, calls = house
+    st[RX] = ("on", 0.45); put()
+    assert say(q)["spoken"] == said and calls == [(RX, "volume_set", lvl)]
+
+
+@pytest.mark.parametrize("q,lvl,said", [("Volume 40.", 0.4, "Volume 40."), ("Volume 40 percent.", 0.4, "Volume 40."), ("Turn it up by 10.", 0.6, "Volume 60."), ("Turn it down by 21.", 0.291, "Volume 29.")])
+def test_elsewhere_it_is_per_cent(house, q, lvl, said):
+    put, st, calls = house
+    put(MA, "idle"); put(SP, "idle"); put(TV, "playing", app_id="youtube"); st[TV] = ("playing", 0.5); calls.clear()
+    assert say(q)["spoken"] == said and calls == [(TV, "volume_set", lvl)]
 
 
 @pytest.mark.parametrize("now,q,lvl,said", [
     (0.5, "Turn it down by 10.", 0.375, "Down 10 steps."), (0.05, "Turn it down by 10.", 0.0, "Down 4 steps."), (0.975, "Turn it up by 5.", 1.0, "Up 2 steps."), (0.5, "Turn it up by one.", 0.5125, "Up 1 step."),
-    (0.5, "Turn it up by 5 percent.", 0.55, "Volume 55."), (1.0, "Turn it up by 5.", 1.0, "It's as loud as it goes."), (0.0, "Turn it down by 5.", 0.0, "It's at zero already.")])
+    (0.5, "Turn it up by 5 percent.", 0.55, "Volume 55 percent."), (1.0, "Turn it up by 5.", 1.0, "It's as loud as it goes."), (0.0, "Turn it down by 5.", 0.0, "It's at zero already.")])
 def test_levels_and_words(house, now, q, lvl, said):
     put, st, calls = house
     st[RX] = ("on", now); put()
@@ -131,7 +149,7 @@ def test_a_dip_with_spotify_on_the_receiver_uses_the_receivers_level(direct, dev
     assert calls == [(RX, "volume_set", 0.12), (RX, "volume_set", 0.6)] and st[SP][1] == 0.49
 
 
-@pytest.mark.parametrize("q,lvl", [("Turn it up.", 0.65), ("Turn it down.", 0.5), ("Volume 65.", 0.65), ("Turn it up by 4.", 0.65)])
+@pytest.mark.parametrize("q,lvl", [("Turn it up.", 0.65), ("Turn it down.", 0.5), ("Volume 52.", 0.65), ("Turn it up by 4.", 0.65)])
 def test_louder_counts_from_the_receiver_too(direct, q, lvl):
     _, _, calls = direct
     say(q)
@@ -166,8 +184,11 @@ def test_the_agent_cannot_step_past_the_limit(house):
 
 def test_the_agent_can_see_the_level_also_during_a_dip(house):
     put, st, calls = house
-    st[RX] = ("on", 0.5); put()
+    st[RX] = ("on", 0.5); put(TV, "playing")
     see = lambda: next(r for r in haact.search("rx", "media_player") if r["entity_id"] == RX)["volume_level"]  # noqa: E731
     assert see() == 0.5
     duck.on_wake(PHONE, 7).join(2)
     assert st[RX][1] == 0.1 and see() == 0.5
+    r = {x["entity_id"]: x for q in ("rx", "tv", "loft", "ma") for x in haact.search(q, "media_player")}
+    assert r[RX]["volume_steps"] == 80 and "40 of 80" in r[RX]["volume_note"] and "40 = volume_level 0.5, by 10 = 0.125" in r[RX]["volume_note"]
+    assert r[MA]["volume_is_set_on"] == RX and "volume_level" not in r[MA] and r[TV]["volume_steps"] == 100
