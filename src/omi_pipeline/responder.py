@@ -37,7 +37,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import trivia, followup, haact, ledger, media, mode, recent, room, roomcal, said, speak, voiceguard, musicmove
+from . import aloud, trivia, followup, haact, ledger, media, mode, recent, room, roomcal, said, speak, voiceguard, musicmove, where
 from . import status as qstatus
 from . import turns
 
@@ -427,6 +427,7 @@ def _confirm_line(device: str, c: dict) -> str:
 
 def handle(device: str, wake: dict, be=None) -> dict:
     """One turn. However it ends, the music comes back: at once when nothing will be said, else when it was said."""
+    where.asked(device, str(wake.get("question") or ""))
     rec = None
     try:
         rec = _handle(device, wake, be)
@@ -1075,7 +1076,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                     first = k not in _acked and k not in _done
                     if first:
                         _acked[k] = now
-                if first:
+                if first and not aloud.for_worn(d):  # his answer comes from the room's speakers: nothing from the phone
                     _say(d, random.choice(DIGGING), "voice-ack")
                     _stats["acks"] += 1
             continue

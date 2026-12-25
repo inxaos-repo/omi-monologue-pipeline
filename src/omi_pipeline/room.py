@@ -110,6 +110,8 @@ def on_satellite(data: dict) -> None:
     dev = next((d for d, c in speakers().items() if c.get("satellite") == eid), None)
     if dev and new == "listening" and (data.get("old_state") or {}).get("state") != "listening":
         _woke[dev] = time.time()
+        from . import where
+        where.note(dev, "wake", t=_woke[dev])
     if not dev or not player(dev):
         return
     from . import duck, ledger
@@ -238,7 +240,7 @@ def _announce(sat: str, text: str) -> bool | None:
         return None
 
 
-def late(device: str, text: str, wait: float = 7, say: str | None = None) -> str:
+def late(device: str, text: str, wait: float = 7, say: str | None = None, big: bool = True) -> str:
     """A result that comes after the turn closed: said on the speaker that asked, else Telegram, never both.
     -> speaker | speaking (after `wait` s still at it; Telegram follows by itself if it fails) | unknown | telegram | lost.
     Needs the speaker's assist_satellite entity (none = Telegram only).
@@ -253,8 +255,14 @@ def late(device: str, text: str, wait: float = 7, say: str | None = None) -> str
         box: list[str] = []
 
         def tell():
-            from . import duck
+            from . import aloud, duck, where
             dev, t0 = split(device)[0], time.time()
+            if big and (loud := aloud.target(where.room_of(dev), spoken.reword(say or text))):
+                res: list[str] = []
+                aloud.start(loud, spoken.reword(say or text), lambda r, *_: res.append(r)).join()
+                if res != ["not sent"]:
+                    box.append("speaker" if res == ["said"] else instead())
+                    return
             th = duck.on_wake(dev, f"late:{time.time()}", player(dev)) if player(dev) else None  # beside the announcement: it never waits for this
             try:
                 ok = _announce(sat, spoken.reword(say or text))
@@ -390,6 +398,11 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if len(text) > 500:
         raise ValueError("text > 500 chars")
     now, test = time.time(), is_test(device)
+    from . import aloud, where
+    began = woke(device, now)
+    if not test and aloud.own_words(where.room_of(device), text, began, now):
+        print(f"[omi-room] {device}: heard Bob himself: {text!r}", flush=True)
+        return {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
     t = {"id": uuid.uuid4().hex[:8], "device": device, "at": now, "open": True, "lines": [], "rec": None, "done": False, "private": is_private(device)}
     out = {"text": "", "continue": False, "kind": None, "turn_id": t["id"], "late": False}
     who = agent(device)  # changes with guest mode: nothing said to Damon alone may reach the shared agent
@@ -403,7 +416,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         return {**out, "kind": "ended"}
     wake = {"question": text, "chunk": None, "detected_at": now, "context": "", "endpoint_reason": "eou"}
     if not test:
-        ev = ledger.admit("omi-wake-pe", device, text, key=f"{device}:{t['id']}", ts=now, woke=woke(device, now))
+        ev = ledger.admit("omi-wake-pe", device, text, key=f"{device}:{t['id']}", ts=now, woke=began)
         if not ev["act"]:
             print(f"[omi-room] {device}: no answer to {text!r}: {ev['reason']} of {ev.get('ref')}", flush=True)
             responder._log({"ts": now, "device": device, "question": text, "kind": "dropped", "reason": f"{ev['reason']} of {ev.get('ref')}",
@@ -470,8 +483,18 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if out["text"] and not out["late"] and kind != "confirmation" and moved is None:
         _last[device] = {"q": text, "a": out["text"], "at": time.time(), "agent": who}
     if out["text"].endswith("?") and kind not in ("confirmation", "media") and mode.followup_allowed():
-        out["continue"] = True
+        out["continue"] = True  # and it stays at this speaker, which listens for the reply
         _asked[device] = {"text": out["text"], "turn": t["id"], "conv": conversation_id, "until": time.time() + 90, "agent": who}
+    elif out["text"] and not test and not out["late"] and moved is None and (big := aloud.target(where.room_of(device), out["text"], kind)):
+        line, out["text"] = out["text"], ""  # Home Assistant gets nothing to say: one answer, from one speaker
+
+        def after(res, *_):
+            if res == "not sent":
+                late(device, line, big=False)
+            elif res == "unknown":
+                from . import voiceguard
+                voiceguard.telegram_send(f"🔇 (sent to the {where.room_of(device)} speakers, maybe not heard) {line}")
+        aloud.start(big, line, after)
     return out
 
 

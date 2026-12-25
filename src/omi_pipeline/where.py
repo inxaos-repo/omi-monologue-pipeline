@@ -1,0 +1,144 @@
+"""Which room is he in? Clues with a time go in; a room, or unknown, comes out, with the clues it rests on.
+
+A clue is {device, room, kind, t, strength}. A device's room is its Home Assistant area, so a new or moved device needs no code. Kinds now:
+wake (a room speaker began to listen), request (it understood words), named (he asked for something in another room: no sign that he is there, but he may be
+leaving). Others can be noted the same way; they are logged, and count once guess() knows their kind.
+
+The device he wears says WHAT he asked, never where. A room device that is silent proves nothing: it may not have heard him, and Home Assistant refuses a second
+wake with the same words within 2 s. Several rooms and nothing that separates them = unknown.
+
+Every guess is logged with its clues in $OMI_TELEMETRY_DIR/where-<day>.jsonl, and again when a later clue agrees or not. Kept OMI_WHERE_DAYS (14) days.
+Nothing is noted while guest mode is on.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import uuid
+
+RECENT_S = 180.0  # 2026-12-25: he was still there 2:23 after a request at the room speaker, and on his way out after 4:10
+CHECK_S = 120.0
+_lock = threading.Lock()
+_clues: list[dict] = []
+_open: list[dict] = []  # guesses that a later clue can still judge
+
+
+def _f(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def room_of(device: str) -> str | None:
+    """Home Assistant's area of the speaker; the name in our own settings only while it has none there."""
+    from . import haact, room
+    c = room.speakers().get(room.split(device)[0]) or {}
+    if not c:
+        return None  # worn or carried
+    try:
+        area = (haact._meta_cache["meta"].get(c.get("satellite") or "") or {}).get("area")  # what is known already: this never waits
+    except Exception:  # noqa: BLE001
+        area = None
+    return area or c.get("name")
+
+
+def key(room: str | None) -> str:
+    """"The Loft" in Home Assistant and "Loft" in our settings are one room."""
+    return re.sub(r"^the ", "", " ".join((room or "").lower().split()))
+
+
+def _log(kind: str, d: dict) -> None:
+    from . import turns
+    try:
+        p = turns._dir()
+        p.mkdir(parents=True, exist_ok=True)
+        f = p / f"where-{time.strftime('%Y-%m-%d')}.jsonl"
+        if not f.exists():
+            for old in p.glob("where-*.jsonl"):
+                if time.time() - old.stat().st_mtime > _f("OMI_WHERE_DAYS", 14) * 86400:
+                    old.unlink(missing_ok=True)
+        with f.open("a") as o:
+            o.write(json.dumps({"ts": round(time.time(), 3), "log": kind, **d}) + "\n")
+    except OSError:
+        pass
+
+
+def note(device: str, kind: str, room: str | None = None, t: float | None = None, strength: float | None = None) -> None:
+    from . import guests
+    from . import room as rooms
+    if rooms.is_test(device) or guests.on():
+        return
+    where = room or room_of(device)
+    if not where:
+        return
+    c = {"device": device, "room": where, "kind": kind, "t": t or time.time(), "strength": strength}
+    with _lock:
+        _clues.append(c)
+        del _clues[:-200]
+        judged = [g for g in _open if kind in ("wake", "request") and 0 < c["t"] - g["at"] <= CHECK_S]
+        _open[:] = [g for g in _open if g not in judged and c["t"] - g["at"] <= CHECK_S]
+    _log("clue", c)
+    for g in judged:
+        _log("check", {"guess": g["id"], "guessed": g["room"], "room": where, "right": key(g["room"]) == key(where) if g["room"] else None, "after_s": round(c["t"] - g["at"], 1), "by": device})
+
+
+def asked(device: str, text: str) -> None:
+    """A request with words. Another room named in it is a clue as well: "turn off the media room lights" is often said on the way out."""
+    from . import haact
+    from . import room as rooms
+    mine = room_of(device)
+    if rooms.is_room(device):
+        note(device, "request")
+    if time.time() - haact._meta_cache["t"] > 600:
+        threading.Thread(target=haact.meta, daemon=True, name="areas").start()  # for the next time: this never waits
+    areas = {m.get("area") for m in list(haact._meta_cache["meta"].values()) if m.get("area")}
+    low = f" {text.lower()} "
+    for a in areas:
+        if key(a) != key(mine) and re.search(rf"\b{re.escape(key(a))}\b", low):
+            note(device, "named", room=a)
+
+
+def guess(device: str, since: float, until: float | None = None, now: float | None = None) -> dict:
+    """For a request said between since and until. -> {id, room, confidence: same-request | recent | none, clues, at}"""
+    now = now or time.time()
+    until = until or now
+    mine = room_of(device)
+    with _lock:
+        clues = [c for c in _clues if c["t"] <= now]
+    heard = [c for c in clues if c["kind"] == "wake" and since <= c["t"] <= until and c["device"] != device]
+    rooms = {key(r): r for r in [c["room"] for c in heard] + ([mine] if mine else [])}
+    used, where, sure = heard, None, "none"
+    if len(rooms) == 1:
+        where, sure = next(iter(rooms.values())), "same-request"
+    elif not rooms and not _away():
+        last = next((c for c in reversed(sorted(clues, key=lambda c: c["t"])) if c["kind"] in ("request", "wake", "named")), None)
+        if last and last["kind"] == "request" and now - last["t"] <= _f("OMI_WHERE_RECENT_S", RECENT_S):
+            where, sure, used = last["room"], "recent", [last]
+        elif last:
+            used = [last]
+    g = {"id": uuid.uuid4().hex[:8], "device": device, "room": where, "confidence": sure, "at": now,
+         "clues": [{"device": c["device"], "room": c["room"], "kind": c["kind"], "age_s": round(now - c["t"], 1)} for c in used]}
+    from . import guests
+    if not guests.on():
+        with _lock:
+            _open.append(g)
+            del _open[:-20]
+        _log("guess", g)
+    return g
+
+
+def _away() -> bool:
+    """OMI_WHERE_PERSON (a person entity) is not at home."""
+    from . import haact
+    who = os.environ.get("OMI_WHERE_PERSON")
+    return bool(who) and any(s.get("entity_id") == who and s.get("state") == "not_home" for s in haact._states_cache.get("states") or [])
+
+
+def reset() -> None:  # tests
+    with _lock:
+        _clues.clear()
+        _open.clear()

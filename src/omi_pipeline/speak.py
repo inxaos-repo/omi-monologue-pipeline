@@ -309,17 +309,47 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     if long:
         item["whole_sent"] = True
         threading.Thread(target=_send_whole, args=(item, full), daemon=True, name="speak-whole").start()
+    from . import aloud, turns
+    big = None if long or source in aloud.NOT_ANSWERS else aloud.for_worn(device, text)
     with _cv:
         _expire(item["queued_at"])
         _items[item["id"]] = item
-        _queues.setdefault(device, deque()).append(item["id"])
-        _cv.notify_all()
-    from . import turns
+        if not big:
+            _queue(item)
     turns.on_speak(device, item)
-    prerender(item)
-    if managed(device):
-        threading.Thread(target=_follow, args=(item,), daemon=True, name="speak-follow").start()
+    if big:
+        aloud.start(big, text, lambda res, began, ended: _was_aloud(item, res, began, ended))
+        return item
+    _render(item)
     return item
+
+
+def _queue(item: dict) -> None:  # under _cv
+    _queues.setdefault(item["device"], deque()).append(item["id"])
+    _cv.notify_all()
+
+
+def _render(item: dict) -> None:
+    prerender(item)
+    if managed(item["device"]):
+        threading.Thread(target=_follow, args=(item,), daemon=True, name="speak-follow").start()
+
+
+def _was_aloud(item: dict, res: str, began: float, ended: float) -> None:
+    """The room's big speakers had it. Only when it certainly wasn't sent does the phone say it."""
+    from . import turns
+    if res == "not sent":
+        with _cv:
+            item["queued_at"] = time.time()
+            _queue(item)
+        _render(item)
+    elif res == "said":
+        with _cv:
+            item["outcome"] = "said"
+        turns.on_played(item["id"], began, ended)
+    else:
+        _instead(item, "sent to the room's speakers, maybe not heard")
+        turns.on_played(item["id"], None, None)
 
 
 def _to_room(device: str, text: str, source: str, full: str, long: bool = False) -> dict:

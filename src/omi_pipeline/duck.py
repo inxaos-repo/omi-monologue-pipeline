@@ -111,6 +111,15 @@ def on_volume_call(entities: list[str], service: str, data: dict, before: bool, 
             release_for_volume(device)
         return
     v = data.get("volume_level")
+    if not getattr(_own, "on", False):
+        with _lock:
+            for d in (_dips[e] for e in entities if e in _dips and _dips[e].get("ours") is not None):  # it counts from the end of the announcement on
+                d.pop("by_hand", None)
+                if service == "volume_set" and isinstance(v, (int, float)):
+                    d.update(orig=float(v), cmd=True)
+                elif service in ("volume_up", "volume_down"):
+                    d.update(orig=min(1.0, max(0.0, d["orig"] + (0.0125 if service == "volume_up" else -0.0125))), cmd=True)
+            _save()
     if service != "volume_set" or not isinstance(v, (int, float)):
         return
     for e in entities:
@@ -199,7 +208,7 @@ def _save() -> None:  # under _lock
     if not p:
         return
     try:
-        o = {e: {k: d[k] for k in ("orig", "level", "t")} for e, d in {**_owed, **_dips}.items()}
+        o = {e: {k: d[k] for k in ("orig", "level", "t", "ours") if d.get(k) is not None} for e, d in {**_owed, **_dips}.items()}
         if not o:
             p.unlink(missing_ok=True)
             return
@@ -221,7 +230,7 @@ def recover() -> int:
     for e, d in old.items():
         if isinstance(d, dict) and time.time() - float(d.get("t", 0)) < KEEP_S:
             n += 1
-            _undo({"entity": e, "orig": float(d["orig"]), "level": float(d["level"]), "t": d["t"]}, None, "restart")
+            _undo({"entity": e, "orig": float(d["orig"]), "level": float(d["level"]), "t": d["t"], **({"ours": d["ours"]} if d.get("ours") else {})}, None, "restart")
     with _lock:
         _save()
     return n
@@ -297,6 +306,8 @@ def _arm(d: dict) -> None:  # under _lock
 
 def _talking(device: str) -> bool:
     """Bob's answer is still being said there."""
+    if device.startswith(VOICE):
+        return True  # release_voice always comes; the limit is OMI_DUCK_TALK_S
     from . import room, speak
     if speak.playing(device):
         return True
@@ -356,6 +367,68 @@ def on_turn_end(device: str | None) -> None:
         threading.Thread(target=restore, args=(device, "turn_end"), daemon=True, name="unduck").start()
 
 
+VOICE = "voice:"
+
+
+def hold_voice(entity: str, ours: float) -> str:
+    """Bob speaks through this player's own speakers next, at level ours. Whatever puts a level back meanwhile puts back the dip, so the dip stays until
+    release_voice. Without a dip the level now is remembered the same way."""
+    key = f"{VOICE}{time.time():.6f}"
+    with _io:
+        now = level(_get(entity))
+        with _lock:
+            d = _dips.get(entity)
+            if d is None and now is not None:
+                owed = _owed.pop(entity, None)
+                d = _dips[entity] = {"entity": entity, "orig": owed["orig"] if owed else now, "level": owed["level"] if owed else now, "holders": set(), "t": time.time(),
+                                     "timer": None, "flat": not owed}
+            if d is not None:
+                d["holders"].add(key)
+                d["ours"] = ours
+                _arm(d)
+                _save()
+    return key
+
+
+def release_voice(entity: str, key: str) -> None:
+    """The announcement is really over, and its player has put back the level it found."""
+    with _io:
+        with _lock:
+            d = _dips.get(entity)
+            if not d or key not in d["holders"]:
+                return
+            d["holders"].discard(key)
+            if any(h.startswith(VOICE) for h in d["holders"]):
+                return  # the next answer is waiting
+            by_hand = d.pop("by_hand", None)
+            if by_hand is not None:  # he turned the knob while Bob spoke: the music moves by as much
+                d["orig"] = round(max(0.05, min(d["orig"] + by_hand - d["ours"], d["orig"] + 0.10)), 4)
+            left, flat = set(d["holders"]), d.pop("flat", False)
+            _save()
+        if left:
+            if flat:  # he spoke again during the answer, and there was no dip yet
+                with _lock:
+                    d["level"] = round(d["orig"] * _ratio(), 2)
+                _set(entity, d["level"], None, "down")
+            return
+        _finish(entity, None, "voice_end")
+
+
+def on_level(data: dict) -> None:
+    """A state_changed event: someone turns the volume while Bob speaks through it."""
+    e = str(data.get("entity_id") or "")
+    with _lock:
+        d = _dips.get(e)
+        v = _reported(data.get("new_state")) if d and d.get("ours") is not None else None
+        if v is None or d.get("cmd"):
+            return
+        if abs(v - d["ours"]) <= NEAR:
+            d["raised"] = True
+            d.pop("by_hand", None)
+        elif d.get("raised") and abs(v - d["level"]) > NEAR:  # not the level the player puts back
+            d["by_hand"] = v
+
+
 def restore(device: str, why: str = "turn_end") -> bool:
     """This device is done. True if the volume was put back."""
     with _lock:
@@ -387,7 +460,7 @@ def _undo(d: dict, device: str | None, why: str, n: int = 0) -> bool:
             _owed[e] = d
         state = _get(e)
         now, gone = level(state), bool(state) and state.get("state") in ("unavailable", "unknown")
-        moved = now is not None and abs(now - d["level"]) > NEAR and abs(now - d["orig"]) > NEAR
+        moved = now is not None and all(abs(now - x) > NEAR for x in (d["level"], d["orig"], d.get("ours")) if x is not None) and not d.get("cmd")
         ok = not moved and not gone and _set(e, d["orig"], device, "restore")  # volume only: never resumes a paused player
         with _lock:
             if moved or ok or time.time() - d["t"] > KEEP_S:
@@ -434,7 +507,7 @@ def _look(d: dict, k: dict | None, device: str | None, n: int, again: bool) -> N
 def release_for_volume(device: str | None = None) -> None:
     """A volume, source or room command is about to run: put the real level back now (sync), and never again after it."""
     with _lock:
-        entities = list(_dips)
+        entities = [e for e, d in _dips.items() if not any(h.startswith(VOICE) for h in d["holders"])]  # else the level is Bob's voice right now
     for e in entities:
         _finish(e, device, "volume_cmd")
     with _lock:

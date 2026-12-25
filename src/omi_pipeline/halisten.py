@@ -18,7 +18,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from . import haact, hawire, ledger, media, room
+from . import duck, haact, hawire, ledger, media, room
 
 IGNORE_DOMAINS = {"system_log", "logbook", "persistent_notification", "recorder", "frontend", "browser_mod"}
 _status = {"connected": False, "events": 0, "logged": 0, "errors": 0, "last_error": None, "token_user": None}
@@ -37,7 +37,7 @@ def status() -> dict:
 
 
 def on_state(data: dict) -> None:
-    for f in (haact.apply_state_event, media.on_state, room.on_satellite):
+    for f in (haact.apply_state_event, media.on_state, room.on_satellite, duck.on_level):
         try:
             f(data)
         except Exception as e:  # noqa: BLE001 - never stop listening
