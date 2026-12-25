@@ -38,10 +38,37 @@ _SECRETLIKE = re.compile(rf"\b(?:{spoken._WHAT}|secrets?|(?:\w+)?codes?|combinat
                          r"|\b(?:card|account|routing|safe|gate|wi-?fi|bank|lock|alarm)\b[^.!?\n]{0,30}\b(?:numbers?|digits?|keys?|login)\b"
                          r"|\b(?:numbers?|digits?|keys?|login)\b[^.!?\n]{0,30}\b(?:card|account|safe|gate|wi-?fi|bank|lock|alarm)\b", re.I)
 # A line that names one of these stays out, whatever else it says: a value can look like a word, a year or a time ("the safe is 12:34").
-_GUARDED = re.compile(r"\b(?:wi-?\s?fis?|gates?|safes?|vaults?|alarms?|(?:\w+)?cards?|accounts?|(?:pass|pin)[ -]?(?:words?|codes?|phrases?|numbers?)?|pins?|(?:\w+)?codes?|keypads?|lock ?box(?:es)?|routers?|ssid)\b", re.I)
+_GUARDED = re.compile(r"\b(?:wi-?\s?fis?|gates?|safes?|vaults?|alarms?|(?:\w+)?cards?|accounts?|(?:pass|pin)[ -]?(?:words?|codes?|phrases?|numbers?)?|pins?|(?:\w+)?codes?|keypads?|lock ?box(?:es)?|routers?|ssid"
+                      r"|(?:log|sign)(?:s|ged|ging|ned|ning)?[ -]?(?:in|on)s?|dead ?bolts?|unlock(?:s|ed|ing)?|socials?|ssn)\b", re.I)
 # these only together with something that can be a value
-_DOORS = re.compile(r"\b(?:doors?|locks?|garage|network|hotspot|phone|bank|login|key)\b", re.I)
-_VALUE = re.compile(rf"\d|\b(?:{spoken._NUM})\b", re.I)
+_DOORS = re.compile(r"\b(?:doors?|locks?|garage|network|hotspot|phone|bank|key)\b", re.I)
+_TEENS = r"(?:ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fourty|fifty|sixty|seventy|eighty|ninety)"
+_VALUE = re.compile(rf"\d|\b(?:{spoken._NUM}|{_TEENS}|double|triple)\b", re.I)
+_RUN = re.compile(rf"\b(?:(?:\d+|{spoken._NUM}|{_TEENS}|double|triple|hundred|thousand)\b[ ,.-]*)+", re.I)
+
+
+def _spelled(s: str) -> bool:
+    """Four digits or more in one go, spelled or not: "double four seven seven", "forty eight twenty one", "4 8 2 1"."""
+    for m in _RUN.finditer(s):
+        n, more, tens = 0, 0, False
+        for w in re.findall(r"\d+|[a-z]+", m[0].lower()):
+            if w in ("double", "triple"):
+                more, tens = (1 if w == "double" else 2), False
+                continue
+            if w in ("hundred", "thousand"):
+                tens = False
+                continue
+            unit = bool(re.fullmatch(spoken._NUM, w))
+            if unit and tens and w not in ("zero", "oh"):  # the 8 of "forty eight" is in the two digits already
+                tens = False
+                continue
+            size = len(w) if w.isdigit() else 1 if unit else 2
+            n, more, tens = n + size + more * size, 0, w.endswith("ty")
+        if n >= 4:
+            return True
+    return False
+
+
 _MON3 = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
 # times, dates and years; any other four digits may be a code
 _HARMLESS = re.compile(rf"\b\d{{1,2}}:\d\d(?::\d\d)?(?: ?[ap]\.?m\b)?|\b\d{{3,4}} ?[ap]\.?m\b|\b\d{{1,2}}/\d{{1,2}}(?:/(?:\d\d)?\d\d)?\b|\b{_MON3} \d{{1,2}}(?:st|nd|rd|th)?\b|\b\d{{1,2}}(?:st|nd|rd|th)? (?:of )?{_MON3}\b"
@@ -202,7 +229,7 @@ def _quote(s) -> str:
 
 def _secret(rec: dict) -> bool:
     s = f"{rec.get('question') or ''}\n{rec.get('spoken') or ''}"
-    return bool(_GUARDED.search(s) or _DOORS.search(s) and _VALUE.search(s) or _SECRETLIKE.search(s) or _LONG.search(_HARMLESS.sub(" ", s)) or spoken._RANDOM.search(s) or any(r.search(x) for r in spoken._RULES for x in s.split("\n")))
+    return bool(_GUARDED.search(s) or _DOORS.search(s) and _VALUE.search(s) or _SECRETLIKE.search(s) or _LONG.search(_HARMLESS.sub(" ", s)) or _spelled(_HARMLESS.sub(" ; ", s)) or spoken._RANDOM.search(s) or any(r.search(x) for r in spoken._RULES for x in s.split("\n")))
 
 
 def _records(since: float, until: float) -> list[dict]:
