@@ -37,7 +37,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import trivia, followup, haact, ledger, media, mode, recent, room, roomcal, speak, voiceguard, musicmove
+from . import trivia, followup, haact, ledger, media, mode, recent, room, roomcal, said, speak, voiceguard, musicmove
 from . import status as qstatus
 from . import turns
 
@@ -80,7 +80,7 @@ class AnthropicAnswer:
         now = time.strftime("%A %Y-%m-%d %H:%M %Z", time.localtime())
         user = (f"Local time: {now}.\nRecent things Damon said before the question (may be noisy "
                 f"speech-to-text):\n{context[-3000:] or '(nothing)'}\n\n"
-                + (f"{mc}\n\n" if (mc := media_context(device)) else "") + f"Question: {question}")
+                + (f"{mc}\n\n" if (mc := media_context(device)) else "") + (f"{log}\n\n" if (log := said.note(question, device)) else "") + f"Question: {question}")
         body = {"model": model, "max_tokens": int(_f("OMI_ANSWER_MAX_TOKENS", "500")),
                 "system": voiceguard.room_read_only(room.name(device), not room.is_private(device)) if room.is_room(device)
                 else voiceguard.READ_ONLY_SYSTEM,
@@ -168,6 +168,7 @@ class OpenClawAnswer:
                 + ("Test turn: message nobody, start no helper.\n" if room.is_test(device) else "")
                 + (f"\nJust before (noisy speech-to-text):\n{context[-3000:]}\n" if context.strip() else "")
                 + (f"\n{mc}\n" if (mc := media_context(device)) else "")
+                + (f"\n{log}\n" if (log := said.note(question, device)) else "")
                 + (f"\n{cal}\n" if cal else "")
                 + f"\nThey said: {question}")
 
@@ -180,7 +181,8 @@ class OpenClawAnswer:
                 f"Damon asked this out loud via his Omi pendant (device {device}).\n"
                 f"Recent things he said before the question (noisy speech-to-text):\n"
                 f"{context[-3000:] or '(nothing)'}\n\n"
-                + (f"{mc}\n\n" if (mc := media_context(device)) else "") +
+                + (f"{mc}\n\n" if (mc := media_context(device)) else "")
+                + (f"{log}\n\n" if (log := said.note(question, device)) else "") +
                 f"Question: {question}\n\n"
                 f"How to answer:\n"
                 f"1. SPEED MATTERS (he is waiting, listening): if you can answer from what you already know, "
@@ -436,6 +438,8 @@ def _handle(device: str, wake: dict, be=None) -> dict:
     q = wake["question"]
     rec = {"ts": t0, "device": device, "question": q, "chunk": wake.get("chunk"),
            "detected_at": wake.get("detected_at")}
+    if not room.is_private(device):
+        rec["shared"] = True  # perhaps a guest: not quoted later as something Damon asked
     tr = turns.start(device, wake, t0)
     tid = tr.get("turn_id")
     if wake.get("ledger"):
