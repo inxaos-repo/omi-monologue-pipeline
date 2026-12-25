@@ -8,10 +8,14 @@ Endpoints (Bearer $OMI_INGEST_TOKEN):
   POST /v1/speak/test?device=D        queue a canned test line (body optional)  -> 202 {...}
   GET  /v1/speak/next?device=D&wait=25  long-poll: 200 {"id","text","voice","queued_at","audio"} or 204
   GET  /v1/speak/audio?id=ID          streams raw PCM s16le mono (X-Sample-Rate: 24000) from Higgs as it renders
+  GET  /v1/speak/result?id=ID&wait=20  {"state": waiting|playing|said|telegram|dropped|lost}; "said" = the phone reported that it played
   POST /v1/speak/played?device=D      body JSON {"id","ttfa_ms","played_ms","bytes"} -> 200 (logged + metrics)
 
 The queue is in-memory (utterances are ephemeral; a pod restart drops undelivered ones) and
 items expire after OMI_SPEAK_TTL_S (default 120s) so stale speech never plays late.
+
+A phone that can be woken (OMI_PHONE_WAKE, see phonewake.py) is followed line by line (_follow): it is woken if it isn't listening, must fetch
+the line within OMI_PHONE_FETCH_S (15), and must report that it played. Otherwise the text goes to Telegram, once, and is not spoken any more.
 
 Env: OMI_TTS_URL (e.g. http://<ix-host>:8040/v1/audio/speech; unset -> /v1/speak* return 503),
 OMI_TTS_MODEL (bosonai/higgs-tts-3-4b), OMI_TTS_VOICE (bob), OMI_SPEAK_TTL_S (120),
@@ -41,6 +45,8 @@ TEST_LINES = [
 _cv = threading.Condition()
 _queues: dict[str, deque] = {}
 _items: dict[str, dict] = {}
+_polls: dict[str, int] = {}  # polls open now
+_poll_end: dict[str, float] = {}
 
 
 def tts_url() -> str | None:
@@ -60,6 +66,32 @@ def max_chars() -> int:
 SHORT_TTL_SOURCES = ("voice-ack", "voice-confirm", "voice-ha", "voice-media", "voice-music-move",
                      "voice-answer", "voice-fast", "api", "followup")
 expired_log: list[dict] = []
+
+
+def managed(device: str | None) -> bool:
+    from . import phonewake
+    return phonewake.conf(device or "") is not None
+
+
+def _confirm_by(item: dict) -> float:
+    """By when a fetched line must have been reported as played: rendering, playing (about 15 characters a second) and some slack."""
+    return item["delivered_at"] + float(os.environ.get("OMI_PHONE_CONFIRM_S", "20")) + len(item.get("text", "")) / 10
+
+
+def _busy(device: str, now: float) -> bool:
+    """The phone is playing an earlier line, so it can't fetch the next one yet. Caller holds _cv."""
+    return any(v["device"] == device and v.get("delivered_at") and not v.get("outcome") and now < _confirm_by(v) for v in _items.values())
+
+
+def _too_old(item: dict, now: float) -> bool:
+    if now - item.get("queued_at", 0) > item_ttl(item):
+        return True
+    if not managed(item.get("device")):
+        return False
+    if _busy(item["device"], now):
+        item["since"] = now  # the time while it plays something else does not count
+        return False
+    return now - item.get("since", item.get("queued_at", 0)) > float(os.environ.get("OMI_PHONE_FETCH_S", "15"))
 
 
 def item_ttl(item: dict) -> float:
@@ -84,13 +116,17 @@ def _on_expired(item: dict, now: float) -> None:
     fallback = item.get("source") in ("voice-answer", "followup") and len(text) >= int(
         os.environ.get("OMI_SPEAK_EXPIRED_TG_MIN_CHARS", "60"))
 
+    ours = managed(item.get("device"))
+
     def bg():
         try:
             from . import turns
             turns.on_expired(item, age)
         except Exception:
             pass
-        if fallback:
+        if ours:
+            _instead(item, "not spoken, the phone didn't answer")
+        elif fallback:
             try:
                 from . import voiceguard
                 voiceguard.telegram_send(f"🔇 (not spoken, phone offline) {text}")
@@ -99,13 +135,102 @@ def _on_expired(item: dict, now: float) -> None:
     threading.Thread(target=bg, daemon=True).start()
 
 
+# Lines whose text is nowhere else. Media, light and approval lines have their own Telegram record, questions of outreach their own fallback.
+TEXT_SOURCES = ("api", "voice-answer", "followup", "voice-fast")
+
+
+def _instead(item: dict, why: str) -> None:
+    """Not heard, as far as we know: its text goes to Telegram, once. From here on it can't be played any more."""
+    with _cv:
+        if item.get("outcome"):
+            return
+        item["outcome"] = "sending"
+    ok = None
+    if item.get("source") in TEXT_SOURCES:
+        from . import voiceguard
+        try:
+            ok = voiceguard.telegram_send(f"🔇 ({why}) {item['text']}")
+        except Exception:  # noqa: BLE001
+            ok = False
+    with _cv:
+        item["outcome"] = "dropped" if ok is None else "telegram" if ok else "lost"
+        _cv.notify_all()
+    print(f"[omi-speak] {item['id']} ({why}): {item['outcome']}", flush=True)
+
+
+def on_played(item_id: str, data: dict) -> None:
+    """The phone's report. It also comes when playing failed, then without audio; and with part of it when the stream broke off."""
+    item = _items.get(item_id)
+    if not item or not managed(item.get("device")):
+        return
+    try:
+        got = float(data.get("bytes") or 0)
+    except (TypeError, ValueError):
+        got = 0
+    whole = item.get("pcm_bytes")  # None: we never got to the end of it ourselves
+    if got <= 0 or whole is None or got < 0.8 * whole:
+        threading.Thread(target=_instead, args=(item, "not fully spoken, playing it failed"), daemon=True).start()
+        return
+    with _cv:
+        if not item.get("outcome"):
+            item["outcome"] = "said"
+        _cv.notify_all()
+
+
+def audio_refused(item: dict | None) -> bool:
+    """No audio for a line that is gone, whose text went to Telegram, or that was fetched so long ago that it would still be playing when
+    its text goes there."""
+    if not item or item.get("outcome") not in (None, "said"):
+        return True
+    late = time.time() - item.get("delivered_at", time.time()) > float(os.environ.get("OMI_PHONE_AUDIO_S", "10"))
+    return late and managed(item.get("device"))
+
+
+def result(item_id: str, wait: float = 0) -> dict | None:
+    end = time.time() + max(0.0, min(wait, 30.0))
+    with _cv:
+        while True:
+            item = _items.get(item_id)
+            if not item:
+                return None
+            state = item.get("outcome") or ("playing" if item.get("delivered_at") else "waiting")
+            left = end - time.time()
+            if state not in ("waiting", "playing", "sending") or left <= 0:
+                return {"id": item_id, "state": "waiting" if state == "sending" else state}
+            _cv.wait(left)
+
+
+def _follow(item: dict) -> None:
+    """One line for a phone that can be woken, from the queue to "said" or Telegram."""
+    from . import phonewake
+    device, woken = item["device"], False
+    while True:
+        with _cv:
+            now = time.time()
+            _expire(now)
+            if item.get("delivered_at") or item.get("expired_at"):
+                break
+            quiet = not _polls.get(device) and not _busy(device, now) and now - _poll_end.get(device, 0) > 1.5  # else it asks by itself
+            if woken or not quiet or item.get("source") == "voice-ack":
+                _cv.wait(0.25)
+                continue
+        woken = True
+        phonewake.wake(device)
+    if item.get("expired_at"):
+        return  # _on_expired sees to it
+    with _cv:
+        while not item.get("outcome") and time.time() < _confirm_by(item):
+            _cv.wait(max(0.01, min(1.0, _confirm_by(item) - time.time())))
+    _instead(item, "maybe not heard, the phone didn't confirm it")
+
+
 def _expire(now: float) -> None:
     for d, q in _queues.items():
         for iid in list(q):
             it = _items.get(iid)
             if it is None:
                 q.remove(iid)
-            elif now - it.get("queued_at", 0) > item_ttl(it):
+            elif _too_old(it, now):
                 q.remove(iid)
                 it["expired_at"] = now
                 drop_prerender(iid)
@@ -145,6 +270,8 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     from . import turns
     turns.on_speak(device, item)
     prerender(item)
+    if managed(device):
+        threading.Thread(target=_follow, args=(item,), daemon=True, name="speak-follow").start()
     return item
 
 
@@ -213,6 +340,11 @@ class _PrerenderReader:
 
     def close(self):
         pass
+
+    @property
+    def broken(self) -> bool:
+        """The rendering stopped half-way, so the end of this audio is not the end of the line."""
+        return self._p.err is not None or self._p.cancelled
 
     def read(self, n: int = 8192) -> bytes:
         p = self._p
@@ -313,19 +445,25 @@ def enqueue_test(device: str) -> dict:
 def next_item(device: str, wait: float) -> dict | None:
     deadline = time.time() + max(0.0, min(wait, 55.0))
     with _cv:
-        while True:
-            _expire(time.time())
-            q = _queues.get(device)
-            if q:
-                item = _items.get(q.popleft())
-                if item:
-                    item["delivered_at"] = time.time()
-                    return item
-                continue
-            left = deadline - time.time()
-            if left <= 0:
-                return None
-            _cv.wait(left)
+        _polls[device] = _polls.get(device, 0) + 1
+        try:
+            while True:
+                _expire(time.time())
+                q = _queues.get(device)
+                if q:
+                    item = _items.get(q.popleft())
+                    if item:
+                        item["delivered_at"] = time.time()
+                        _cv.notify_all()
+                        return item
+                    continue
+                left = deadline - time.time()
+                if left <= 0:
+                    return None
+                _cv.wait(left)
+        finally:
+            _polls[device] -= 1
+            _poll_end[device] = time.time()
 
 
 def get(item_id: str) -> dict | None:

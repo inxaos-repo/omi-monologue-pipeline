@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -160,7 +161,35 @@ def done(i, text):
         a = ingest("/v1/speak?" + urllib.parse.urlencode({"device": r["device"]}), {"text": text})
     except OSError as e:
         return f"NOT said on the speaker ({e}). Tell Damon in Telegram."
-    return a.get("message") or ("NOT said on the speaker. Tell Damon in Telegram." if a.get("dropped") else "Said on the speaker.")
+    if a.get("message"):
+        return a["message"]
+    if a.get("dropped") or not a.get("id"):
+        return "NOT said on the speaker. Tell Damon in Telegram."
+    if not a.get("confirm"):
+        return "Handed to the speaker. Whether it was heard is not known."
+    return heard(a["id"], len(text))
+
+
+def heard(i, chars):
+    """Wait for the phone: it has 15 s to fetch the line and then reports that it played."""
+    end = time.time() + 40 + chars / 10
+    while time.time() < end:
+        try:
+            state = ingest(f"/v1/speak/result?id={i}&wait=20")["state"]
+        except urllib.error.HTTPError as e:
+            if e.code == 404:  # restarted meanwhile: the line is gone
+                return "NOT confirmed: the voice service restarted. Tell Damon in Telegram."
+            time.sleep(1)
+        except (OSError, KeyError):
+            time.sleep(1)
+        else:
+            if state == "said":
+                return "Said on the phone; it reported that it played."
+            if state == "telegram":
+                return "NOT confirmed as heard on the phone: the text was sent to Damon's Telegram instead. Don't send it again."
+            if state in ("lost", "dropped"):
+                return "NOT said, and not in Telegram either. Tell Damon in Telegram."
+    return "NOT confirmed as heard on the phone. Tell Damon in Telegram."
 
 
 def main():

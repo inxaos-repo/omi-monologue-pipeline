@@ -338,8 +338,8 @@ def tick(now: float | None = None) -> None:
             _try_speak(rec, now)
         elif rec["status"] == "spoken" and not rec.get("answered"):
             until = rec.get("window_until")
-            if until is None and now - rec.get("spoken_at", now) > _f("OMI_OUTREACH_PLAY_TIMEOUT_S", "90"):
-                until = now  # never reported played (phone offline): don't leave it hanging
+            if until is None:  # not reported played (phone offline): don't leave it hanging. A fixed moment, else it never comes
+                until = rec.get("spoken_at", now) + _f("OMI_OUTREACH_PLAY_TIMEOUT_S", "90")
             if until is not None and now > until + _f("OMI_OUTREACH_ANSWER_GRACE_S", "20"):
                 with _cond:
                     rec["status"] = "no-answer"
