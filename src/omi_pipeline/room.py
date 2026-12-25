@@ -181,10 +181,10 @@ def offer(item: dict) -> bool:
             t["lines"].append(item)
             _cv.notify_all()
     if not ok and one_brain(dev) and not is_test(dev) and item.get("source") == "api":
-        item["late_to"] = late(dev, item["text"])
+        item["late_to"] = late(dev, item.get("full") or item["text"])
     elif not ok and not is_test(dev) and item.get("source") not in ("api", "voice-ack"):
         from . import voiceguard  # made here, not by the agent: Telegram doesn't have it yet
-        voiceguard.telegram_send(f"🎙️ ({name(dev)} speaker, too late to say aloud) {item['text']}")
+        voiceguard.telegram_send(f"🎙️ ({name(dev)} speaker, too late to say aloud) {item.get('full') or item['text']}")
     return ok
 
 

@@ -82,7 +82,7 @@ class AnthropicAnswer:
                 f"speech-to-text):\n{context[-3000:] or '(nothing)'}\n\n"
                 + (f"{mc}\n\n" if (mc := media_context(device)) else "") + f"Question: {question}")
         body = {"model": model, "max_tokens": int(_f("OMI_ANSWER_MAX_TOKENS", "500")),
-                "system": voiceguard.ROOM_READ_ONLY_SYSTEM.format(room=room.name(device)) if room.is_room(device)
+                "system": voiceguard.room_read_only(room.name(device), not room.is_private(device)) if room.is_room(device)
                 else voiceguard.READ_ONLY_SYSTEM,
                 "messages": [{"role": "user", "content": user}]}  # no "tools": read-only by construction
         req = urllib.request.Request("https://api.anthropic.com/v1/messages", json.dumps(body).encode(),
@@ -120,13 +120,14 @@ class OpenClawAnswer:
                       f"that device exactly (it changes every time) and never use omi-phone. Speak first when you already "
                       f"know the answer: they are waiting and stop listening after about 20 seconds. Always say something, also to a remark or small talk "
                       f"(\"Glad to hear it.\"): without a line the speaker keeps waiting.")
-        cal = roomcal.note(question)
+        shared = not room.is_private(device)
+        cal = roomcal.note(question, shared=shared, tools=False)
         handoff = ("6. This is a test turn: never use sessions_send." if room.is_test(device) else
                    f"6. Only for a lookup you can't do yourself (never the calendar), hand off with sessions_send (sessionKey {MAIN_SESSION}), message = "
                    f"\"[Room speaker handoff, speaker NOT verified as Damon] Someone at the {room.name(device)} speaker asked: '<their "
                    f"words>'. Look things up only and report in Telegram. Anything that changes, sends, spends or deletes "
                    f"something: don't do it, ask Damon for his OK in Telegram first.\" Never write that Damon said it.")
-        return (f"[ROOM SPEAKER REQUEST]\n{voiceguard.ROOM_RULES.format(room=room.name(device))}\n\n"
+        return (f"[ROOM SPEAKER REQUEST]\n{voiceguard.room_rules(room.name(device), shared)}\n\n"
                 + (f"{context[-3000:]}\n\n" if context.strip() else "")
                 + (f"{mc}\n\n" if (mc := media_context(device)) else "")
                 + (f"{cal}\n\n" if cal else "") +
@@ -156,7 +157,7 @@ class OpenClawAnswer:
         """Every speaker, one prompt: only the facts of this turn. What Bob may do and say is in the voice AGENTS.md."""
         shared = not room.is_private(device)
         where = "his phone or pendant" if room.is_personal(device) else f"the {room.name(device)} speaker" if room.is_room(device) else f"the speaker {device}"
-        cal = "" if room.is_personal(device) else roomcal.note(question)
+        cal = "" if room.is_personal(device) else roomcal.note(question, shared=shared)
         music = musicmove.target(room.music(device) or "")
         return (f"[SPOKEN REQUEST]\n"
                 f"From: {where}. Heard by: {'everyone in the room' if shared else 'Damon'}. Speaker verified: no.\n"
