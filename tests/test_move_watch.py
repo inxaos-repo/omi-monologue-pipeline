@@ -209,7 +209,13 @@ def run_with(house, at, do):  # noqa: F811
         t[0] += s
         if t[0] >= at and not done:
             done.append(1); do()
-    return musicmove.execute(go("move the music to the loft"), device="omi-phone", get_state=house.get, sleep=sleep)
+
+    def get(e):  # Spotify shows the new place after 3.2 s, as on 2026-12-24
+        s = house.get(e)
+        if e == SP and t[0] < 3.2 and s["attributes"].get("source") == "Onkyo TX-NR686 ED2853":
+            s["attributes"]["source"] = "Pixel"
+        return s
+    return musicmove.execute(go("move the music to the loft"), device="omi-phone", get_state=get, sleep=sleep, waits=(2.0, 5.0, 4.0))
 
 
 def agent(svc, domain="media_player", **data):

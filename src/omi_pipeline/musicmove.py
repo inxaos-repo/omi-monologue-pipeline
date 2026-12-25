@@ -1,8 +1,9 @@
 """Voice 'play in the media room' / 'move the music to <room|group>'.
 
 Three ways, and "moved" is said only while the target really plays:
-- Music Assistant plays its own queue: that queue is handed over (song and position go along).
-- Spotify can see the target: pause, select the source, check it took, play. (Loft: the receiver's volume after that, Spotify resets it.)
+- Music Assistant plays its own queue: that queue is handed over (song and position go along). Spotify then says "playing" too, with the source
+  "Music Assistant Playback"; that is only where the queue gets its music, never a reason to go through Spotify. If the hand-over fails, it is said.
+- Spotify itself plays on one of its devices, and can see the target: pause, select the source, check it took, play. (Loft: the receiver's volume after that, Spotify resets it.)
 - Spotify can't see it: Music Assistant plays the same thing there. It can only load what it knows: the playlist by its exact name, from this
   song on, else the song alone. Spotify plays on until the new place has started, so a failed start costs nothing.
 After a failed start nothing is started again; the answer says what plays now.
@@ -126,6 +127,10 @@ def _at(name: str) -> str:
     return name if name in ("downstairs", "upstairs") else f"in {name}"
 
 
+def _to(name: str) -> str:
+    return name if name in ("downstairs", "upstairs") else f"to {name}"
+
+
 def _attr(s: dict | None, k: str):
     return ((s or {}).get("attributes") or {}).get(k)
 
@@ -227,6 +232,24 @@ _heard = [0, ""]  # how many spoken music commands came so far, and the last one
 _newest = 0  # the count at which the newest move began
 
 
+_moving: list[_Levels] = []  # moves under way
+
+
+def new_level(entity: str, level) -> None:
+    """A volume he asked for while a move runs: from then on that is the level the move keeps to, else it would undo it."""
+    try:
+        level = float(level)
+    except (TypeError, ValueError):
+        return
+    from . import duck
+    for lv in list(_moving):
+        for e in lv.before:
+            if e in (entity, duck.volume_of(entity)):
+                lv.before[e] = level
+            elif entity == SPOTIFY and lv.usual is not None:
+                lv.before[e] = level + 0.02  # Spotify and the receiver it plays on differ a little
+
+
 def _watch(levels: _Levels) -> None:
     global _watching
     seconds, every = float(os.environ.get("OMI_MOVE_WATCH_S", "30")), float(os.environ.get("OMI_MOVE_WATCH_EVERY_S", "0.5"))
@@ -295,7 +318,9 @@ def execute(cmd: dict, *, device=None, turn_id=None, transcript=None, caller=Non
         return {"handled": True, "ok": False, "spoken": "Couldn't move the music.",
                 "error": f"{type(e).__name__}: {e}"[:200]}
     finally:
-        if box and n == _newest:  # else the newer move has the watch
+        if box.get("moving") in _moving:
+            _moving.remove(box["moving"])
+        if "levels" in box and n == _newest:  # else the newer move has the watch
             _watch(box["levels"])
         with _lock:
             _busy.discard(cmd["source"])
@@ -310,12 +335,11 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
 
     def start(*a) -> dict:
         """A call after which music may play at the target, now or later, whatever it answers."""
-        before = dict(box)
+        had = "levels" in box
         box["levels"] = levels
         r = c(*a)
-        if r.get("gated"):  # not sent
-            box.clear()
-            box.update(before)
+        if r.get("gated") and not had:  # not sent
+            box.pop("levels")
         return r
 
     def plays(eid, ok=lambda s: True, tries=6, every=1.0):
@@ -331,6 +355,12 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
             if n == 2:
                 return True
         return False
+    def until(ok, most: float) -> None:
+        """Wait for Spotify to show it, `most` seconds at the longest; the check after it decides."""
+        for _ in range(max(1, int(most / 0.25))):
+            if ok(_state(get_state, SPOTIFY)) or _heard[0] != n:
+                return
+            sleep(0.25)
     duck.release_for_volume(device)  # the old room back to its level first; the new one has its own
     s = _state(get_state, SPOTIFY)
     try:
@@ -339,6 +369,8 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         st = []
     ma, where = _ma_player(st, cmd), _at(cmd["name"])
     levels = _Levels.of(cmd, ma, get_state, c)
+    box["moving"] = levels
+    _moving.append(levels)
 
     def left(entity: str, source: str | None = None) -> str:
         """The start failed: what plays now? It only looks. Nothing is started again: he may have paused it or picked another place
@@ -356,7 +388,7 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         if _heard[0] == n:
             return None
         why = {"pause": "You said pause", "stop": "You said stop"}.get(_heard[1].removeprefix("media_"), "Another music command came in")
-        return {"ok": False, "stopped": True, "error": f"stopped: {_heard[1]} came in", "spoken": f"{why}, so I didn't start it {where}."}
+        return {"ok": False, "stopped": True, "known": why != "Another music command came in", "error": f"stopped: {_heard[1]} came in", "spoken": f"{why}, so I didn't start it {where}."}
     was_playing = s.get("state") == "playing" and not media.is_feed(s)
     spotify_left = lambda: left(SPOTIFY, _attr(s, "source")) if was_playing else ""  # noqa: E731
     refused = {"ok": False, "gated": True, "error": "approval needed", "spoken": (  # noqa: E731
@@ -365,18 +397,21 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     failed = lambda err: {"ok": False, "error": err, "spoken": (  # noqa: E731
         f"Music Assistant couldn't start it {where}. Spotify sometimes refuses it for a few minutes after another device was paused, so try again shortly.")}
 
-    # 1. Music Assistant's own queue
-    queue = [p for p in st if _attr(p, "app_id") == "music_assistant" and p.get("state") == "playing"]
-    if ma and len(queue) == 1 and (media.is_feed(s) or s.get("state") not in ("playing", "paused")):
-        if queue[0]["entity_id"] == ma["entity_id"]:
+    # 1. Music Assistant's own queue: whatever it plays, or holds while Spotify is still set to feed it
+    queue = [] if was_playing else media.ma_queues(st, "playing") or (media.ma_queues(st, "paused") if media.is_feed(s) else [])
+    if len(queue) > 1:
+        return {"ok": False, "error": "several queues", "spoken": (media.several(st) or "Music is paused in more than one place.") + " I moved nothing."}
+    if queue:
+        if not ma:
+            return {"ok": False, "error": "no such Music Assistant player", "spoken": f"Music Assistant can't reach {cmd['name']} right now, so I left the music where it is."}
+        if queue[0]["entity_id"] == ma["entity_id"] and queue[0]["state"] == "playing":
             return {"ok": True, "already": True, "spoken": f"Already playing {where}."}
         src_id = queue[0]["entity_id"]
         r = start("transfer_queue", ma["entity_id"], {"source_player": src_id, "auto_play": True}, "music_assistant", _slow_call)
         if r.get("gated"):
             return refused
         if not r.get("ok") or not plays(ma["entity_id"], tries=20):
-            f = failed(r.get("error") or "target not playing")
-            return {**f, "spoken": f"{f['spoken']}{left(src_id)}"}
+            return {"ok": False, "error": r.get("error") or "target not playing", "spoken": f"Music Assistant couldn't move it {_to(cmd['name'])}.{left(src_id)}"}
         levels.settle()
         return {**done, "service": "music_assistant.transfer_queue", "entities": [ma["entity_id"]]}
 
@@ -385,15 +420,15 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     src = next((x for x in srcs if x == cmd["source"]), None) or next((x for x in srcs if _base(x) == _base(cmd["source"])), None)
     if src and _attr(s, "source") == src and s.get("state") == "playing":
         return {"ok": True, "already": True, "spoken": f"Already playing {where}."}
-    if src or not srcs:
+    if (src or not srcs) and not media.is_feed(s):  # a feed is no playback of its own; what it was fetching goes the third way
         src = src or cmd["source"]
         if s.get("state") == "playing":
             c("media_pause", SPOTIFY)
-            sleep(waits[0])
+            until(lambda x: x.get("state") != "playing", waits[0])
         r = start("select_source", SPOTIFY, {"source": src})
         if not r.get("ok"):
             return {"ok": False, "spoken": "Couldn't reach Spotify." + spotify_left(), "error": r.get("error")}
-        sleep(waits[1])
+        until(lambda x: _attr(x, "source") == src, waits[1])
         if gone := overtaken():
             return gone
         got = _attr(_state(get_state, SPOTIFY), "source")

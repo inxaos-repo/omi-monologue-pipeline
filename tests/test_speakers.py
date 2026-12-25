@@ -255,7 +255,9 @@ def test_it_goes_by_what_plays_and_two_rooms_stay_as_before(fed):
     put("media_player.tv", "playing", at="9", app_id="youtube")
     assert go("next")["entity"] == MA
     put("media_player.kitchen_ma", "playing", at="8", app_id="music_assistant")  # two rooms
-    assert go("next")["entity"] == SP
+    for c in ("next", "pause", "volume_up"):
+        r = go(c)
+        assert not r["ok"] and "2 places" in r["spoken"] and calls == []  # asked, not guessed
     put("media_player.kitchen_ma", "idle"); put("media_player.tv", "off"); put(MA, "paused")  # paused, and Spotify still says "playing"
     r = go("pause")
     assert not r["ok"] and r["spoken"] == "Nothing's playing." and calls == []

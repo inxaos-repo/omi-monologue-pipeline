@@ -156,16 +156,48 @@ def is_feed(state: dict | None) -> bool:
     return bool(src) and src == os.environ.get("OMI_MUSIC_FEED", "Music Assistant Playback")
 
 
+def _ma(p: dict) -> bool:
+    a = p.get("attributes") or {}
+    return a.get("app_id") == "music_assistant" or bool(a.get("mass_player_type"))
+
+
+def ma_queues(states: list[dict], *want: str) -> list[dict]:
+    """The Music Assistant players that own a queue in one of these states, one per queue. A group and all its members report the same
+    "playing" (2026-12-24 20:08: four players, one queue), and only the group can be moved or skipped as a whole."""
+    by: dict[str, list[dict]] = {}
+    for p in states:
+        if str(p.get("entity_id")).startswith("media_player.") and _ma(p) and p.get("state") in want:
+            by.setdefault(str((p.get("attributes") or {}).get("active_queue") or p["entity_id"]), []).append(p)
+    size = lambda p: len((p.get("attributes") or {}).get("group_members") or [])  # noqa: E731
+    return [max(ps, key=lambda p: ((p.get("attributes") or {}).get("mass_player_type") == "group", size(p), p.get("last_changed") or "")) for ps in by.values()]
+
+
+def several(states: list[dict]) -> str | None:
+    """Two or more queues play: what to say instead of guessing."""
+    on = ma_queues(states, "playing")
+    if len(on) < 2:
+        return None
+    names = [str((p.get("attributes") or {}).get("friendly_name") or p["entity_id"].split(".")[1].replace("_", " ")) for p in on]
+    return f"Music is playing in {len(on)} places: {', '.join(names[:-1])} and {names[-1]}. Tell me which one."
+
+
+def _single(players: list[dict]) -> list[dict]:
+    """Without what is only another view of a Music Assistant queue: members of a group, and the Cast entity of the same speaker."""
+    lead = {p["entity_id"] for s in ("playing", "paused") for p in ma_queues(players, s)}
+    ids = {str((p.get("attributes") or {}).get("active_queue") or "") for p in players if _ma(p)} - {""}
+    twin = lambda p: any(q in str((p.get("attributes") or {}).get("media_content_id") or "") for q in ids)  # noqa: E731
+    return [p for p in players if (p["entity_id"] in lead or p.get("state") not in ("playing", "paused") if _ma(p) else not twin(p))]
+
+
 def _fed(players: list[dict], cmd: str) -> tuple[bool, dict | None]:
     """While Spotify only feeds Music Assistant: -> (decided, the Music Assistant player that is meant). It goes by what really plays,
-    not by who asked. Not decided when two of them play (or none is known): then it is as if there were no feed. A paused one is only
+    not by who asked. Not decided when none is known: then it is as if there were no feed. A paused one is only
     meant while nothing else plays: with the TV on, "pause" and "louder" are for the TV."""
     if not any(is_feed(p) and p.get("state") in ("playing", "paused") for p in players):
         return False, None
-    ma = [p for p in players if (p.get("attributes") or {}).get("app_id") == "music_assistant"]
-    on, held = ([p for p in ma if p.get("state") == st] for st in ("playing", "paused"))
+    on, held = ma_queues(players, "playing"), ma_queues(players, "paused")
     if on:
-        return len(on) == 1, on[0]
+        return True, on[0] if len(on) == 1 else None  # two queues: nobody knows which; see several()
     others = [p for p in players if p.get("state") == "playing" and not is_feed(p)]
     if held and others:
         return True, max(others, key=lambda p: p.get("last_changed") or "")
@@ -215,7 +247,7 @@ def on_call(entities: list[str], service: str) -> None:
     if service == "media_pause":
         from . import haact
         try:
-            ma = [e for e in entities if ((haact.state_of(e) or {}).get("attributes") or {}).get("app_id") == "music_assistant"]
+            ma = [e for e in entities if _ma(haact.state_of(e) or {})]
         except Exception:  # noqa: BLE001 - the pause itself worked
             ma = []
         remember(ma[0] if len(ma) == 1 else None)
@@ -247,12 +279,13 @@ def _since(s: dict, t: float) -> bool:
 
 def resumable(states: list[dict]) -> dict | None:
     """The Music Assistant player paused by voice, if nothing plays now and nothing else was paused later."""
-    m = recall()
+    m, states = recall(), _single(states)
     if not m or any(s.get("state") == "playing" and not is_feed(s) and str(s.get("entity_id")).startswith("media_player.") for s in states):
         return None
     if any(s.get("state") == "paused" and _other(s, m["entity"]) and _since(s, m["t"]) for s in states):
         return None
-    return next((s for s in states if s.get("entity_id") == m["entity"] and s.get("state") in ("paused", "idle")), None)
+    group = lambda s: (s.get("attributes") or {}).get("mass_player_type") == "group"  # a stopped group is "off"  # noqa: E731
+    return next((s for s in states if s.get("entity_id") == m["entity"] and (s.get("state") in ("paused", "idle") or group(s) and s.get("state") == "off")), None)
 
 
 def to_resume(q: str) -> bool:
@@ -352,7 +385,7 @@ def agent_volume(domain: str, service: str, entities: list[str], data: dict, dev
 def resolve(states: list[dict], cmd: str) -> dict | None:
     """Active media_player: 'playing' first (fallback 'paused' for play/resume and also for
     previous/stop/volume/mute); several -> spotify_damon, then most recently changed. See _fed for Music Assistant."""
-    players = [s for s in states if s.get("entity_id", "").startswith("media_player.")]
+    players = _single([s for s in states if s.get("entity_id", "").startswith("media_player.")])
     decided, player = _fed(players, cmd)
     if decided:
         return player
@@ -433,6 +466,8 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
             own = by.get(room_player) or {}
             player = own if own.get("state") in (("playing", "paused") if cmd["cmd"] == "play" else ("playing",)) else (
                 cmd["cmd"] == "play" and resumable(st) or resolve(st, cmd["cmd"]))
+        if not (player and player["entity_id"] in (room_player, volume_player)) and (ask := several(st)):
+            return {"ok": False, "error": "several queues play", "spoken": ask}
         if not player:
             return {"ok": False, "error": "no active player", "spoken": "Nothing's playing."}
         if cmd["cmd"] == "play" and player.get("state") == "playing":  # ledger: already true -> no-op
@@ -441,6 +476,11 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
         if cmd["cmd"] in ("volume_up", "volume_down", "volume_set") and on_receiver(player["entity_id"]) and (
                 (player.get("attributes") or {}).get("volume_level") is None):
             return {"ok": False, "error": "receiver level unknown", "entity": player["entity_id"], "spoken": "I can't see how loud it is now, so I left it."}
+        if cmd["cmd"] in ("volume_up", "volume_set") and any(map(on_receiver, (player.get("attributes") or {}).get("group_members") or [])):
+            now = (player.get("attributes") or {}).get("volume_level")
+            if cmd["cmd"] == "volume_up" or now is None or cmd["level"] / 100 > now:  # one step for a group can be a big one for a member
+                return {"ok": False, "error": "group with a receiver", "entity": player["entity_id"],
+                        "spoken": "That's playing on several speakers, the receiver too, so I left it. Name the one to turn up."}
         svc, data, spoken = plan(cmd, player)
         from . import haact  # logged + context-attributed as bob_voice_fast
         d = {k: v for k, v in data.items() if k != "entity_id"}
@@ -448,6 +488,8 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
                        turn_id=turn_id, transcript=transcript)
         if not r.get("ok"):
             raise RuntimeError(r.get("error") or "call failed")
+        if svc == "volume_set":
+            musicmove.new_level(data["entity_id"], data["volume_level"])
         return {"ok": True, "context_id": r.get("context_id"), "service": f"media_player.{svc}", "entity": data["entity_id"], "data": data,
                 "spoken": spoken, "track_before": track(player)}
     except Exception as e:
