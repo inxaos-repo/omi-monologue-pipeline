@@ -510,7 +510,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         return rec
     sc = qstatus.classify(q) if qstatus.enabled() and haact.enabled() else None
     if sc:  # read-only quick status ("what's playing", "is the media room tv on"): no LLM round-trip
-        spoken = qstatus.answer(sc)
+        spoken = qstatus.answer(sc, device=device)
         if spoken:
             _say(device, spoken, "voice-status")
             rec.update(kind="status", status_cmd=sc, spoken=spoken, answer_latency_s=round(time.time() - t0, 2))
