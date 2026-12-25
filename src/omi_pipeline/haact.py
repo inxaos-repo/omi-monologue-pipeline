@@ -489,9 +489,10 @@ def _fetch_meta() -> dict:
     for e in ents:
         eid = e.get("entity_id", "")
         f = full.get(eid) or {}
-        area_id = e.get("area_id") or (devs.get(e.get("device_id") or "") or {}).get("area_id")
+        dev = devs.get(e.get("device_id") or "") or {}
+        area_id = e.get("area_id") or dev.get("area_id")
         al = [a for a in (f.get("aliases") or []) if isinstance(a, str) and a.strip()]
-        out[eid] = {"aliases": al, "area": areas.get(area_id) if area_id else None, "name": e.get("name")}
+        out[eid] = {"aliases": al, "area": areas.get(area_id) if area_id else None, "name": e.get("name"), "model": dev.get("model")}
     return out
 
 

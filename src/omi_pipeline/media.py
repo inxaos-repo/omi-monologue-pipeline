@@ -290,14 +290,40 @@ def _volume_keys(v) -> bool:
     return isinstance(v, (list, tuple)) and any(map(_volume_keys, v))
 
 
+def _members(entity: str, state: dict) -> list[str] | None:
+    """The other players in this group; [] = a group that doesn't show them (Cast); None = a single player."""
+    from . import haact
+    a = state.get("attributes") or {}
+    shown = [x for k in ("group_members", "entity_id") for x in (a.get(k) if isinstance(a.get(k), (list, tuple)) else [a.get(k)] if a.get(k) else [])]
+    if others := [str(x) for x in shown if x != entity]:
+        return others
+    if on_receiver(entity):
+        return None  # known, and it has its own limit
+    meta = haact.meta()
+    if a.get("mass_player_type") == "group" or not meta or "group" in str((meta.get(entity) or {}).get("model") or "").lower():
+        return []  # also when the registry can't be read: then nobody knows
+    return None
+
+
+def _ordinary(entity: str) -> bool:
+    """A single player that exists and is no receiver, none that plays on one, and not Spotify."""
+    from . import haact
+    try:
+        st = haact.state_of(entity)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(st) and entity.startswith("media_player.") and not on_receiver(entity) and _members(entity, st) is None
+
+
 def agent_volume(domain: str, service: str, entities: list[str], data: dict, device: str | None = None) -> str | None:
     """For the voice agent's own calls: why this one may not run, or None. The only way it can set a volume is media_player.volume_set
-    with a number, on single players named by their entity id; at most 10 % louder than now where a receiver may be behind it."""
+    with a number, on players named by their entity id; at most 10 % louder than now where a receiver may be behind it. A group only while
+    it shows its members and all of them are ordinary single players."""
     if (domain, service) != ("media_player", "volume_set"):
         return ("NOT DONE: a volume can only be set with media_player.volume_set. Leave it out of this call."
                 if domain != "siren" and _volume_keys(data) else None)
     from . import duck, haact
-    plain = "NOT DONE: name each player by its media_player entity id (no area, device, group or 'all'), with volume_level from 0 to 1 and nothing else."
+    plain = "NOT DONE: name each player by its media_player entity id (no area, device or 'all'), with volume_level from 0 to 1 and nothing else."
     try:
         want = float(data["volume_level"]) if set(data) == {"volume_level"} and not isinstance(data["volume_level"], bool) else -1
     except (TypeError, ValueError):
@@ -311,9 +337,10 @@ def agent_volume(domain: str, service: str, entities: list[str], data: dict, dev
             real = haact.state_of(duck.volume_of(e)) if on_receiver(e) else None
         except Exception:  # noqa: BLE001
             st = real = None
-        a = (st or {}).get("attributes") or {}
-        if not st or a.get("entity_id") or a.get("mass_player_type") == "group" or set(a.get("group_members") or []) - {e}:
+        if not st:
             return plain
+        if (group := _members(e, st)) is not None and not (group and all(map(_ordinary, group))):
+            return f"NOT DONE: {e} is a group whose speakers can't all be checked, or one of them is a receiver or Spotify. Name the speakers one by one."
         if on_receiver(e):
             cur = duck.level(real)
             if cur is None or want > cur + JUMP + 0.001:

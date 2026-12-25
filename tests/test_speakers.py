@@ -200,6 +200,7 @@ def fed(loft, monkeypatch):
             st[e] = (state or st.get(e, ("", 0))[0], st.get(e, ("", 0.5))[1]); more[e] = {**more.get(e, {}), **a}; changed[e] = at
         calls.clear(); ledger.reset(); duck._known.clear()
         monkeypatch.setitem(haact._states_cache, "states", haact.states()); monkeypatch.setitem(haact._states_cache, "t", 9e12)
+    monkeypatch.setattr(haact, "meta", lambda *a, **k: {"media_player.cast_group": {"model": "Google Cast Group"}, MA: {"model": "Receiver"}})
     put()
     return put, st, calls
 
@@ -415,7 +416,7 @@ FULL = {"volume_level": 1.0}
     ("media_player.volume_set", [], {"floor_id": "f", **FULL}), ("media_player.volume_set", [], {"label_id": "l", **FULL}), ("media_player.volume_set", [], {"target": {"entity_id": RX}, **FULL}),
     ("media_player.volume_set", ["all"], FULL), ("media_player.volume_set", [], {"entity_id": "all", **FULL}), ("media_player.volume_set", ["0123456789abcdef0123456789abcdef"], FULL), ("media_player.volume_set", [], FULL),
     ("media_player.volume_set", ["media_player.not_there"], {"volume_level": 0.1}), ("media_player.volume_set", ["group.all_players"], {"volume_level": 0.1}), ("media_player.volume_set", ["{{ x }}"], {"volume_level": 0.1}),
-    ("media_player.volume_set", ["media_player.g1"], {"volume_level": 0.1}), ("media_player.volume_set", ["media_player.g2"], {"volume_level": 0.1}), ("media_player.volume_set", ["media_player.g3"], {"volume_level": 0.1}),
+    ("media_player.volume_set", ["media_player.cast_group"], {"volume_level": 0.1}), ("media_player.volume_set", ["media_player.g1"], {"volume_level": 0.1}), ("media_player.volume_set", ["media_player.g2"], {"volume_level": 0.1}), ("media_player.volume_set", ["media_player.g3"], {"volume_level": 0.1}),
     *[("media_player.volume_set", [RX], {"volume_level": v}) for v in ("nan", float("nan"), "inf", float("inf"), -1, 5, None, True, "loud", [0.1])], ("media_player.volume_set", [RX], {}),
     ("media_player.volume_set", [TV, RX], FULL), ("media_player.volume_set", [SP], FULL), ("Media_Player.Volume_Set", [f"{TV}, {RX}"], FULL),
     ("scene.apply", [], {"entities": {RX: {"state": "on", "volume_level": 1.0}}}), ("scene.apply", [], {"entities": {SP: {"state": "playing", "VOLUME_LEVEL": 1.0}}}), ("scene.create", [], {"scene_id": "x", "entities": {RX: FULL}}),
@@ -423,7 +424,7 @@ FULL = {"volume_level": 1.0}
 ])
 def test_the_voice_agent_has_one_way_to_set_a_volume(fed, svc, ents, data):
     put, st, calls = fed
-    put(TV, "playing"); put("media_player.g1", "off", group_members=[MA, TV]); put("media_player.g2", "on", entity_id=[RX]); put("media_player.g3", "on", mass_player_type="group")
+    put(TV, "playing"); put("media_player.g1", "off", group_members=[MA, TV]); put("media_player.cast_group", "off"); put("media_player.g2", "on", entity_id=[RX]); put("media_player.g3", "on", mass_player_type="group")
     r = agent(svc, ents, data)
     assert not r["ok"] and calls == [] and (r.get("gated") or r["error"].startswith("NOT DONE"))
 
@@ -435,6 +436,59 @@ def test_what_the_voice_agent_may_still_do(fed):
         assert agent("media_player.volume_set", ents, {"volume_level": v})["ok"], ents
     for svc, d in (("media_player.volume_mute", {"is_volume_muted": True}), ("media_player.volume_down", {}), ("media_player.media_pause", {})):
         assert agent(svc, [RX], d)["ok"]
+
+
+G, K1, K2 = "media_player.downstairs", "media_player.kitchen", "media_player.hall"
+
+
+@pytest.fixture
+def group(fed):
+    put, st, calls = fed
+    for e in (K1, K2):
+        put(e, "idle", app_id="music_assistant", mass_player_type="player", group_members=[])
+
+    def ask(members, key="group_members", v=0.9, name=G, **a):
+        put(name, "off", mass_player_type="group", **{key: members, **a})
+        return agent("media_player.volume_set", [name], {"volume_level": v}), calls
+    return ask, put, st
+
+
+@pytest.mark.parametrize("key", ["group_members", "entity_id"])
+def test_a_group_of_ordinary_speakers_gets_its_volume(group, key):
+    ask, put, _ = group
+    for m in ([K1, K2], [K1], [G, K1, K2]):  # some lists name the group itself too
+        r, calls = ask(m, key)
+        assert r["ok"] and calls == [(G, "volume_set", 0.9)]
+
+
+@pytest.mark.parametrize("key", ["group_members", "entity_id"])
+@pytest.mark.parametrize("bad", [None, [], [G], [K1, RX], [K1, MA], [K1, SP], [K1, "media_player.gone"], [K1, "media_player.inner"], [K1, "media_player.cast_group"], [K1, "light.x"], [K1, 7]])
+def test_a_group_with_anything_else_in_it_does_not(group, key, bad):
+    ask, put, _ = group
+    put("media_player.inner", "idle", group_members=[K2]); put("media_player.cast_group", "idle"); put("light.x", "on")
+    r, calls = ask(bad, key)
+    assert not r["ok"] and calls == [] and "one by one" in r["error"]
+
+
+def test_the_members_are_those_at_call_time(group):
+    ask, put, _ = group
+    assert ask([K1, K2])[0]["ok"] and not ask([K1, K2, MA])[0]["ok"] and ask([K2])[0]["ok"]
+    r, calls = ask([K1], v=0.2); calls.clear()
+    assert not agent("media_player.volume_set", [G, RX], {"volume_level": 1.0})["ok"] and calls == []  # next to a receiver: its limit holds
+
+
+def test_a_leader_of_synced_players_is_a_group(group):
+    ask, put, _ = group
+    put(K1, "playing", group_members=[K1, K2])
+    assert agent("media_player.volume_set", [K1], {"volume_level": 0.9})["ok"]
+    put(K1, "playing", group_members=[K1, MA])
+    assert not agent("media_player.volume_set", [K1], {"volume_level": 0.9})["ok"]
+
+
+def test_without_the_registry_nothing_hidden_is_assumed_harmless(group, monkeypatch):
+    ask, put, _ = group
+    monkeypatch.setattr(haact, "meta", lambda *a, **k: {})
+    assert not agent("media_player.volume_set", [K1], {"volume_level": 0.1})["ok"]
 
 
 def test_a_player_is_compared_with_its_receiver(fed):
