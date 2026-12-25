@@ -131,7 +131,7 @@ def test_guest_mode_is_one_switch_and_voice_cannot_end_it(env):  # noqa: F811
 
 def test_guest_mode_over_http(srv):  # noqa: F811
     get = lambda p: json.loads(urllib.request.urlopen(urllib.request.Request(srv + p, headers={"authorization": f"Bearer {TOKEN}"})).read())  # noqa: E731
-    assert get(f"/v1/speaker?device={PE}") == {"private": True, "name": "living room"} and get("/v1/speaker?device=x") == {"private": False, "name": None} and get("/v1/mode")["guests"] is False
+    assert get(f"/v1/speaker?device={PE}") == {"private": True, "name": "living room", "screen": None} and get("/v1/speaker?device=x") == {"private": False, "name": None, "screen": None} and get("/v1/mode")["guests"] is False
     post(f"{srv}/v1/mode/command", {"text": "/guests on", "source": "telegram"})
     assert get(f"/v1/speaker?device={PE}")["private"] is False and get("/v1/mode")["guests"] is True
 

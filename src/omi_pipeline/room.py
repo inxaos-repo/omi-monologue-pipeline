@@ -55,7 +55,8 @@ def _first() -> list[str]:
 
 def speakers() -> dict[str, dict]:
     """Room speakers: device -> {satellite, name, music}. OMI_ROOM_SPEAKERS is JSON:
-    {"loft-speaker": {"satellite": "assist_satellite.x", "name": "Loft", "music": "loft", "player": "media_player.y"}}.
+    {"loft-speaker": {"satellite": "assist_satellite.x", "name": "Loft", "music": "loft", "player": "media_player.y", "screen": "ecaz"}}.
+    screen = the screen in that room, meant when no screen is named.
     music = a musicmove target that is meant when no room is named; player = the room's own player, turned down while it listens. The ones in OMI_ROOM_DEVICES share OMI_ROOM_NAME and OMI_ROOM_SATELLITE."""
     out = {d: {"name": os.environ.get("OMI_ROOM_NAME", "living room"), "satellite": os.environ.get("OMI_ROOM_SATELLITE", "")} for d in _first()}
     try:
@@ -77,6 +78,10 @@ def name(device: str | None = None) -> str:
 
 def music(device: str | None) -> str | None:
     return _conf(device).get("music")
+
+
+def screen(device: str | None) -> str | None:
+    return _conf(device).get("screen")
 
 
 def player(device: str | None) -> str | None:

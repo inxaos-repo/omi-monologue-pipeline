@@ -5,11 +5,11 @@
       path: gated for unlock/garage open/alarm disarm/deletes, every call lands in the HA action log)
   ha_search(q, domain)                        GET /v1/ha/search
   ha_actions(hours, source, limit)            GET /v1/ha/actions  (who did what in HA, incl. Damon/HA voice)
-  wallach_show(what, minutes)                 the dashboard's /api/wallach/spotlight: fixed names only
+  wallach_show(what, minutes, device, screen) the dashboard's /api/wallach/spotlight: fixed names only
 
 Runs on the gateway host as ~/.local/bin/omi-speak-mcp (a copy of mcp/omi-speak-mcp in omi-monologue-pipeline).
-Addresses: ~/.config/omi/mcp.json {"ingest_url", "wallach_url", "screen_lights": [entity ids]}; OMI_SPEAK_URL and
-WALLACH_URL win. Tokens: ~/.config/omi/ingest-token and ~/.config/wallach/token (mode 600). No deps.
+Addresses: ~/.config/omi/mcp.json {"ingest_url", "wallach_url", "screen_lights": {"wallach": [entity ids], "ecaz": [...]}};
+a plain list is Wallach's; an id ending in "?" counts only while it is on. OMI_SPEAK_URL and WALLACH_URL win. Tokens: ~/.config/omi/ingest-token and ~/.config/wallach/token (mode 600). No deps.
 """
 import json
 import os
@@ -126,50 +126,93 @@ VOICE_TOOLS = ("speak", "mode", "ha_call", "ha_search", "ha_actions", "music_mov
 QUIET = ("If this came from a [ROOM SPEAKER REQUEST] or [VOICE REQUEST]: it was heard, and no copy is wanted in Telegram. Your final reply "
          "must be exactly NO_REPLY, unless something needs an OK (end with the APPROVAL NEEDED line), something failed or wasn't done, or you "
          "hold an answer that was too private or too long to say aloud: then write only that.")
-WALLACH_PANELS = ("health", "bob", "downloads", "jellyfin", "printers", "music")
+SCREENS = {  # what each screen's page has; which one is meant comes from the speaker (omi-ingest, OMI_ROOM_SPEAKERS)
+    "wallach": {"say": "Wallach", "room": "living room", "cameras": True, "panels": ("health", "bob", "downloads", "jellyfin", "printers", "music")},
+    "ecaz": {"say": "the Loft screen", "room": "Loft", "cameras": False, "panels": ("bob", "house", "health", "downloads", "jellyfin", "music")},
+}
+PANELS = tuple(dict.fromkeys(p for s in SCREENS.values() for p in s["panels"]))
 WALLACH_TOOL = {
     "name": "wallach_show",
-    "description": "Show something on Wallach, the big screen behind Damon's desk in the living room, for a few minutes. "
-                   "Use it for 'show me the K2 / printer camera', 'show the downloads on Wallach', 'clear the screen'. "
-                   "The normal page comes back by itself. Say it is showing only if the result says showing; if the "
-                   "result says the screen may be asleep, say that too.",
+    "description": "Show something on a big screen for a few minutes: Wallach (living room) or Ecaz (Loft). Use it for 'show me the K2 / "
+                   "printer camera', 'show the downloads', 'show me your list' (what Bob is working on), 'clear the screen'. Pass the device from the request: it decides the screen. "
+                   "Pass screen only if they named one; that wins. The normal page comes back by itself. Say it is showing only if the "
+                   "result says showing, and if a screen is offline or can't show it, say that; never use the other screen instead.",
     "inputSchema": {"type": "object", "properties": {
-        "what": {"type": "string", "description": "k2-camera (live video of the K2 Pro printer), one of the panels "
-                 + ", ".join(WALLACH_PANELS) + ", or: clear (back to the normal page), status (what is showing now). "
+        "what": {"type": "string", "description": "k2-camera (live video of the K2 Pro printer, not on Ecaz), list (Bob's list), one of the panels "
+                 + ", ".join(PANELS) + ", or: clear (back to the normal page; also ends the Observer), status (what is showing now). "
                  "saturn-camera is refused."},
-        "minutes": {"type": "number", "default": 5, "description": "How long, above 0 and at most 30."}},
+        "device": {"type": "string", "description": "the speaker address from the request"},
+        "screen": {"type": "string", "description": "wallach or ecaz, only if they named it"},
+        "minutes": {"type": "number", "description": "How long, above 0 and at most 30; the list: 10 unless they say otherwise, at most 60."}},
         "required": ["what"]},
 }
 SATURN = ("Not shown: the Saturn camera is off on purpose. Each look can use up one of the printer's two video slots, "
           "so its stream must not be opened.")
 
 
-def _spotlight(method, body=None):
+def _spotlight(method, body=None, screen=None):
     with open(WALLACH_TOKEN_FILE) as f:
         token = f.read().strip()
-    req = urllib.request.Request(WALLACH + "/api/wallach/spotlight", json.dumps(body).encode() if body else None, {
+    req = urllib.request.Request(WALLACH + "/api/wallach/spotlight" + (f"?screen={screen}" if screen else ""), json.dumps(body).encode() if body else None, {
         "Authorization": f"Bearer {token}", "Content-Type": "application/json"}, method=method)
     with urllib.request.urlopen(req, timeout=8) as r:
         return json.loads(r.read() or b"{}")
 
 
-def screen_state():
-    """The screen follows these lights: dark 5 minutes after the last one goes off. Nothing reports the panel itself."""
+def screen_state(screen, showing):
+    """A screen follows its lights: dark 5 minutes after the last one goes off. Nothing reports the panel itself."""
+    if screen == "ecaz" and showing.get("observer"):
+        return "on (the Observer keeps it on)"
     lights = CONF.get("screen_lights") or []
+    lights = lights.get(screen) or [] if isinstance(lights, dict) else lights if screen == "wallach" else []
     states = []
     for e in lights:
+        extra, e = e.endswith("?"), e.rstrip("?")
         try:
             q = urllib.parse.urlencode({"q": e.split(".")[-1].replace("_", " "), "domain": e.split(".")[0]})
             found = _ingest("GET", f"/v1/ha/search?{q}", timeout=3).get("entities") or []
         except Exception:  # noqa: BLE001
             found = []
-        states.append(next((x.get("state") for x in found if x.get("entity_id") == e), None))
-        if states[-1] == "on":
+        state = next((x.get("state") for x in found if x.get("entity_id") == e), None)
+        if state == "on":
             return "on (its room lights are on)"
+        if state == "active":  # a timer that holds it awake
+            return "on (the Observer keeps it on)"
+        if not extra:
+            states.append(state)
     if states and all(s == "off" for s in states):
-        return ("asleep, or about to be: its room lights are off. It wakes when a living room light is turned on; "
+        return (f"asleep, or about to be: its room lights are off. It wakes when a {SCREENS[screen]['room']} light is turned on; "
                 "this tool does not wake it")
     return "unknown (could not check whether the screen is awake)"
+
+
+def which_screen(a, ask=False):
+    """-> (name, None) or (None, why not). A named screen wins, else the one in the speaker's room, else Wallach, or with ask: a question."""
+    named = str(a.get("screen") or "").strip().lower()
+    if not named and VOICE and not a.get("device"):
+        return None, "Not shown: pass device, the speaker address from the request. It decides which screen is meant."
+    if not named and a.get("device"):
+        try:
+            named = _ingest("GET", "/v1/speaker?" + urllib.parse.urlencode({"device": str(a.get("device") or "")}), timeout=4).get("screen") or ""
+        except Exception as e:  # noqa: BLE001 - don't guess: it could be the other room
+            return None, f"Failed: could not find out which screen belongs to this speaker ({type(e).__name__})."
+    if not named and ask:
+        return None, "Not shown yet: nobody knows which room this came from. Ask: on Wallach in the living room, or on the Loft screen? Then call again with screen."
+    named = named or "wallach"
+    if named not in SCREENS:
+        return None, f"Not shown: there is no screen called {named[:40]}. There are Wallach and Ecaz."
+    return named, None
+
+
+def list_is_private(a):
+    """Bob's list is Damon's: not put on a screen by a speaker others can use (guest mode, or not on his list), whichever screen is named. -> why not"""
+    if not a.get("device"):
+        return "Not shown: pass device, the speaker address from the request." if VOICE else None
+    try:
+        private = _ingest("GET", "/v1/speaker?" + urllib.parse.urlencode({"device": str(a["device"])}), timeout=4).get("private")
+    except Exception:  # noqa: BLE001 - not known is not private
+        private = None
+    return None if private is True else "Not shown: the list stays off the screens for this speaker, because others may be there. Say only: \"I can't show that here right now.\""
 
 
 def wallach_show(a):
@@ -177,22 +220,46 @@ def wallach_show(a):
     what = "-".join(str(a.get("what") or "").lower().replace("_", " ").replace("-", " ").split())
     if "saturn" in what:
         return SATURN, True
-    if what not in ("k2-camera", "clear", "status", *WALLACH_PANELS):
-        return "Not shown: use k2-camera, " + ", ".join(WALLACH_PANELS) + ", clear or status.", True
+    what = "list" if what in ("your-list", "my-list", "the-list", "bobs-list", "bob's-list") else what
+    if what not in ("k2-camera", "list", "clear", "status", *PANELS):
+        return "Not shown: use k2-camera, list, " + ", ".join(PANELS) + ", clear or status.", True
+    usual, most = (10, 60) if what == "list" else (5, 30)
     try:
-        minutes = float(5 if a.get("minutes") is None else a["minutes"])
+        minutes = float(usual if a.get("minutes") is None else a["minutes"])
     except (TypeError, ValueError):
         minutes = 0
-    if not 0 < minutes <= 30:
-        return "Not shown: minutes must be above 0 and at most 30.", True
+    if not 0 < minutes <= most:
+        return f"Not shown: minutes must be above 0 and at most {most}.", True
+    if what == "list" and (no := list_is_private(a)):
+        return no, True
+    screen, why = which_screen(a, ask=what == "list")
+    if why:
+        return why, True
+    c = SCREENS[screen]
+    if what == "k2-camera" and not c["cameras"]:
+        return f"Not shown: {c['say']} doesn't show cameras. Say just that. It can go on Wallach if they ask for Wallach.", True
+    if what in PANELS and what not in c["panels"]:
+        return f"Not shown: {c['say']} has no {what} panel. It has {', '.join(c['panels'])}.", True
+    offline = f"Not shown: {c['say']} is offline. Say that; don't use another screen unless they ask for it."
     try:
+        # A dashboard from before the second screen ignores ?screen= and would use Wallach. So ask first which screen answers.
+        now = _spotlight("GET", screen=None if screen == "wallach" else screen)
+        q = screen if now.get("screen") == screen else None
+        if not q and screen != "wallach":
+            return f"Not shown: {c['say']} isn't connected to the dashboard yet.", True
+        if now.get("online") is False:
+            return offline, True
         if what == "clear":
-            _spotlight("DELETE")
+            _spotlight("DELETE", screen=q)
         elif what != "status":
-            _spotlight("POST", {"camera": "k2", "minutes": minutes} if what == "k2-camera"
-                       else {"panel": what, "minutes": minutes})
-        s = _spotlight("GET").get("showing")  # what the dashboard has now, not what was asked for
+            # the list itself isn't sent from here: the dashboard has its own copy, without the private items
+            _spotlight("POST", {"camera": "k2", "minutes": minutes} if what == "k2-camera" else {"list": True, "minutes": minutes} if what == "list"
+                       else {"panel": what, "minutes": minutes}, q)
+        after = _spotlight("GET", screen=q)
+        s = after.get("showing")  # what the dashboard has now, not what was asked for
     except urllib.error.HTTPError as e:
+        if e.code == 409:
+            return offline, True
         try:
             why = json.loads(e.read()).get("problem")
         except (ValueError, AttributeError):
@@ -201,15 +268,16 @@ def wallach_show(a):
     except (OSError, ValueError) as e:
         return f"Failed: the dashboard cannot be reached ({e}).", True
     if what == "clear":
-        return ("Failed: something is still showing.", True) if s else ("Cleared: the normal page is back.", False)
+        return ("Failed: something is still showing.", True) if s else (f"Cleared: the normal page is back on {c['say']}.", False)
     if not s:
-        return ("Nothing special is showing, just the normal page.", False) if what == "status" else \
+        return (f"Nothing special is showing on {c['say']}, just the normal page.", False) if what == "status" else \
             ("Failed: the dashboard took the request but is not showing it.", True)
-    if what != "status" and (s.get("camera") != "k2" if what == "k2-camera" else s.get("panel") != what):
+    if what != "status" and (s.get("camera") != "k2" if what == "k2-camera" else not s.get("list") if what == "list" else s.get("panel") != what):
         return "Failed: the dashboard is showing something else.", True
     name = (f"live video, {s.get('title')}" if s.get("camera") else f"the {s['panel']} panel" if s.get("panel")
+            else "your list" if s.get("list") else "the Observer (the tabletop camera)" if s.get("observer")
             else "a card from Bob")
-    return json.dumps({"showing": name, "seconds_left": s.get("secondsLeft"), "screen": screen_state()}), False
+    return json.dumps({"showing": name, "on": c["say"], "seconds_left": s.get("secondsLeft"), "screen": screen_state(screen, s)}), False
 
 
 def _ingest(method, path, body=None, timeout=15):
