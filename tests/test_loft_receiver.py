@@ -233,6 +233,55 @@ def test_silent_mode_meanwhile_the_phone_is_quiet_too(monkeypatch, h):
     omi(h); assert until(lambda: h.tg) and queued() == [] and h.said == [] and len(h.tg) == 1
 
 
+# --- he speaks again before the clip is ready (review of 2026-12-25)
+def again(kind, h):
+    if kind == "stop":  # at the speaker: the music stops, and that must not make the PineVoice read the old answer
+        where.note(PINE, "wake"); h.playing = "paused"
+    elif kind == "question":
+        where.note(PINE, "wake"); where.asked(PINE, "What time is it?")
+    else:  # to the phone
+        where.asked(OMI, "Stop."); h.playing = "paused"
+
+
+@pytest.mark.parametrize("kind", ["stop", "question", "phone"])
+@pytest.mark.parametrize("who", ["room", "omi", "late"])
+def test_an_old_answer_is_said_nowhere(monkeypatch, h, kind, who):
+    h.render = lambda: again(kind, h) or 9000
+    if who == "room":
+        dip(); ask(monkeypatch, LONG)
+    elif who == "omi":
+        where.note(PINE, "wake", t=time.time() - 4); omi(h, LONG)
+    else:
+        room.late(PINE, LONG)
+    assert over(h) and until(lambda: h.tg); time.sleep(0.2)
+    assert h.said == [] and h.ann == [] and queued() == [] and len(h.tg) == 1 and aloud.OVERTAKEN in str(h.tg[0]) and "maybe not heard" not in str(h.tg[0]) and h.v == pytest.approx(57 / 80)
+
+
+def test_the_new_answer_is_said_and_the_old_one_is_not(monkeypatch, h):
+    def render():
+        h.render = None; again("question", h); aloud.start(aloud.target("Loft", "It is ten."), "It is ten.", lambda *a: None); return 9000
+    h.render = render; dip(); ask(monkeypatch, LONG); assert over(h) and h.said == ["It is ten."] and until(lambda: len(h.tg) == 1) and h.ann == []
+
+
+def test_an_answer_that_waits_behind_another_is_overtaken_too(monkeypatch, h):
+    got = []; h.clip = 0.5; aloud.start(aloud.target("Loft", "First."), "First.", lambda *a: None); assert until(lambda: h.said == ["First."])
+    aloud.start(aloud.target("Loft", "Second."), "Second.", lambda r, *_: got.append(r)); where.note(PINE, "wake"); assert over(h) and got == ["overtaken"] and h.said == ["First."] and len(h.clips) == 1
+
+
+def test_what_he_asked_before_is_not_newer(monkeypatch, h):
+    where.note(PINE, "wake"); where.asked(PINE, "x"); where.asked(OMI, "x"); time.sleep(0.02); dip(); ask(monkeypatch); assert over(h) and len(h.said) == 1 and h.tg == []
+
+
+def test_another_room_does_not_stop_it(h):
+    t = time.time() - 1; where.note("elsewhere", "wake", room="Living Room"); assert not where.newer("Loft", t); where.note(PINE, "wake"); assert where.newer("Loft", t)
+
+
+@pytest.mark.parametrize("back", [0.0, 0.3])
+def test_the_hold_ran_out_and_the_player_puts_the_dip_back_later(monkeypatch, h, quick, back):
+    dip(); key = duck.hold_voice(RX, 0.8); h.set(0.8); duck._finish(RX, None, "timeout"); assert until(lambda: not duck._dips and not duck._owed)
+    h.set(0.14) if not back else None; duck.release_voice(RX, key); time.sleep(back); h.set(0.14); assert until(lambda: h.v == pytest.approx(57 / 80), 1)
+
+
 # --- when, and when not
 @pytest.mark.parametrize("change", ["paused", "idle", "off", "guests", "silent", "setting", "question", "pause", "move"])
 def test_otherwise_the_speaker_he_asked(monkeypatch, h, change):

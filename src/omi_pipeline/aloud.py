@@ -75,19 +75,24 @@ def for_worn(device: str, text: str | None = None, kind: str | None = None) -> d
     return target(room, text, kind) if text is not None else usable(room)
 
 
+OVERTAKEN = "not said, because you spoke again before it was ready"
+
+
 def start(t: dict, text: str, done) -> threading.Thread:
-    """Beside the turn. done(result, began, ended): said | unknown (sent, no answer) | not sent."""
+    """Beside the turn. done(result, began, ended): said | unknown (sent, no answer) | not sent | overtaken (he spoke again before it could begin)."""
     from . import duck
     key = duck.hold_voice(t["volume"], t["level"], most=90 + len(text) / 5)  # before the turn ends: the music must not come up in between
 
+    asked = time.time()
+
     def work():
-        began, res = time.time(), "not sent"
+        began, res = asked, "not sent"
         try:
             with _lock:
                 one = _one.setdefault(t["player"], threading.Lock())
             with one:
                 began = time.time()
-                res = _say(t, text)
+                res = _say(t, text, asked)
         except Exception as e:  # noqa: BLE001
             print(f"[omi-aloud] {type(e).__name__}: {e}", flush=True)
         finally:
@@ -115,10 +120,17 @@ def ready(text: str, tts: str) -> bool:
     return False
 
 
-def _say(t: dict, text: str) -> str:
-    from . import haact
+def _say(t: dict, text: str, asked: float) -> str:
+    from . import haact, where
+    if where.newer(t["room"], asked):  # it waited behind another answer
+        return "overtaken"
     tts = t.get("tts", "tts.xtts_bridge")
-    if not usable(t["room"]) or not ready(text, tts):
+    if not usable(t["room"]):
+        return "not sent"
+    clip = ready(text, tts)
+    if where.newer(t["room"], asked):  # "stop", or the next question: nobody wants the old answer now, on any speaker
+        return "overtaken"
+    if not clip:
         return "not sent"
     if not usable(t["room"]):  # guests or silent mode since then, or the music has stopped: Music Assistant would switch the player on for this
         return "not sent"

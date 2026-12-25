@@ -401,6 +401,7 @@ def on_turn_end(device: str | None) -> None:
 
 
 VOICE = "voice:"
+_held: dict[str, dict] = {}  # an answer's hold -> the dip it held, for when it ends after the dip's own limit
 
 
 def hold_voice(entity: str, ours: float, most: float = 0.0) -> str:
@@ -419,6 +420,7 @@ def hold_voice(entity: str, ours: float, most: float = 0.0) -> str:
                 d["holders"].add(key)
                 d["ours"] = ours
                 d["until"] = max(d.get("until", 0), time.time() + most)
+                _held[key] = {"entity": entity, "orig": d["orig"], "level": d["level"], "t": d["t"]}
                 _arm(d)
                 _save()
     return key
@@ -430,7 +432,12 @@ def release_voice(entity: str, key: str) -> None:
         with _lock:
             d = _dips.get(entity)
             if not d or key not in d["holders"]:
+                d = _held.pop(key, None)  # it had run out, so the music came up already; the player may put the dip back only now
+                if d:
+                    d["watch"] = _watch[0] = _watch[0] or object()
+                    _later(0, _still_speaking, d, time.time() + 10)
                 return
+            _held.pop(key, None)
             d["holders"].discard(key)
             by_hand = d.pop("by_hand", None)
             d.pop("raised", None)
@@ -559,3 +566,4 @@ def reset() -> None:  # tests
         for t in (_dips, _owed, _known, _seen):
             t.clear()
     _caller = _getter = _watch[0] = None
+    _held.clear()

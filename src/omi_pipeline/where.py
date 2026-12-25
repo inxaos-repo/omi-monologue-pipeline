@@ -106,6 +106,15 @@ def note(device: str, kind: str, room: str | None = None, t: float | None = None
         _log("check", {"guess": g["id"], "guessed": g["room"], "room": where, "right": key(g["room"]) == key(where) if g["room"] else None, "after_s": round(c["t"] - g["at"], 1), "by": device})
 
 
+_worn_asked = [0.0]  # when a phone or pendant last had a request: it says nothing about the room, but that he went on
+
+
+def newer(room: str | None, since: float) -> bool:
+    """Has he spoken to Bob again since then: at this room's speaker, or to the one he wears?"""
+    with _lock:
+        return _worn_asked[0] > since or any(c["t"] > since and key(c["room"]) == key(room) and c["kind"] in ("wake", "request") for c in _clues)
+
+
 def asked(device: str, text: str) -> None:
     """A request with words. Another room named in it is a clue as well: "turn off the media room lights" is often said on the way out."""
     from . import haact
@@ -113,6 +122,8 @@ def asked(device: str, text: str) -> None:
     mine = room_of(device)
     if rooms.is_room(device):
         note(device, "request")
+    elif rooms.is_personal(device):
+        _worn_asked[0] = time.time()
     if time.time() - haact._meta_cache["t"] > 600:
         threading.Thread(target=haact.meta, daemon=True, name="areas").start()  # for the next time: this never waits
     areas = {m.get("area") for m in list(haact._meta_cache["meta"].values()) if m.get("area")}
@@ -162,4 +173,5 @@ def reset() -> None:  # tests
     with _lock:
         _clues.clear()
         _open.clear()
+    _worn_asked[0] = 0.0
     _cleaned[0] = 0.0

@@ -337,7 +337,7 @@ def _render(item: dict) -> None:
 
 def _was_aloud(item: dict, res: str, began: float, ended: float) -> None:
     """The room's big speakers had it. Only when it certainly wasn't sent does the phone say it."""
-    from . import mode, turns
+    from . import aloud, mode, turns
     if res == "not sent" and not mode.speech_allowed():
         _instead(item, "silent mode since")
         turns.on_played(item["id"], None, None)
@@ -350,6 +350,9 @@ def _was_aloud(item: dict, res: str, began: float, ended: float) -> None:
         with _cv:
             item["outcome"] = "said"
         turns.on_played(item["id"], began, ended)
+    elif res == "overtaken":
+        _instead(item, aloud.OVERTAKEN)
+        turns.on_played(item["id"], None, None)
     else:
         _instead(item, "sent to the room's speakers, maybe not heard")
         turns.on_played(item["id"], None, None)
