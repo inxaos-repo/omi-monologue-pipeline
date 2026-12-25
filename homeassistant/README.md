@@ -21,6 +21,7 @@ Test (bare in-process HA core, no server, no devices), from this folder, in a Py
 
 ## Listening (1.2.0)
 
-`listening.py` changes two of Home Assistant's own classes at start, for every speaker: the speech detector is warmed up, and listening ends after 6 s
+`listening.py` changes two of Home Assistant's own classes at start, for every speaker: the speech detector is warmed up, and listening ends after 8 s
 without speech. Without it a short question right after the wake word is missed and the speaker listens for 15 s. If Home Assistant looks different after an
-update, nothing is changed and the log says "Listening is left as it is". Needs a Home Assistant restart. Undo: put 1.1.0 back and restart.
+update, nothing is changed and the log says "Listening is left as it is". Needs a Home Assistant restart. Undo: put 1.1.0 back and restart; reloading is not enough.
+Before every Home Assistant update: `check_listening.py <new version>`.
