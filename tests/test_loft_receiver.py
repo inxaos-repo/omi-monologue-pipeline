@@ -190,7 +190,7 @@ LONG = "This is one of many sentences in a long answer. " * 30
 
 def test_a_very_long_answer(monkeypatch, h):
     dip(); ask(monkeypatch, LONG); assert over(h) and h.said == [LONG.strip()] and h.v == pytest.approx(57 / 80) and h.ann == [] and h.tg == []
-    assert h.clips[0][2] > 180 and haact._patience("music_assistant", "play_announcement", {"message": LONG}) > 180 and haact._patience("music_assistant", "play_announcement", {"message": "Hi."}) == 42
+    assert h.clips[0][2] > 180 and haact._patience("music_assistant", "play_announcement", {"message": LONG}) > 180 and haact._patience("music_assistant", "play_announcement", {"message": "Hi."}) < 43
 
 
 def test_the_dip_lasts_through_a_long_answer(monkeypatch, h):

@@ -345,7 +345,7 @@ _BLOCKING = {("music_assistant", "play_announcement"), ("music_assistant", "play
 
 def _patience(domain: str, service: str, data: dict | None = None) -> float:
     if (domain, service) == ("music_assistant", "play_announcement"):  # answers when it has been said; the clip itself is ready by then
-        return max(float(os.environ.get("OMI_HASS_SLOW_S", "42")), 30 + len(str((data or {}).get("message") or "")) / 9)
+        return float(os.environ.get("OMI_HASS_SLOW_S", "42")) + len(str((data or {}).get("message") or "")) / 9
     if (domain, service) in _BLOCKING or domain in ("tts", "script"):
         return float(os.environ.get("OMI_HASS_SLOW_S", "42"))  # the tool itself waits 50 s, the gateway 60 s
     return float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
