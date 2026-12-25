@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from omi_pipeline import guests, haact, responder, room, roomcal, speak, voiceguard
+from omi_pipeline import guests, haact, responder, room, roomcal, speak, turns, voiceguard
 from test_gate_followup import go  # noqa: F401
 from test_own_wake_word import loud  # noqa: F401
 from test_room import env, post, srv  # noqa: F401
@@ -146,3 +146,18 @@ def test_the_voice_agent_cannot_say_it_through_a_notification(ha, m):
     assert ha("notify.mobile_app_own", {"message": m, "data": {"tts_text": "Dinner is ready"}})["ok"]
     assert ha("notify.mobile_app_own", {"message": "Hey Bob is live"})["ok"]  # only read, not said
     assert not ha("notify.mobile_app_own", {"message": m, "data": {"tts_text": "Your password is hunter22"}})["ok"]
+
+
+# --- "you named the phone" must not carry the phone's own answer into the room
+@pytest.mark.parametrize("dev,on,to_room", [(PE, True, False), (NEW, False, False), (NEW, True, False), (PE, False, True)])
+def test_the_phones_second_line_does_not_go_to_a_shared_speaker(cal, srv, monkeypatch, dev, on, to_room):  # noqa: F811
+    """Guests on, a guest's question waits in the living room; the phone's first line has played, so its turn is over, and its second line comes."""
+    monkeypatch.setenv("OMI_ONE_BRAIN", "*"); guests.set_on(on, "telegram"); speak._queues.clear()
+    turns.start(PHONE, {"question": "What did the doctor write?"}, time.time())
+    assert post(f"{srv}/v1/speak?device={PHONE}", {"text": "The first line."})[0] == 202
+    turns.end(PHONE, "played")
+    room._turns[dev] = {"id": "1" * 8, "device": dev, "at": time.time(), "open": True, "lines": [], "agent": True}
+    post(f"{srv}/v1/speak?device={PHONE}", {"text": "The private second line."})
+    got = [x["text"] for x in room._turns[dev]["lines"]]
+    assert got == (["The private second line."] if to_room else []) and len(speak._queues[PHONE]) == (1 if to_room else 2)
+    room._turns.clear()

@@ -233,14 +233,15 @@ def late(device: str, text: str, wait: float = 7) -> str:
 
 def misdirected(device: str) -> str | None:
     """The agent answered a room question but named the phone: -> the room address. Only while a room turn
-    waits for the agent and no other device has a turn open, so pendant answers are never touched."""
+    waits for the agent and no other device has a turn open, so pendant answers are never touched. Never to a speaker that others can hear:
+    a later line of the phone's own answer looks just the same, its turn is over once the first line has played."""
     if is_room(device):
         return None
     from . import turns
     with _cv:
         ts = [t for t in _turns.values() if t["open"] and t.get("agent") and not _text(t["lines"])]
         t = ts[0] if len(ts) == 1 else None  # two speakers waiting: don't guess which
-    if not t or turns.others_open(t["device"]):
+    if not t or turns.others_open(t["device"]) or not is_private(t["device"]):
         return None
     return f"{t['device']}-t{t['id']}"
 
