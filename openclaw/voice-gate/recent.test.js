@@ -1,5 +1,5 @@
 import test from "node:test"; import assert from "node:assert/strict"; import http from "node:http"; import { writeFileSync, mkdtempSync } from "node:fs"; import os from "node:os"; import path from "node:path";
-import { Recent } from "./recent.js"; import plugin from "./index.js";
+import { Recent, secret } from "./recent.js"; import plugin from "./index.js";
 const KEY = "agent:main:telegram:direct:123456789", T0 = 1798230479_000;
 const tok = path.join(mkdtempSync(path.join(os.tmpdir(), "rv-")), "t"); writeFileSync(tok, "sekret\n");
 const cfg = (o) => ({ enabled: true, sessionKey: KEY, senderId: "123456789", url: "http://127.0.0.1:9", tokenFile: tok, rooms: { pinevoice: "Loft", "voice-pe": "living room" }, ...o });
@@ -86,3 +86,31 @@ test("the gate itself: same decisions with the note on or off, and no hook when 
   for (const [toolName, params] of [["exec", { command: "id" }], ["house__speak", { text: "hi", device: "omi-phone" }], ["dispatch_action", { id: "mcp:house:house__speak", args: { text: "hi", device: "omi-phone" } }], ["dispatch_action", { id: "exec" }], ["house__speak", null], ["house__ha_call", { domain: "light" }], ["read", { path: "/x" }]])
     for (const agentId of ["voice", "voice-room", "voice-job", "main"]) { const e = { toolName, params }, c = { agentId, runId: "r" }; assert.equal(JSON.stringify(await on.before_tool_call(e, c)), JSON.stringify(await off.before_tool_call(e, c)), `${toolName} ${agentId}`); }
 });
+
+const HIDE = ["the gate is 1984", "the wifi is hunter22", "The wifi is hunter22", "the safe is 12:34", "The gate is forty eight twenty one", "Wi-Fi: correct horse battery", "wi fi is bluebird", "Wi\u2011Fi is bluebird", "my account is damon at home",
+  "the card is in the drawer 4 1 1 1", "My PIN is nineteen eighty four", "the alarm is December 24", "Remember the passcode sunflower", "the front door is 1984", "The garage is twelve thirty four", "the bank card ends in 7", "The pass phrase is open sesame",
+  "The lockbox is 0420", "The alarm code is 4 8 1 5", "my wifi password is hunter22", "Your token is abc", "sk-abcdefgh12345678", "the door code is one two three four", "A1b2C3d4E5f6G7h8J9", "What is my PIN for the music app", "it's 4815", "48 15 16", "Remember 555-0199",
+  "The room is four eight one five", "4,815", "What's the gate code", "the safe combination is easy", "Buy it with the card number on file", "Which account number pays", "tell me the wifi key", "The door code is on the fridge.", "12-2024", "it's hunter22", "the c\u200bode is x",
+  "Turn on the gate light, it is 1984", "Open the gate with 1984", "Open the gate sunflower", "the gate light is bluebird", "turn on the wifi", "open the safe", "the garage door is 1984", "open the garage door with 4 8 1 5"];
+const SHOW = ["Open the garage door.", "Close the garage door", "Garage door opening.", "Turn on the gate light.", "turn the gate lights off please", "Gate Light on.", "Open the driveway gate", "Is the gate closed?", "Unlock the front door.", "Turn on the Media Room Lights.",
+  "Pause my music and move it to the downstairs.", "Play music from 1984", "Wake me at 10:30 PM", "It's 12:21 PM.", "Next up is a massage tomorrow, Saturday, from 8 to 9:30 in the morning.", "Set the volume to 40", "Is the K2 still printing?"];
+test("a line that names a guarded thing stays out, in his words or in Bob's answer", async () => {
+  for (const l of HIDE) for (const o of [[l, "Okay."], ["Okay then", l]]) {
+    const n = await mk([row(5, o[0], { spoken: o[1] }), row(3, "Turn on the den lights", { spoken: "Done." })]).note({}, ctx());
+    assert.ok(!n.includes(l) && /1 left out/.test(n) && /den lights/.test(n), l); assert.equal(n.split("\n").filter((x) => x.startsWith("- ")).length, 1, l);
+  }
+});
+test("an answer from the voice agent goes by the same rule", async () => {
+  const r = mk([row(20, "What did I tell you?", { kind: "delegated", ok: undefined })]); r.now = () => T0 - 9000; r.heard("house__speak", { device: "omi-phone", text: "The gate is 1984." }); r.now = () => T0;
+  const n = await r.note({}, ctx()); assert.doesNotMatch(n, /1984|tell you/); assert.match(n, /1 left out/);
+});
+test("a late answer to a hidden question is not shown with the next one", async () => {
+  const d = { kind: "delegated", ok: undefined }, r = mk([row(30, "What's the gate code?", d), row(20, "Is the K2 printing?", d)]); r.now = () => T0 - 9000; r.heard("house__speak", { device: "omi-phone", text: "It's bluebird." }); r.now = () => T0;
+  const n = await r.note({}, ctx()); assert.doesNotMatch(n, /bluebird|gate/); assert.match(n, /K2 printing.*not known here/);
+});
+test("plain device requests still show", async () => { for (const l of SHOW) { assert.equal(secret(l), false, l); assert.ok((await mk([row(5, l, { spoken: "Okay." })]).note({}, ctx())).includes(l), l); } });
+test("the gate light as a location clue; a guarded name gives none, not an older one", async () => {
+  const on = (s, e) => row(s, "lights please", { service: "light.turn_on", entities: [e] });
+  assert.match(await mk([on(5, "light.gate_light")]).note({}, ctx()), /asked for the gate lights on/); assert.doesNotMatch(await mk([on(9, "light.den"), on(5, "light.safe_1984")]).note({}, ctx()), /clue|1984/);
+});
+test("the rule stays fast on long input", () => { for (const x of ["1 ", "one ", "a", "code ", "key card ", "pass ", "it's a1", "\u00a0"]) { const t = performance.now(); secret(x.repeat(20_000)); const ms = performance.now() - t; assert.ok(ms < 200, `${JSON.stringify(x)} ${ms}`); } });
