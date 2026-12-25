@@ -63,10 +63,24 @@ def _dir() -> Path:
     return Path(os.environ.get("OMI_TELEMETRY_DIR", "/data/telemetry"))
 
 
+_ONES = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split())}
+_TENS = {w: 10 * i for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)}
+_NUMBER = re.compile(rf"\b(?:({'|'.join(_TENS)})(?: ({'|'.join(list(_ONES)[1:10])}))?|({'|'.join(sorted(_ONES, key=len, reverse=True))}))\b")
+
+
 def norm(text: str) -> str:
     t = re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower())
     t = re.sub(r"\b(hey|hi|ok|okay)?\s*bob\b", " ", t)
+    t = _NUMBER.sub(lambda m: str(_ONES[m[3]] if m[3] else _TENS[m[1]] + _ONES.get(m[2], 0)), " ".join(t.split()))  # two devices, two spellings
     return " ".join(t.split())
+
+
+_last_request = ""
+
+
+def last_request() -> str:
+    """The latest question or command by voice, on any device: its event id."""
+    return _last_request
 
 
 def similar(a: str, b: str, thresh: float = 0.85) -> bool:
@@ -196,6 +210,9 @@ def _admit(source: str, device: str | None, text: str, *, key: str | None = None
     except Exception as e:  # fail open
         act, reason, ref = True, f"error:{type(e).__name__}", None
     ev.update(act=act, reason=reason, ref=ref)
+    if act and source.startswith("omi-wake"):
+        global _last_request
+        _last_request = ev["event_id"]
     _write(ev)
     return ev
 

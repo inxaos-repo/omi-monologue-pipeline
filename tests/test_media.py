@@ -23,7 +23,7 @@ def test_positive(text, cmd):
                                       ("set the volume to 75", 75), ("volume forty", 40),
                                       ("volume twenty five", 25)])
 def test_volume_set(text, lvl):
-    assert media.classify(text) == {"cmd": "volume_set", "level": lvl}
+    assert media.classify(text) == {"cmd": "volume_set", "level": lvl, **({"percent": True} if "percent" in text else {})}
 
 
 @pytest.mark.parametrize("text", [

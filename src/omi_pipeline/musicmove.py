@@ -294,7 +294,7 @@ def end_watch() -> None:
 def heard(service: str) -> None:
     """Every spoken music command, quick or through the agent, as it arrives. Volume ends the watch; the rest stops a move that has not
     started to play yet. Pause and skip leave the watch alone: Spotify can still come on loud after them."""
-    if service in ("volume_up", "volume_down", "volume_set"):
+    if service in ("volume_up", "volume_down", "volume_set", "volume_by"):
         end_watch()
     elif service not in ("mute", "unmute", "volume_mute"):
         with _lock:
