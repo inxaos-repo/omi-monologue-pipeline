@@ -67,13 +67,13 @@ def spotify_on_the_phone(rooms, monkeypatch):
 
 
 @pytest.mark.parametrize("route", ["queue", "spotify"])
-def test_an_unknown_level_is_refused(rooms, monkeypatch, route):
+def test_an_unknown_level_that_cannot_be_switched_on_is_refused(rooms, monkeypatch, route):
     rooms.s[MR]["state"] = "off"; rooms.s[MR]["attributes"]["volume_level"] = None; rooms.loud = {MR: 0.9}
     if route == "spotify":
         spotify_on_the_phone(rooms, monkeypatch)
     r = run(rooms, "Move my music to the media room.")
     assert not r["ok"] and r["spoken"].startswith(OFF) and "Turn it on first" in r["spoken"]
-    assert [c for c in rooms.calls if c[1] not in ("volume_set",)] == []  # nothing stopped, started or switched on
+    assert [c for c in rooms.calls if c[1] not in ("volume_set",)] == []  # nothing stopped, started or switched on; a receiver that can: test_carry_on.py
 
 
 @pytest.mark.parametrize("missing,state,ok", [(None, "idle", True), ("one", "off", False), ("one", "unavailable", True)])
