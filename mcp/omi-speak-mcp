@@ -11,6 +11,7 @@ Runs on the gateway host as ~/.local/bin/omi-speak-mcp (a copy of mcp/omi-speak-
 Addresses: ~/.config/omi/mcp.json {"ingest_url", "wallach_url", "screen_lights": {"wallach": [entity ids], "ecaz": [...]}};
 a plain list is Wallach's; an id ending in "?" counts only while it is on. OMI_SPEAK_URL and WALLACH_URL win. Tokens: ~/.config/omi/ingest-token and ~/.config/wallach/token (mode 600). No deps.
 """
+import http.client
 import json
 import os
 import sys
@@ -299,7 +300,7 @@ def ha_tool(name, a):
         try:
             r = _ingest("POST", "/v1/ha/music_move", {k: a.get(k) for k in ("target", "turn_id", "device", "transcript", "dry")
                                                      if a.get(k) is not None}, timeout=MOVE_WAIT_S)
-        except TimeoutError:  # asked, no answer yet (not reached at all is a URLError)
+        except (TimeoutError, ConnectionError, http.client.HTTPException):  # asked, and no answer or half of one (not reached at all is a URLError)
             return ("STILL RUNNING: the move has started and is not finished; the result is not known yet. Don't say it failed or that it "
                     "moved, and don't start it again. Say that you are still working on it."), False
         return json.dumps(r), not (r.get("ok") or r.get("dry"))
@@ -310,7 +311,7 @@ def ha_tool(name, a):
             r = _ingest("POST", "/v1/ha/call", {k: a.get(k) for k in ("domain", "service", "entity_id", "data", "agent",
                                                                      "turn_id", "device", "transcript", "session_key")
                                                if a.get(k) is not None}, timeout=50)
-        except TimeoutError:  # asked, no answer yet (not reached at all is a URLError)
+        except (TimeoutError, ConnectionError, http.client.HTTPException):  # asked, and no answer or half of one (not reached at all is a URLError)
             r = {"unknown": True}
         if r.get("unknown"):
             return r.get("error") or "SENT, RESULT UNKNOWN: it was probably carried out. Don't send it again and don't say it failed; look at the state first.", False

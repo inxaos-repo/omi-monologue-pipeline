@@ -56,7 +56,9 @@ def move(service: str, entity: str, send, read=_read, sleep=time.sleep, clock=ti
     if service != "stop_cover" and _is(want, st, pos):
         return out(True, f"The garage door is already {want}.", st=st, pos=pos)
     first, r = (st, pos), send()
-    if not r.get("ok"):
+    if r.get("unknown"):  # sent, but Home Assistant hasn't answered: the door itself will tell, and only that is reported
+        r = {k: v for k, v in r.items() if k not in ("sent", "unknown", "error")}
+    elif not r.get("ok"):
         return out(False, f"The garage door command failed. The door was {_where(st, pos)}.", r, st, pos)
     end, moved = clock() + float(os.environ.get("OMI_GARAGE_WAIT_S", "35")), False
     if service == "stop_cover":
