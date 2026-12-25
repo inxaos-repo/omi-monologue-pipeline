@@ -130,6 +130,8 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     from . import mode, room
     if not mode.speech_allowed():
         return _silenced(room.split(device)[0], text, source)
+    from . import spoken
+    text = spoken.reword(text)  # every answer, question and late result passes here; Telegram copies keep the original
     if room.is_room(device):
         return _to_room(device, text, source)
     item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text,

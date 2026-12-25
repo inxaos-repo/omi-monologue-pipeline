@@ -375,6 +375,12 @@ def _default_call(domain: str, service: str, data: dict, target: dict | None) ->
         return _rest_call(domain, service, data, target)
 
 
+def _strings(v) -> list[str]:
+    if isinstance(v, dict):
+        return [y for k, x in v.items() for y in (str(k), *_strings(x))]
+    return [y for x in v for y in _strings(x)] if isinstance(v, (list, tuple)) else [str(v)]
+
+
 def call(domain: str, service: str, data: dict | None = None, *, entities: list[str] | None = None,
          path: str = "agent", agent: str = "voice", device: str | None = None, turn_id: str | None = None,
          transcript: str | None = None, session_key: str | None = None, caller=None) -> dict:
@@ -399,11 +405,14 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
     mine = room.one_brain(device) and room.is_private(device)
     if not g and not door and agent != "main" and (device == "shared" or room.is_room(device) and not mine):
         g = room.ha_gate(domain, service, ents, data)
-    if not g and agent != "main" and domain in ("tts", "assist_satellite"):
+    if not g and agent != "main":
         from . import mode, spoken
-        said = str(data.get("message") or "")
-        if (spoken.secret(said) or not mode.speech_allowed()):
-            why = spoken.REFUSED if spoken.secret(said) else "NOT SPOKEN: silent mode is on. Answer in text."
+        said, speaks = _strings(data), domain in ("tts", "assist_satellite")
+        why = (spoken.AS_MEDIA if any(map(spoken.tts_media, said)) else
+               spoken.REFUSED if (speaks or domain == "script") and any(map(spoken.secret, said)) else  # a script may say its inputs
+               spoken.WAKES if (speaks or domain == "script") and any(map(spoken.wakes, said)) else
+               "NOT SPOKEN: silent mode is on. Answer in text." if speaks and not mode.speech_allowed() else None)
+        if why:
             write({**base, "data": {}, "result": "refused: not spoken"})
             return {"ok": False, "error": why}
     if g:

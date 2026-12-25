@@ -198,13 +198,13 @@ def late(device: str, text: str) -> str:
     """A result that comes after the turn closed: said on the speaker that asked, else Telegram. -> speaker | telegram | lost.
     Needs the speaker's assist_satellite entity (none = Telegram only).
     Not said on a shared speaker: the job may have started before guest mode, with Damon's notes."""
-    from . import haact, mode, outreach, voiceguard
+    from . import haact, mode, outreach, spoken, voiceguard
     sat = _conf(device).get("satellite")
     with _cv:
         busy = bool((_turns.get(split(device)[0]) or {}).get("open"))  # don't talk over the next question
     if sat and is_private(device) and not busy and mode.speech_allowed() and not outreach.quiet_hours():
         try:
-            if haact._default_call("assist_satellite", "announce", {"message": text}, {"entity_id": sat}).get("ok"):
+            if haact._default_call("assist_satellite", "announce", {"message": spoken.reword(text)}, {"entity_id": sat}).get("ok"):
                 return "speaker"
         except Exception:  # noqa: BLE001
             pass
@@ -258,7 +258,8 @@ def _text(lines: list[dict]) -> str:
     said = [x for x in lines if x.get("source") != "voice-ack"]
     if said and str(said[-1].get("source")).endswith("-correction"):
         said = said[-1:]  # "Paused." that turned out wrong: say only what really happened
-    return " ".join(x["text"] for x in said)
+    from . import spoken
+    return spoken.reword(" ".join(x["text"] for x in said))  # two lines can make a wake phrase together
 
 
 def run(device: str, text: str, conversation_id: str | None = None, be=None, wait: float | None = None) -> dict:
