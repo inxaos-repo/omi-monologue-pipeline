@@ -291,6 +291,7 @@ def test_a_receiver_that_was_off_gets_his_own_last_level_there(home, his, on_at,
     if his is not None:
         volumes._keep(MR, his)
     home.on_at = on_at; assert home.go(SAID)["ok"] and home.s[MR]["attributes"]["volume_level"] == end  # over 80 it comes on at 75
+    assert volumes.last(MR) == his
 
 
 def test_the_level_of_the_other_room_never_comes_along(home):

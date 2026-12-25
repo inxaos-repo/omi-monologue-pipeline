@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 _lock = threading.Lock()
-_mem: dict[str, dict] | None = None  # entity -> {level, t}
+_mem: dict[str, dict] | None = None  # entity -> {level: his, or None, given: a careful start of ours that isn't his, or None, t}
 _seen: dict[str, dict] = {}  # entity -> the newest level reported {level, since, timer}
 
 
@@ -26,7 +26,8 @@ def _load() -> dict:  # under _lock
     if _mem is None:
         try:
             d = json.loads(p.read_text()) if (p := _file()) else {}
-            _mem = {k: {"level": float(v["level"]), "t": float(v["t"])} for k, v in d.items() if 0 <= float(v["level"]) <= 1}
+            num = lambda x: None if x is None else min(1.0, max(0.0, float(x)))  # noqa: E731
+            _mem = {k: {"level": num(v["level"]), "given": num(v.get("given")), "t": float(v["t"])} for k, v in d.items() if v["level"] is None or 0 <= float(v["level"]) <= 1}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             _mem = {}
     return _mem
@@ -48,18 +49,32 @@ def _ours(entity: str) -> bool:
 
 
 def _keep(entity: str, level: float) -> None:
+    from . import duck
     with _lock:
-        mem = _load()
-        if abs((mem.get(entity) or {}).get("level", -1) - level) < 0.004:
+        was = _load().get(entity) or {}
+        if was.get("given") is not None and abs(was["given"] - level) <= duck.NEAR:
+            return  # the careful start, still untouched
+        if was.get("given") is None and abs((was.get("level") if was.get("level") is not None else -1) - level) < 0.004:
             return
-        mem[entity] = {"level": round(level, 4), "t": time.time()}
-        try:
-            if p := _file():
-                tmp = p.with_suffix(f".tmp{os.getpid()}")
-                tmp.write_text(json.dumps(mem))
-                os.replace(tmp, p)
-        except OSError:
-            pass
+        _load()[entity] = {"level": round(level, 4), "given": None, "t": time.time()}
+        _save()
+
+
+def given(entity: str, level: float) -> None:
+    """Bob starts this player at a careful level, lower than he had it. That isn't his level: the one he had stays remembered."""
+    with _lock:
+        _load()[entity] = {"level": (_load().get(entity) or {}).get("level"), "given": round(level, 4), "t": time.time()}
+        _save()
+
+
+def _save() -> None:  # under _lock
+    try:
+        if p := _file():
+            tmp = p.with_suffix(f".tmp{os.getpid()}")
+            tmp.write_text(json.dumps(_mem))
+            os.replace(tmp, p)
+    except OSError:
+        pass
 
 
 def _settled(entity: str, level: float) -> None:
@@ -68,9 +83,15 @@ def _settled(entity: str, level: float) -> None:
         if not s or s["level"] != level:
             return  # changed since; that one has its own timer
     if _ours(entity):
-        _later(entity, level)  # look again when that is over
-    else:
-        _keep(entity, level)
+        return _later(entity, level)  # look again when that is over
+    from . import duck
+    now = duck._get(entity)
+    v = duck.level(now) if duck.awake(now) else None
+    if v is not None and abs(v - level) <= duck.NEAR:
+        return _keep(entity, level)
+    with _lock:  # switched off meanwhile, or already different: it was a dip or a passing level, not one he used
+        if _seen.get(entity) is s:
+            _seen.pop(entity)
 
 
 def _later(entity: str, level: float) -> None:

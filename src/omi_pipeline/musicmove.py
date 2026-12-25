@@ -339,6 +339,7 @@ class _Levels:
             now, his = self._level(e), was if was is not None else volumes.last(e)
             if was is None and his is not None and his > OPEN_MAX:
                 his = OPEN_AT  # it comes on now, and he may not expect that much
+                volumes.given(e, OPEN_AT)
             want = his if his is not None else self.usual
             if now is None or want is None:
                 continue
@@ -582,7 +583,9 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         for e in able:
             his = volumes.last(e)
             want = levels.before[e] if his is None else his
-            want = OPEN_AT if want > OPEN_MAX else want
+            if want > OPEN_MAX:
+                want = OPEN_AT
+                volumes.given(e, OPEN_AT)
             if abs(want - levels.before[e]) > 0.004:
                 c("volume_set", e, {"volume_level": want})
             levels.before[e] = want

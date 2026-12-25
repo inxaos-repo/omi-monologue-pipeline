@@ -13,10 +13,15 @@ from test_room import env  # noqa: F401
 
 @pytest.fixture(autouse=True)
 def mem(monkeypatch, tmp_path):
-    monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path)); monkeypatch.setenv("OMI_VOLUME_SETTLE_S", "0.05"); volumes.reset(); yield tmp_path / "volumes.json"; volumes.reset()
+    monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path)); monkeypatch.setenv("OMI_VOLUME_SETTLE_S", "0.05"); volumes.reset(); NOW.clear(); duck._known.clear()
+    monkeypatch.setattr(duck, "_getter", NOW.get); yield tmp_path / "volumes.json"; volumes.reset(); NOW.clear()
+
+
+NOW = {}  # what Home Assistant shows at this moment
 
 
 def see(v, e=RX, state="on"):
+    NOW[e] = {"entity_id": e, "state": state, "attributes": {"volume_level": v}}
     volumes.on_state({"entity_id": e, "new_state": {"state": state, "attributes": {"volume_level": v}}})
 
 
@@ -42,6 +47,32 @@ def test_a_dip_and_an_announcement_are_not_his(monkeypatch):
     see(0.7); assert until(lambda: volumes.last(RX) == 0.7); monkeypatch.setitem(duck._dips, RX, {"entity": RX, "orig": 0.7, "level": 0.14, "holders": {"pinevoice"}})
     see(0.14); time.sleep(0.15); see(0.8); time.sleep(0.15); assert volumes.last(RX) == 0.7
     duck._dips.pop(RX); see(0.7); time.sleep(0.15); assert volumes.last(RX) == 0.7
+
+
+@pytest.mark.parametrize("off", ["off", "standby", "unavailable"])
+def test_switched_off_during_a_dip(monkeypatch, off):
+    """The reviewer's case: 0.75 became 0.15."""
+    see(0.75); assert until(lambda: volumes.last(RX) == 0.75); monkeypatch.setitem(duck._dips, RX, {"entity": RX}); see(0.15); time.sleep(0.12)
+    see(0.15, state=off); duck._dips.pop(RX); assert until(lambda: RX not in volumes._seen); assert volumes.last(RX) == 0.75
+    see(0.75); time.sleep(0.12); see(0.6); assert until(lambda: volumes.last(RX) == 0.6)  # and it goes on learning
+
+
+def test_a_dip_whose_end_was_missed():
+    see(0.75); assert until(lambda: volumes.last(RX) == 0.75); see(0.15); NOW[RX]["attributes"]["volume_level"] = 0.75; time.sleep(0.15); assert volumes.last(RX) == 0.75 and RX not in volumes._seen
+
+
+def test_when_home_assistant_does_not_answer():
+    see(0.5); NOW.clear(); time.sleep(0.15); assert volumes.last(RX) is None and not volumes._seen
+
+
+def test_the_careful_start_is_not_his_level(mem):
+    volumes._keep(RX, 0.9); volumes.given(RX, 0.75); see(0.75); time.sleep(0.15); assert volumes.last(RX) == 0.9
+    volumes.reset(); see(0.76); time.sleep(0.15); assert volumes.last(RX) == 0.9  # also after a restart
+    see(0.8); assert until(lambda: volumes.last(RX) == 0.8); see(0.75); assert until(lambda: volumes.last(RX) == 0.75)  # his own 75 counts
+
+
+def test_a_careful_start_with_nothing_remembered(mem):
+    volumes.given(RX, 0.75); see(0.75); time.sleep(0.15); assert volumes.last(RX) is None; volumes.reset(); assert volumes.last(RX) is None and json.loads(mem.read_text())[RX]["given"] == 0.75
 
 
 def test_what_he_sets_during_a_dip_counts_afterwards(monkeypatch):
@@ -72,6 +103,7 @@ def test_the_loft_receiver_that_was_off(house, his, after, end):  # noqa: F811
     if his is not None:
         volumes._keep(RX, his)
     house.s[RX]["attributes"]["volume_level"] = None; house.loud = {RX: after}; assert house.run("move the music to the loft")["ok"] and house.s[RX]["attributes"]["volume_level"] == end
+    assert volumes.last(RX) == his  # over 80 it starts at 75, and his own level isn't forgotten
 
 
 def test_what_is_on_counts_not_what_is_remembered(house):  # noqa: F811

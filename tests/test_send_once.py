@@ -103,6 +103,7 @@ def test_pause_does_not_wait_behind_an_announcement(ha):
 
 @pytest.mark.parametrize("mode,unknown", [("hang up", True), ("refuse", None), ("chatter", True)])
 def test_hung_up_refused_or_only_other_news(ha, mode, unknown):
+    haact._ws_conn(5.0)  # connected before the clock runs: a slow test machine must not take the other way, which is right when nothing was sent
     ha.mode = mode; r = haact.call("light", "toggle", {}, entities=["light.a"], agent="main"); assert ha.got == 1 and not r["ok"] and r.get("unknown") == unknown
     ha.mode = "ok"; assert haact.call("light", "toggle", {}, entities=["light.a"], agent="main")["ok"] and ha.got == 2  # and the next one works
 
