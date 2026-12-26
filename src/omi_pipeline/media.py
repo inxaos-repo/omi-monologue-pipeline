@@ -720,8 +720,13 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
                        turn_id=turn_id, transcript=transcript)
         if r.get("replaced"):
             return {"ok": True, "replaced": True, "entity": data["entity_id"], "spoken": "I left that, because you asked for something else after it."}
+        if r.get("by_hand"):
+            return {"ok": True, "by_hand": True, "entity": data["entity_id"], "spoken": "You turned it yourself, so I left it there."}
         if r.get("unknown"):
             return {"ok": False, "sent": True, "error": r["error"], "entity": data["entity_id"], "spoken": "I sent that, but the player hasn't answered yet."}
+        now = (r.get("shows") or {}).get(data["entity_id"])
+        if now is not None and abs(now - data["volume_level"]) > 0.02:
+            spoken = f"I sent that, but it still shows {round(now * steps(data['entity_id']))}."
         if not r.get("ok"):
             raise RuntimeError(r.get("error") or "call failed")
         if svc == "volume_set":

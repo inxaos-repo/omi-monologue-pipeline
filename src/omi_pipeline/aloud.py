@@ -69,10 +69,13 @@ def listening_level(volume: str) -> float | None:
     return next((_step(c, "listen") for c in rooms().values() if c["volume"] == volume), None)
 
 
-def fade(volume: str) -> tuple[float, float, float] | None:
-    """How this receiver goes down when he speaks: (largest step, seconds between two, seconds at most). None = in one step."""
-    c = next((c for c in rooms().values() if c["volume"] == volume), None)
-    return (_step(c, "fade"), float(c.get("fade_ms", 30)) / 1000, float(c.get("fade_most_ms", 500)) / 1000) if c and c.get("fade") else None
+def conf(volume: str) -> dict | None:
+    """The settings of the room whose volume this is; how it fades: duck.py."""
+    return next((c for c in rooms().values() if c["volume"] == volume), None)
+
+
+def player_of(volume: str) -> str:
+    return (conf(volume) or {}).get("player") or volume
 
 
 def voice_level(c: dict, his: float) -> float:

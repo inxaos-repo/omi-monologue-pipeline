@@ -465,9 +465,18 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
             return _send(base, domain, service, data, ents, caller, src)
         from . import duck, media
         duck.on_volume_call(ents, service, data, before=True, device=device)
-        r = _send(base, domain, service, data, ents, caller, src)
+        with duck.glide(ents if service == "volume_set" else [], data.get("volume_level")) as g:
+            if g.by_hand:
+                write({**base, "result": "ended: he turned the volume himself meanwhile"})
+                return {"ok": True, "by_hand": True, "note": "He turned the volume himself while it was changing, so it stays where he put it."}
+            r = _send(base, domain, service, data, ents, caller, src)
+            if r.get("ok") or r.get("unknown"):
+                duck.on_volume_call(ents, service, data, before=False)
+        if r.get("ok") and g.fades:
+            r["shows"] = g.shown()
+            if g.by_hand:
+                r.update(by_hand=True, note="He turned the volume himself while it was changing, so it stays where he put it.")
         if r.get("ok") or r.get("unknown"):
-            duck.on_volume_call(ents, service, data, before=False)
             media.on_call(ents, service)
             if service == "volume_set" and path != "fast":
                 from . import musicmove

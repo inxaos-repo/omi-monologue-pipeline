@@ -67,6 +67,17 @@ def speakers() -> dict[str, dict]:
     return out
 
 
+def near(device: str) -> list[str]:
+    """The speakers around this one that are turned down while it listens: "near": ["media_player.a", ...] in OMI_ROOM_SPEAKERS, "near_to": 0.4 = to that share of
+    each one's own level. Off without it. Single speakers, never a group: each gets its own level back."""
+    n = _conf(device).get("near")
+    return [str(e) for e in n] if isinstance(n, list) else []
+
+
+def all_near() -> list[str]:
+    return [e for d in speakers() for e in near(d)]
+
+
 def _conf(device: str | None) -> dict:
     return speakers().get(split(device)[0].removesuffix(TEST), {})
 
@@ -326,12 +337,13 @@ def on_satellite(data: dict) -> None:
             _cv.notify_all()
     if dev and new != "listening":
         _speaking.pop(dev, None)
-    if not dev or not player(dev):
+    if not dev or not (player(dev) or near(dev)):
         return
     from . import duck, ledger
     now = time.time()
+    around = {"near": near(dev), "to": float(_conf(dev).get("near_to", 0.4))} if not player(dev) else {}
     if new == "listening" and not duck.ducked(dev) and ledger.claim(f"dip:{eid}:{(data['new_state'].get('context') or {}).get('id') or int(now)}", now):
-        duck.on_wake(dev, int(now * 1000), player(dev))  # claimed: in a rollout both pods see this event
+        duck.on_wake(dev, int(now * 1000), player(dev), **around)  # claimed: in a rollout both pods see this event
     elif new in ("listening", "processing", "responding"):
         if duck.ducked(dev):
             duck.on_wake(dev, int(now * 1000), player(dev))  # still busy: keep it down

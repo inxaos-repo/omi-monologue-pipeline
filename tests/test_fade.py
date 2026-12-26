@@ -41,7 +41,7 @@ def test_without_the_setting_it_is_one_step(make):  # noqa: F811
 
 
 def test_only_this_receiver():
-    assert aloud.fade("media_player.other") is None
+    assert duck._how("media_player.other") is None
 
 
 @pytest.mark.parametrize("wait", [0.05, 0.2, 0.6])

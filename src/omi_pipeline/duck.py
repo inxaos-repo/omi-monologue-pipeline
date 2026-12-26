@@ -38,7 +38,14 @@ LOOK_S = (2, 2, 4, 6)               # after a restore: when to look whether the 
 OWNS_VOLUME = {"volume_set", "volume_up", "volume_down", "volume_mute", "select_source", "join", "unjoin"}
 
 _lock = threading.RLock()           # the tables below
-_io = threading.RLock()             # one volume change at a time, so a restore can't overtake its dip
+_ios: dict[str, threading.RLock] = {}  # entity -> one volume change at a time there, so a restore can't overtake its dip
+
+
+def _io(entity: str) -> threading.RLock:
+    with _lock:
+        return _ios.setdefault(entity, threading.RLock())
+
+
 _dips: dict[str, dict] = {}         # entity -> {entity, orig, level, holders, t, timer}
 _owed: dict[str, dict] = {}         # entity -> dip whose restore has not worked yet
 _known: dict[str, dict] = {}        # entity -> {level, prev, at, seen}: Bob's last volume command; seen = HA has shown it
@@ -100,20 +107,179 @@ def _on_its_way(entity: str, v: float) -> bool:
     """What Home Assistant shows is only a step of a fade: not a level of his, and not where the player is by now."""
     with _lock:
         f = _pending(entity)
-        return bool(f) and any(abs(v - x) <= EXACT for x, _ in f["sent"])
+        return bool(f) and (f.get("his") is None or abs(v - f["his"]) > EXACT) and any(abs(v - x) <= EXACT for x, _ in f["sent"])
 
 
 def _cut(entity: str) -> None:
     with _lock:
-        if f := _fades.get(entity):
+        if (f := _fades.get(entity)) and not f.get("cmd"):  # what he asked for is finished first
             f["stop"].set()
+
+
+def _conf(entity: str) -> dict | None:
+    """How our own changes go at this player: {"of": 80, "fade": 4 (largest step), "fade_ms": 30, "fade_most_ms": 500, "ask_ms": 1000 (a big change he asks for; none
+    = one step)}. The receiver of OMI_ROOM_VOICE brings its own, others are listed in OMI_FADE ({"media_player.x": {...}}, "of" 100). A player that is in neither
+    goes in one step: whether it follows small steps, or beeps at each, has to be known first."""
+    from . import aloud
+    if c := aloud.conf(entity):
+        return c if c.get("fade") else None
+    try:
+        c = json.loads(os.environ.get("OMI_FADE") or "{}").get(entity)
+    except (ValueError, AttributeError):
+        return None
+    return {"of": 100, "fade_ms": 100, **c} if isinstance(c, dict) and c.get("fade") else None
+
+
+def _how(entity: str) -> tuple[float, float, float] | None:
+    """The way down when he speaks: (largest step, seconds between two, seconds at most). None = in one step."""
+    c = _conf(entity)
+    return (float(c["fade"]) / float(c.get("of", 80)), float(c.get("fade_ms", 30)) / 1000, float(c.get("fade_most_ms", 500)) / 1000) if c else None
+
+
+def _percent(entity: str) -> bool:
+    """A player that counts in whole percent, and cuts off instead of rounding: 0.57 arrives as 56."""
+    from . import room
+    c = _conf(entity)
+    return float(c.get("of", 80)) == 100 if c else entity in room.all_near()
+
+
+class glide:
+    """A change he asked for, as a fade, up or down: `with glide(entities, level) as g:` sends all but the last step, the block sends that one. A bigger change takes
+    longer, up to ask_ms. In one step: one or two steps of the player, a silent player, a group (its level is made of several, so a turn of his can't be told), and a
+    player without ask_ms.
+    His knob wins here too: his first turn ends it, g.by_hand is set and the last step must not be sent. If a step of ours went over his turn, his level is set again
+    once all of ours have been reported, and again if he goes on turning (_mend)."""
+
+    def __init__(self, entities: list[str], lvl) -> None:
+        ok = isinstance(lvl, (int, float)) and not isinstance(lvl, bool) and not getattr(_own, "on", False)
+        self.ents = sorted(e for e in set(entities) if (_conf(e) or {}).get("ask_ms")) if ok else []
+        self.lvl, self.fades = lvl, {}
+
+    @property
+    def by_hand(self) -> bool:
+        with _lock:
+            return any(f.get("his") is not None for f in self.fades.values())
+
+    def __enter__(self):
+        for e in self.ents:
+            _io(e).acquire()
+        ths = [threading.Thread(target=self._steps, args=(e,), daemon=True, name="glide") for e in self.ents]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        return self
+
+    def __exit__(self, *a):
+        with _lock:
+            for e, f in self.fades.items():  # an old report shows the level from before, not a step in between
+                if (k := _known.get(e)) and f.get("his") is None:
+                    k["prev"] = f["start"]
+        for e in self.ents:
+            _io(e).release()
+
+    def _steps(self, e: str) -> None:
+        from . import aloud
+        f = None
+        try:
+            c = _conf(e)
+            of, s = float(c.get("of", 80)), _get(e)
+            play = s if aloud.player_of(e) == e else _get(aloud.player_of(e))
+            at = (s or {}).get("attributes") or {}
+            if not awake(s) or (play or {}).get("state") != "playing" or at.get("is_volume_muted") or set(at.get("group_members") or []) - {e}:
+                return
+            start = level(s)
+            if start is None or abs(self.lvl - start) <= 2.5 / of:
+                return
+            most = float(c["ask_ms"]) / 1000
+            took = min(most, max(0.3, abs(self.lvl - start) * 2 * most))  # half the scale = all of it
+            n = min(math.ceil(abs(self.lvl - start) * of / float(c["fade"]) - 0.001), max(1, int(took * 1000 / float(c.get("fade_ms", 30)))))
+            f = {"on": True, "stop": threading.Event(), "sent": [(start, time.time())], "seen": 0, "cmd": True, "start": start}
+            with _lock:
+                if old := _pending(e):
+                    f["sent"] = old["sent"][old["seen"]:] + f["sent"]
+                self.fades[e] = _fades[e] = f
+            t0 = time.time()
+            for i in range(1, n):
+                if i > 1 and f["stop"].wait(max(0.0, t0 + took * (i - 1) / n - time.time())) or f["stop"].is_set():
+                    return
+                v = round((start + (self.lvl - start) * i / n) * of) / of
+                with _lock:
+                    f["sent"].append((round(v, 4), time.time()))
+                if not _set(e, round(v, 4), None, "fade") or time.time() - t0 > most:
+                    break  # slow today, or refused: the rest at once
+            f["stop"].wait(max(0.0, t0 + took * (n - 1) / n - time.time()))
+        except Exception as x:  # noqa: BLE001 - the change itself still goes out
+            _log(f"no fade for {e}: {type(x).__name__}: {x}")
+        finally:
+            if f:
+                with _lock:
+                    f["on"] = False
+                    if f.get("his") is None:
+                        f["sent"].append((self.lvl, time.time()))  # goes out next
+                    elif f["seen"] == len(f["sent"]) - 1 and f.get("over"):
+                        _later(0, _mend, e, f)
+
+    def shown(self) -> dict[str, float]:
+        """What the players show, once they have had time for it. Only then Bob confirms it."""
+        end, out = time.time() + _env("OMI_FADE_READ_S", 1.5), {}
+        for e in self.fades:
+            while (v := _reported(_get(e))) is None or abs(v - self.lvl) > NEAR:
+                if time.time() > end or self.by_hand:
+                    break
+                time.sleep(0.05)
+            if v is not None:
+                out[e] = v
+        return out
+
+
+def _asked(e: str, f: dict, v: float, i: int | None) -> bool:  # under _lock
+    """A report during a change he asked for, or while its steps are still to come; i = the step it is. Else it is his knob."""
+    if i is not None:
+        f["seen"] = i
+        f["over"] = f.get("his") is not None and abs(f["sent"][i][0] - f["his"]) > EXACT  # ours came after his turn
+        if f["over"] and not f["on"] and i == len(f["sent"]) - 1:
+            _later(0, _mend, e, f)
+        return True
+    if f.get("his") is None:
+        _later(WAIT_S + 0.1, _mend, e, f)  # if one of ours is never reported
+    f["his"], f["over"] = v, False
+    if k := _known.get(e):
+        k.update(prev=None, seen=True)  # what is shown from here on is no old report of ours
+    f["stop"].set()
+    _hand[e] = time.time()
+    _after.pop(e, None)
+    return True
+
+
+def _mend(e: str, f: dict) -> None:
+    """He turned the knob, a step of ours that was on its way went over it, and the player is still at that step: his level again. If he turns once more meanwhile,
+    that is a turn after ours again, and so on: it ends where he stops."""
+    with _io(e):
+        with _lock:
+            if _fades.get(e) is not f or e in _dips or e in _owed:
+                return
+            x, last = f["his"], f["sent"][-1][0]
+        v = _reported(_get(e))
+        if v is None or abs(v - x) <= EXACT or abs(v - last) > EXACT:
+            return
+        with _lock:
+            f["sent"].append((x, time.time()))  # expected too: a turn reported before it came first
+            f["on"], f["over"] = True, False
+        try:
+            ok = _set(e, x, None, "his knob")
+        finally:
+            with _lock:
+                f["on"] = False
+                if f["over"] and f["seen"] == len(f["sent"]) - 1:
+                    _later(0, _mend, e, f)
+    _log(f"{e}: he turned it to {x:.4g} while it was changing; set again ok={ok}")
 
 
 def _down(d: dict, device: str | None) -> bool | None:  # under _io
     """To the level of the dip, in small steps if the player's settings ask for it, the first one at once. None = ended early: by his knob, by the clip, or by the end
     of the turn. Then the music stays where it is until the dip is over. The way up is always one step: there his knob and a fade would fight for the last word."""
-    from . import aloud
-    e, start, lvl, how = d["entity"], d["orig"], d["level"], aloud.fade(d["entity"])
+    e, start, lvl, how = d["entity"], d["orig"], d["level"], _how(d["entity"])
     if not how or start - lvl <= how[0]:
         return _set(e, lvl, device, "down")
     step, gap, most = how
@@ -158,13 +324,21 @@ def _fading(e: str, v: float) -> bool:  # under _lock
     if (i := at(f["seen"], f["seen"] + 2 if f["stop"].is_set() else len(f["sent"]))) is not None:  # once he has turned it, none is skipped any more
         if i > f["seen"] + 1:
             f["skipped"] = (f["seen"] + 1, i)
+        if f.get("cmd"):
+            return _asked(e, f, v, i)
         f["seen"] = i
         return True
     a = _after.get(e)
     if a and time.time() - a["end"] <= LATE_S and _bobs(v, a["levels"]):
         return True  # from the answer before, reported late
     if (s := f.pop("skipped", None)) and (i := at(*s)) is not None:  # a step that seemed to be left out still came: the one that came too early was his knob
-        f["seen"], v = i, f["sent"][s[1]][0]
+        early = f["sent"][s[1]][0]
+        if f.get("cmd"):
+            _asked(e, f, early, None)
+            return _asked(e, f, v, i)
+        f["seen"], v = i, early
+    if f.get("cmd"):
+        return _asked(e, f, v, None)
     f["stop"].set()
     d = _dips.get(e)
     if not d or d.get("sent") or d.get("cmd"):
@@ -201,18 +375,22 @@ def his(entity: str, v: float | None) -> float | None:
 
 
 def leftover(entity: str, v: float) -> bool:
-    """Never remembered as his. A Music Assistant player shows the level of its receiver."""
+    """Never remembered as his. A Music Assistant player shows the level of its receiver, a group that of its speakers."""
+    from . import room
     e = volume_of(entity)
     with _lock:
         if e in _dips or e in _owed or _on_its_way(e, v):
             return True
+        low = {*_dips, *_owed} & set(room.all_near())
+    if low and low & set(((_get(entity) or {}).get("attributes") or {}).get("group_members") or []):
+        return True
     return abs((his(e, v) or 0) - v) > TOL
 
 
 def _net(a: dict) -> None:
     """Independent of everything above: some time after an answer, with no dip open, the player is still well below his level and he didn't touch it. Once."""
     e = a["entity"]
-    with _io:
+    with _io(e):
         with _lock:
             if _after.get(e) is not a or a.get("home") and not a["clip"] or e in _dips or e in _owed:
                 return  # he changed it, or a newer dip has its own net
@@ -384,7 +562,7 @@ def _set(entity: str, lvl: float, device: str | None, why: str) -> bool:
         with _lock:
             if (f := _pending(entity)) and not f["on"]:  # comes after the steps still to be reported
                 f["sent"].append((lvl, time.time()))
-        r = haact.call("media_player", "volume_set", {"volume_level": lvl}, entities=[entity], path="fast",
+        r = haact.call("media_player", "volume_set", {"volume_level": round(min(1.0, round(lvl, 2) + 0.002), 4) if _percent(entity) else lvl}, entities=[entity], path="fast",
                        device=device, transcript=f"[duck {why}]", caller=_caller)
         return bool(r.get("ok"))
     except Exception:
@@ -433,7 +611,7 @@ def _still_speaking(d: dict, end: float) -> None:
             _hand[e] = time.time()
             return _log(f"{e} is at {v:.4g} after a restart: changed by hand, left alone")
     if _bobs(v, _levels(d)) and abs(v - d["orig"]) > NEAR and abs(v - d.get("ours", 9)) > TOL:
-        with _io:
+        with _io(e):
             with _lock:
                 if newer() or e in _owed:
                     return
@@ -465,8 +643,9 @@ def recover() -> int:
 
 
 # --- dip and restore ----------------------------------------------------------------------------
-def on_wake(device: str | None, wake_ms, player: str | None = None) -> threading.Thread | None:
-    """Fire-and-forget duck for a new wake turn; `player` = the room's own. Returns the thread (tests) or None."""
+def on_wake(device: str | None, wake_ms, player: str | None = None, near: list[str] | None = None, to: float | None = None) -> threading.Thread | None:
+    """Fire-and-forget duck for a new wake turn; `player` = the room's own; near = the single speakers around it, each turned down to `to` of its own level.
+    Returns the thread (tests) or None."""
     if not enabled() or not device or not wake_ms:
         return None
     from . import haact
@@ -476,33 +655,44 @@ def on_wake(device: str | None, wake_ms, player: str | None = None) -> threading
         if _seen.get(device) == wake_ms:
             return None
         _seen[device] = wake_ms
-    th = threading.Thread(target=_duck, args=(device, wake_ms, player), daemon=True, name="duck")
+    th = threading.Thread(target=_duck_near if near else _duck, args=(device, wake_ms, near, to) if near else (device, wake_ms, player), daemon=True, name="duck")
     th.start()
     return th
 
 
 def _join(device: str, entity: str | None = None, asked: bool = True) -> bool:
     with _lock:
-        d = _dips.get(entity) if entity else next((d for d in _dips.values() if device in d["holders"]), None)
-        if not d:
-            return False
-        d["holders"].add(device)
-        if asked:
-            d.setdefault("woke", {})[device] = time.time()
-        _arm(d)
-        return True
+        ds = [_dips[entity]] if entity in _dips else [] if entity else [d for d in _dips.values() if device in d["holders"]]
+        for d in ds:
+            d["holders"].add(device)
+            if asked:
+                d.setdefault("woke", {})[device] = time.time()
+            _arm(d)
+        return bool(ds)
 
 
-def _duck(device: str, wake_ms, player: str | None = None) -> None:
+def _duck_near(device: str, wake_ms, near: list[str], to: float | None) -> None:
+    """Whatever really plays there, alone or in a group: a speaker of a group shows "playing" too. One by one, because a group's volume is one number for all."""
+    ths = []
+    for e in near:
+        s = _get(e)
+        if s and s.get("state") == "playing" and not (s.get("attributes") or {}).get("is_volume_muted"):
+            ths.append(threading.Thread(target=_duck, args=(device, wake_ms, None, s, to), daemon=True, name="duck"))
+            ths[-1].start()
+    for t in ths:
+        t.join()
+
+
+def _duck(device: str, wake_ms, player: str | None = None, p: dict | None = None, to: float | None = None) -> None:
     asked = not isinstance(wake_ms, str)  # else Bob starts talking: no new question
     try:
-        if _join(device, None, asked):  # still ducked from a previous turn: keep its original
+        if _join(device, p["entity_id"] if p else None, asked):  # still ducked from a previous turn: keep its original
             return
-        p = _playing(player)
+        p = p or _playing(player)
         if not p:
             return
         entity = p["entity_id"]
-        with _io:
+        with _io(entity):
             if _join(device, entity, asked):
                 return
             with _lock:
@@ -510,7 +700,7 @@ def _duck(device: str, wake_ms, player: str | None = None) -> None:
                 orig = owed["orig"] if owed else his(entity, level(p))
                 if orig is None or orig <= 0.05:
                     return
-                lvl = _down_to(entity, orig)
+                lvl = round(orig * to, 2) if to else _down_to(entity, orig)
                 # known before it happens: a turn that ends right now still finds it, and so does a restart
                 d = _dips[entity] = {"entity": entity, "orig": orig, "level": lvl, "holders": {device}, "t": time.time(), "timer": None, "woke": {device: time.time()} if asked else {}}
                 _arm(d)
@@ -609,7 +799,7 @@ def hold_voice(entity: str, ours: float, most: float = 0.0, dip: bool = False) -
     release_voice. Without a dip the level now is remembered the same way. most = the seconds this may take at the very most.
     dip = turn the music down now if nobody did."""
     key = f"{VOICE}{time.time():.6f}"
-    with _io:
+    with _io(entity):
         seen = level(_get(entity))
         now = his(entity, seen)
         with _lock:
@@ -639,7 +829,7 @@ def before_clip(entity: str, lvl: float | None, voice=None) -> float | None:
     """The clip is sent next. The music comes up a little just before Bob speaks; the player puts this level back after the clip. Never above his own, and not at all
     if he has turned the knob since he was heard. voice(his level) -> how loud Bob is then. Returns how loud Bob is to be."""
     _cut(entity)
-    with _io:
+    with _io(entity):
         v = level(_get(entity))
         with _lock:
             d = _dips.get(entity)
@@ -662,7 +852,7 @@ def before_clip(entity: str, lvl: float | None, voice=None) -> float | None:
 
 def release_voice(entity: str, key: str) -> None:
     """The announcement is really over, and its player has put back the level it found."""
-    with _io:
+    with _io(entity):
         with _lock:
             d = _dips.get(entity)
             if not d or key not in d["holders"]:
@@ -735,13 +925,24 @@ def on_level(data: dict) -> None:
 def restore(device: str, why: str = "turn_end") -> bool:
     """This device is done. True if the volume was put back."""
     with _lock:
-        d = next((d for d in _dips.values() if device in d["holders"]), None)
-        if not d:
-            return False
-        d["holders"].discard(device)
-        if d["holders"]:
-            return False  # someone else is still talking
-    return _finish(d["entity"], device, why)
+        mine = [d for d in _dips.values() if device in d["holders"]]
+        for d in mine:
+            d["holders"].discard(device)
+        over = [d["entity"] for d in mine if not d["holders"]]  # else someone else is still talking
+    return _finish_all(over, device, why)
+
+
+def _finish_all(entities: list[str], device: str | None, why: str) -> bool:
+    """Several speakers come up together."""
+    if len(entities) < 2:
+        return any([_finish(e, device, why) for e in entities])
+    got = []
+    ths = [threading.Thread(target=lambda e=e: got.append(_finish(e, device, why)), daemon=True, name="unduck") for e in entities]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    return any(got)
 
 
 def _finish(entity: str, device: str | None, why: str) -> bool:
@@ -757,7 +958,7 @@ def _finish(entity: str, device: str | None, why: str) -> bool:
 def _undo(d: dict, device: str | None, why: str, n: int = 0) -> bool:
     e = d["entity"]
     _cut(e)
-    with _io:
+    with _io(e):
         with _lock:
             if (n or why != "restart") and _owed.get(e) is not d:
                 return False  # a new dip or a volume command took over
@@ -809,7 +1010,7 @@ def _look(d: dict, k: dict | None, device: str | None, n: int, again: bool) -> N
         return
     if again or v is None:
         return _log(f"{e} NOT confirmed back at {d['orig']:.2f}: HA shows {v}")
-    with _io:
+    with _io(e):
         with _lock:
             if _known.get(e) is not k or e in _dips or e in _owed or not _after.get(e):
                 return
@@ -824,8 +1025,7 @@ def release_for_volume(device: str | None = None) -> None:
     """A volume, source or room command is about to run: put the real level back now (sync), and never again after it."""
     with _lock:
         entities = [e for e, d in _dips.items() if not any(h.startswith(VOICE) for h in d["holders"])]  # else the level is Bob's voice right now
-    for e in entities:
-        _finish(e, device, "volume_cmd")
+    _finish_all(entities, device, "volume_cmd")
     with _lock:
         _owed.clear()
         _save()
