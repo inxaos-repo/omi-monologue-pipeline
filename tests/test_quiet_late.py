@@ -88,3 +88,51 @@ def test_it_does_not_close_the_next_turn(q):
                                            ("The only words that you know are the same.", OMI, False)])
 def test_the_agent_is_told_how_to_end(q, text, dev, told):
     p = responder.OpenClawAnswer.__new__(responder.OpenClawAnswer).one_prompt(text, "", dev); assert ("speak exactly: (nothing)" in p) is told and ("Never end without speaking" in p) is told
+
+
+# --- a real request the server doesn't recognise as one: never told to end in silence
+REAL = ["It's too dark in here.", "I need a reminder for the dentist tomorrow.", "The music is way too loud.", "I'm cold.", "It's freezing in the loft.", "I can't see anything.", "The garage door is still open.",
+        "I'd like some jazz.", "We're out of milk.", "I forgot what I had planned for today.", "I want to know the score of the game.", "Someone is at the door.", "My phone is missing.", "Too dark here.", "The plan needs one more step."]
+
+
+@pytest.mark.parametrize("text", REAL)
+@pytest.mark.parametrize("dev", [PE, PINE])
+def test_a_real_sentence_is_handled_or_asked_about(q, text, dev):
+    p = responder.OpenClawAnswer.__new__(responder.OpenClawAnswer).one_prompt(text, "", dev)
+    if "(nothing)" in p: assert "Only if it is clearly noise" in p and "handle it as usual; if unsure, ask him in one short question" in p and "Never end without speaking" in p
+
+
+@pytest.mark.parametrize("text", ["I'm cold.", "Too dark here."])
+def test_a_few_words_and_a_slow_answer(q, text):
+    """Not known as a request, so the speaker waits only a moment; what the agent says then is still said."""
+    r = ask(q, text); assert q.asked == [text] and r["text"] == ""; tell(q, "Shall I turn on the lamp?", r); assert until(lambda: q.ann) and q.ann == [("assist_satellite.l", "Shall I turn on the lamp?")] and q.tg == []
+
+
+# --- the late answer when he has really asked something else at the phone meanwhile, and got it answered there
+def told(q):
+    return [m for m in q.tg if A in m]  # the phone's own request has a message of its own here
+
+
+def at_the_phone(q, text="Add creamer to my Todoist shopping list.", a="Creamer is on your shopping list."):
+    phone(q, text, near=None); speak.enqueue(OMI, a, source="api"); assert a in str(queued())
+
+
+@pytest.mark.parametrize("when", ["during the turn", "after it"])
+def test_the_late_answer_after_a_real_request_at_the_phone(q, when):
+    t = threading.Timer(0.2, at_the_phone, (q,))
+    if when == "during the turn": t.start()
+    r = ask(q, SLOW); assert r["late"] and r["text"] == ("" if when == "during the turn" else room.LATE_ONE)
+    if when == "after it": at_the_phone(q)
+    else: t.join(5)
+    tell(q, A, r); assert until(lambda: q.ann); time.sleep(0.2); assert q.ann == [("assist_satellite.l", A)] and told(q) == [] and A not in str(queued())  # once, where he asked
+
+
+@pytest.mark.parametrize("why", ["at night", "silent", "the speaker is busy"])
+def test_or_in_telegram_when_it_cannot_be_said_there(q, monkeypatch, why):
+    """Never nowhere."""
+    from omi_pipeline import mode, outreach
+    r = ask(q, SLOW); at_the_phone(q)
+    if why == "at night": monkeypatch.setattr(outreach, "quiet_hours", lambda *a: True)
+    elif why == "silent": monkeypatch.setattr(mode, "speech_allowed", lambda *a: False)
+    else: room._turns[PE] = {**room._turns[PE], "id": "next", "open": True}
+    tell(q, A, r); assert until(lambda: told(q)); time.sleep(0.2); assert len(told(q)) == 1 and q.ann == []
