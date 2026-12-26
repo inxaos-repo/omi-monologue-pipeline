@@ -792,6 +792,8 @@ def release_voice(entity: str, key: str) -> None:
             if flat or turned or d.get("before"):  # he spoke again during the answer: there was no dip yet, or the music had come up a little for the clip
                 with _lock:
                     d["level"] = _down_to(entity, d["orig"])
+                    if own is not None:
+                        d.pop("cmd", None)  # it is an ordinary dip again: he may turn on while he talks
                     _went_out(d, d["level"])
                 _set(entity, d["level"], None, "down")
             return

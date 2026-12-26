@@ -65,6 +65,20 @@ def test_whenever_he_turns_it_and_asks(slow, orig, lag, his, at, asks, second):
     time.sleep(1.1 + 2 * lag); assert right(p, orig, his), p.hist; assert until(lambda: volumes.last(RX) == pytest.approx(p.n / 80, abs=0.001)) and not duck._dips and not duck._owed
 
 
+@pytest.mark.parametrize("k", range(64) if os.environ.get("OMI_TEST_ALL") else range(2, 64, 7))
+@pytest.mark.parametrize("close", [True, False])
+def test_he_is_still_turning_when_the_answer_ends(slow, k, close):
+    """The end of the clip or of the call falls between two of his clicks: the last one counts, not the one before (45 instead of 41)."""
+    p = slow(57); p.clip = 0.8; wake(); ts = []
+
+    def later(s, f, *a): t = threading.Timer(s, f, a); ts.append(t); t.start()
+
+    def during(): later(1.32 + k * 0.0016 if close else 0.35 + (k % 32) * 0.04, turn, p, [50, 48, 45, 41]); later(0.8 if k < 32 else 1.0 + (k % 32) * 0.02, wake, OMI)
+    p.during = during; answer(p).join(6); p.during = None
+    for t in ts: t.join(5)
+    time.sleep(0.3); duck.on_turn_end(OMI); time.sleep(1.1); assert right(p, 57, [41]), p.hist
+
+
 def test_the_net_of_the_answer_before(slow):
     """Without any delay: he asks right after an answer, turns it down while he talks, and nothing is said. 41 became 57 when the net of that answer closed."""
     p = slow(57); wake(); answer(p).join(5); assert until(lambda: p.n == 57); wake(OMI); time.sleep(0.1); p.steps(41); duck.on_turn_end(OMI); time.sleep(1.5); assert p.n == 41
