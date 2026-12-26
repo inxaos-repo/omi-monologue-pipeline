@@ -21,6 +21,7 @@ the real level and nothing undoes it afterwards.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -73,10 +74,135 @@ def _foreign(d: dict, v: float | None) -> bool:  # under _lock
     """In this dip: a level that is neither one of Bob's (of this answer, or of the one before if that ended less than 10 s ago: a player can answer late) nor
     the one from before. Once he has turned it in this dip, every further step is his, also one that passes a level of Bob's. Not once a clip has been sent:
     then the receiver is at Bob's voice, and a second answer that is queued would take that for his (20 became 17, 70 became 75)."""
+    if v is not None and _on_its_way(d["entity"], v):
+        return False
+    if v is not None and d.get("turned") == "fade" and not d.get("sent"):
+        return abs(v - d["level"]) > EXACT and abs(v - d["orig"]) > 0.001
     if v is None or d.get("turned") is True and not d.get("sent"):
         return v is not None and abs(v - d["orig"]) > 0.001
     a = _after.get(d["entity"]) or {}
     return abs(v - d["orig"]) > NEAR and not _bobs(v, _levels(d) + (a["levels"] if a and time.time() - a["end"] <= LATE_S else []))
+
+
+# --- the way down as a short fade: one big step (58 -> 30) sounds like a dropout on the receiver (Damon, 2026-12-25) ----
+LOWER_S = 0.4                        # so long after his last turn the music goes down to his level, if a step of ours is over it
+WAIT_S = 3.0                         # so long after the last step Home Assistant may still report one
+EXACT = 0.0063                       # half a step of 80: a report is one of our steps, or it isn't
+_fades: dict[str, dict] = {}         # entity -> {on, stop, sent: [(level, when)], seen: the last one reported}
+
+
+def _pending(entity: str) -> dict | None:  # under _lock
+    """The fade there, while reports of its steps are still to come."""
+    f = _fades.get(entity)
+    return f if f and (f["on"] or f["seen"] < len(f["sent"]) - 1) and time.time() - f["sent"][-1][1] <= WAIT_S else None
+
+
+def _on_its_way(entity: str, v: float) -> bool:
+    """What Home Assistant shows is only a step of a fade: not a level of his, and not where the player is by now."""
+    with _lock:
+        f = _pending(entity)
+        return bool(f) and any(abs(v - x) <= EXACT for x, _ in f["sent"])
+
+
+def _cut(entity: str) -> None:
+    with _lock:
+        if f := _fades.get(entity):
+            f["stop"].set()
+
+
+def _down(d: dict, device: str | None) -> bool | None:  # under _io
+    """To the level of the dip, in small steps if the player's settings ask for it, the first one at once. None = ended early: by his knob, by the clip, or by the end
+    of the turn. Then the music stays where it is until the dip is over. The way up is always one step: there his knob and a fade would fight for the last word."""
+    from . import aloud
+    e, start, lvl, how = d["entity"], d["orig"], d["level"], aloud.fade(d["entity"])
+    if not how or start - lvl <= how[0]:
+        return _set(e, lvl, device, "down")
+    step, gap, most = how
+    n = math.ceil((start - lvl) / step - 0.001)
+    path = [round(start - step * i, 4) for i in range(1, n)] + [lvl]
+    t0, i, ok = time.time(), 0, None
+    with _lock:
+        old = _pending(e)  # the dip before: what it sent is still to be reported, and comes first
+        f = _fades[e] = {"on": True, "stop": threading.Event(), "sent": (old["sent"][old["seen"]:] if old else []) + [(start, time.time())], "seen": 0}
+        d["steps"] = path  # a restart in the middle finds the music on one of these
+        _save()
+    try:
+        while i < n:
+            if i and f["stop"].wait(gap):
+                return None
+            i = n if time.time() - t0 > most else i + 1  # slow today: the rest at once
+            with _lock:
+                if f["stop"].is_set():
+                    return None
+                f["sent"].append((path[i - 1], time.time()))  # known before it is sent: the report can be faster than the answer
+            ok = _set(e, path[i - 1], device, "down")
+            if not ok:
+                return False
+        return True
+    finally:
+        with _lock:
+            f["on"] = False
+            d["level"] = f["sent"][-1][0]
+            d.pop("steps", None)
+            if k := _known.get(e):
+                k["prev"] = start
+            _save()
+
+
+def _fading(e: str, v: float) -> bool:  # under _lock
+    """A report while steps are still to come. They come in the order they were sent, so one that doesn't fit is his knob: the first ends the fade for good, and the last
+    one is his level. If a step of ours went over it, the music goes down to his level a moment after his last turn (_lower), never up."""
+    f = _pending(e)
+    if not f:
+        return False
+    at = lambda a, b: next((i for i in range(a, min(b, len(f["sent"]))) if abs(v - f["sent"][i][0]) <= EXACT), None)  # noqa: E731
+    if (i := at(f["seen"], f["seen"] + 2 if f["stop"].is_set() else len(f["sent"]))) is not None:  # once he has turned it, none is skipped any more
+        if i > f["seen"] + 1:
+            f["skipped"] = (f["seen"] + 1, i)
+        f["seen"] = i
+        return True
+    a = _after.get(e)
+    if a and time.time() - a["end"] <= LATE_S and _bobs(v, a["levels"]):
+        return True  # from the answer before, reported late
+    if (s := f.pop("skipped", None)) and (i := at(*s)) is not None:  # a step that seemed to be left out still came: the one that came too early was his knob
+        f["seen"], v = i, f["sent"][s[1]][0]
+    f["stop"].set()
+    d = _dips.get(e)
+    if not d or d.get("sent") or d.get("cmd"):
+        return False
+    d.update(orig=v, turned="fade")
+    d["level"] = f["sent"][-1][0]
+    for h in _held.values():
+        if h["entity"] == e:
+            h.update(orig=v, level=d["level"])
+    d["turn"] = d.get("turn", 0) + 1
+    _later(LOWER_S, _lower, d, d["turn"], time.time() + WAIT_S)
+    _save()
+    return True
+
+
+def _lower(d: dict, turn: int, until: float) -> None:
+    """He turned the music down during the fade, and a step of ours that was on its way went over it: he set 20 and it stayed at 42 while he talked. Down to his level then,
+    if the player is still at our step and he hasn't turned it since. A turn while this is under way is reported before it, so it is a turn after ours again."""
+    e = d["entity"]
+    with _io:
+        v = _reported(_get(e))
+        with _lock:
+            f, his = _fades.get(e), d["orig"]
+            if _dips.get(e) is not d or d.get("turn") != turn or d.get("turned") != "fade" or d.get("sent") or d.get("cmd") or not f or v is None or v <= his + EXACT:
+                return
+            if abs(v - d["level"]) > EXACT:  # not our last step (yet)
+                if any(abs(v - x) <= EXACT for x, _ in f["sent"]) and time.time() < until:
+                    _later(0.1, _lower, d, turn, until)
+                return
+            f["sent"].append((his, time.time()))
+            f["on"] = True  # else _set adds it once more
+        ok = _set(e, his, None, "his knob")
+        with _lock:
+            f["on"] = False
+            if ok and d["orig"] == his:
+                d["level"] = his
+    _log(f"{e}: he turned it to {his:.4g} during the fade; down to it ok={ok}")
 
 
 def _turned(d: dict, v: float, late: bool = False) -> None:  # under _lock
@@ -105,7 +231,7 @@ def leftover(entity: str, v: float) -> bool:
     """Never remembered as his. A Music Assistant player shows the level of its receiver."""
     e = volume_of(entity)
     with _lock:
-        if e in _dips or e in _owed:
+        if e in _dips or e in _owed or _on_its_way(e, v):
             return True
     return abs((his(e, v) or 0) - v) > TOL
 
@@ -174,6 +300,8 @@ def level(state: dict | None) -> float | None:
         k = _known.get((state or {}).get("entity_id") or "")
     if v is None or not k or time.time() - k["at"] > 120:
         return v
+    if abs(v - k["level"]) > EXACT and _on_its_way(state["entity_id"], v):
+        return k["level"]
     if abs(v - k["level"]) <= NEAR:
         k["seen"] = True
     lagging = k["prev"] is not None and abs(v - k["prev"]) <= NEAR and time.time() - k["at"] < 15
@@ -195,6 +323,7 @@ def corrected(state: dict) -> dict:
 def on_volume_call(entities: list[str], service: str, data: dict, before: bool, device: str | None = None) -> None:
     """haact.call tells about every media_player call by Bob, before and after it ran."""
     if before:
+        _own.sent = time.time()
         if service in OWNS_VOLUME and not getattr(_own, "on", False):
             release_for_volume(device)
         return
@@ -216,7 +345,8 @@ def on_volume_call(entities: list[str], service: str, data: dict, before: bool, 
         return
     for e in entities:
         with _lock:
-            _known[e] = {"level": float(v), "prev": (_known.get(e) or {}).get("level"), "at": time.time(), "seen": False}
+            _known[e] = {"level": float(v), "prev": (_known.get(e) or {}).get("level"),
+                         "at": getattr(_own, "sent", None) or time.time(), "seen": False}  # when it was sent: what is reported from then on is newer, also before the answer
 
 
 def volume_of(entity: str) -> str:
@@ -280,6 +410,9 @@ def _set(entity: str, lvl: float, device: str | None, why: str) -> bool:
     from . import haact
     _own.on = True
     try:
+        with _lock:
+            if (f := _pending(entity)) and not f["on"]:  # comes after the steps still to be reported
+                f["sent"].append((lvl, time.time()))
         r = haact.call("media_player", "volume_set", {"volume_level": lvl}, entities=[entity], path="fast",
                        device=device, transcript=f"[duck {why}]", caller=_caller)
         return bool(r.get("ok"))
@@ -300,7 +433,7 @@ def _save() -> None:  # under _lock
     if not p:
         return
     try:
-        o = {e: {k: d[k] for k in ("orig", "level", "before", "t", "ours", "until") if d.get(k) is not None} for e, d in {**_owed, **_dips}.items()}
+        o = {e: {k: d[k] for k in ("orig", "level", "before", "t", "ours", "until", "steps") if d.get(k) is not None} for e, d in {**_owed, **_dips}.items()}
         if not o:
             p.unlink(missing_ok=True)
             return
@@ -349,7 +482,7 @@ def recover() -> int:
     for e, d in old.items():
         if isinstance(d, dict) and time.time() - float(d.get("t", 0)) < KEEP_S:
             n += 1
-            d = {"entity": e, "orig": float(d["orig"]), "level": float(d["level"]), "t": d["t"], **{k: d[k] for k in ("ours", "before", "until") if d.get(k)}}
+            d = {"entity": e, "orig": float(d["orig"]), "level": float(d["level"]), "t": d["t"], **{k: d[k] for k in ("ours", "before", "until", "steps") if d.get(k)}}
             _undo(d, None, "restart")
             if d.get("ours"):
                 _watch[0] = _watch[0] or object()
@@ -412,9 +545,9 @@ def _duck(device: str, wake_ms, player: str | None = None) -> None:
                 _arm(d)
                 _save()
                 _known.setdefault(entity, {"level": orig, "prev": None, "at": 0.0})["level"] = orig
-            ok = lvl == orig or _set(entity, lvl, device, "down")
-        _log(f"{device}: {entity} {orig:.2f} -> {lvl:.2f}" + ("" if ok else " failed"))
-        if not ok:  # it may still have arrived
+            ok = lvl == orig or _down(d, device)
+        _log(f"{device}: {entity} {orig:.2f} -> {lvl:.2f}" + ("" if ok else " ended early" if ok is None else " failed"))
+        if ok is False:  # it may still have arrived
             _finish(entity, device, "dip failed")
     except Exception as e:
         _log(f"duck failed: {type(e).__name__}: {e}")
@@ -528,6 +661,7 @@ def hold_voice(entity: str, ours: float, most: float = 0.0) -> str:
 def before_clip(entity: str, lvl: float | None, voice=None) -> float | None:
     """The clip is sent next. The music comes up a little just before Bob speaks; the player puts this level back after the clip. Never above his own, and not at all
     if he has turned the knob since he was heard. voice(his level) -> how loud Bob is then. Returns how loud Bob is to be."""
+    _cut(entity)
     with _io:
         v = level(_get(entity))
         with _lock:
@@ -587,6 +721,8 @@ def on_level(data: dict) -> None:
     """A state_changed event: someone turns the volume while Bob speaks through it."""
     e = str(data.get("entity_id") or "")
     with _lock:
+        if (x := _reported(data.get("new_state"))) is not None and _fading(e, x):
+            return
         if (a := _after.get(e)) and e not in _dips and e not in _owed and (x := _reported(data.get("new_state"))) is not None:
             if abs(x - a["orig"]) <= NEAR:
                 a["home"] = True
@@ -595,6 +731,8 @@ def on_level(data: dict) -> None:
                     _hand[e] = time.time()
                 _after.pop(e)  # he turned it: neither Bob's nor the one from before, or it had been back already. (A player that answers late puts its level back late.)
         d = _dips.get(e)
+        if d and x is not None and d.get("turned") == "fade" and not d.get("sent") and not d.get("cmd") and _foreign(d, x):
+            return _turned(d, x)  # nothing of ours is still to come: where the knob is now, the music is
         v = _reported(data.get("new_state")) if d and d.get("ours") is not None else None
         if v is None or d.get("cmd"):
             return
@@ -602,7 +740,7 @@ def on_level(data: dict) -> None:
             if _foreign(d, v):
                 _turned(d, v)
             return
-        put_back = [d[k] for k in ("level", "before") if d.get(k) is not None]
+        put_back = [d[k] for k in ("level", "before") if d.get(k) is not None] + ([d["orig"]] if d.get("turned") == "fade" else [])
         if abs(v - d["ours"]) <= TOL and not d.get("back"):
             d["raised"] = True
             d.pop("by_hand", None)
@@ -641,6 +779,7 @@ def _finish(entity: str, device: str | None, why: str) -> bool:
 
 def _undo(d: dict, device: str | None, why: str, n: int = 0) -> bool:
     e = d["entity"]
+    _cut(e)
     with _io:
         with _lock:
             if n and _owed.get(e) is not d:
@@ -650,6 +789,10 @@ def _undo(d: dict, device: str | None, why: str, n: int = 0) -> bool:
         now, gone = level(state), bool(state) and state.get("state") in ("unavailable", "unknown")
         # after an answer only what was seen to be his counts (release_voice), never a level that merely looks foreign
         moved = d.get("ours") is None and now is not None and abs(now - d["orig"]) > NEAR and abs(now - d["level"]) > NEAR and not d.get("cmd")
+        if d.get("turned") and e in _fades and d.get("ours") is None and (x := _reported(state)) is not None:  # not level(): one step from the level before isn't an old report here
+            now, moved = x, abs(x - d["orig"]) > EXACT and abs(x - d["level"]) > EXACT
+        if moved and (_on_its_way(e, now) or any(abs(now - x) <= EXACT for x in d.get("steps", []))):
+            moved = False
         ok = not moved and not gone and _set(e, d["orig"], device, "restore")  # volume only: never resumes a paused player
         with _lock:
             if moved or ok or time.time() - d["t"] > KEEP_S:
@@ -682,7 +825,10 @@ def _look(d: dict, k: dict | None, device: str | None, n: int, again: bool) -> N
             if a := _after.get(e):
                 a["home"] = True
         return _log(f"{e} is back at {v:.2f}")
-    if v is not None and not _bobs(v, _levels(d)):
+    if v is not None and not _on_its_way(e, v) and not _bobs(v, _levels(d)):
+        with _lock:  # turned while the restore was under way, before _after knew of it: the net leaves it alone too
+            _after.pop(e, None)
+            _hand[e] = time.time()
         return _log(f"{e} is at {v:.2f} now: changed by someone else")
     if n + 1 < len(LOOK_S):
         _later(LOOK_S[n + 1], _look, d, k, device, n + 1, again)
@@ -723,3 +869,6 @@ def reset() -> None:  # tests
     _held.clear()
     _after.clear()
     _hand.clear()
+    for f in _fades.values():
+        f["stop"].set()
+    _fades.clear()

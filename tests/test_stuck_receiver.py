@@ -2,6 +2,7 @@
 Music Assistant reads whole percent (rounded down), puts back what it found before the clip, and throws pause and skip away while it speaks. All levels go through
 the same Home Assistant user, so nothing tells them apart but their value and moment."""
 import json
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -14,6 +15,8 @@ from test_room import env  # noqa: F401
 PINE, OMI = "pinevoice", "omi-phone"
 MA, RX = "media_player.onkyo_tx_nr686_ed2853_4", "media_player.tx_nr686"
 DAMON = {"Loft": {"player": MA, "volume": RX, "of": 80, "listen": 30, "before": 48, "voice": 60, "above": 3, "least": 15, "max": 0.82}}
+if os.environ.get("OMI_TEST_FADE"):  # everything here again with the fade (test_fade.py has its own cases)
+    DAMON["Loft"].update(fade=4, fade_ms=10)
 OLD = {"Loft": {"player": MA, "volume": RX, "steps": 7, "of": 80, "max": 0.82}}
 
 
@@ -79,6 +82,16 @@ class Pair:
         return {}
 
 
+def goals(hist, start):
+    """Where our changes went: of a fade only its end. One jump each without the fade."""
+    out, at = [], start
+    for i, (by, n) in enumerate(hist):
+        nxt = hist[i + 1] if i + 1 < len(hist) else None
+        if by != "bob" or not nxt or nxt[0] != "bob" or (nxt[1] > n) != (n > at): out.append((by, n))
+        at = n
+    return out
+
+
 def until(f, s=3):
     end = time.time() + s
     while not f() and time.time() < end:
@@ -140,7 +153,7 @@ def test_a_second_question_the_moment_the_first_answer_ends(make, conf):
 
 
 def test_the_steps_of_the_demo(make):
-    p = make(); wake(); answer(p).join(5); assert until(lambda: p.n == 57); assert p.hist == [("bob", 30), ("bob", 48), ("ma", 60), ("ma", 48), ("bob", 57)]
+    p = make(); wake(); answer(p).join(5); assert until(lambda: p.n == 57); assert goals(p.hist, 57) == [("bob", 30), ("bob", 48), ("ma", 60), ("ma", 48), ("bob", 57)]
 
 
 def test_1659_he_turns_it_up_by_holding_the_button(make):
@@ -157,8 +170,8 @@ def test_he_starts_from_the_dip_before_we_are_back(make):
 # --- quiet music, late evening
 @pytest.mark.parametrize("his,listen,before,voice", [(57, 30, 48, 60), (64, 30, 48, 64), (50, 30, 48, 53), (48, 30, None, 51), (40, 30, None, 43), (30, None, None, 33), (20, None, None, 23), (8, None, None, 15)])
 def test_the_music_is_never_raised_and_the_voice_goes_with_it(make, his, listen, before, voice):
-    p = make(his); wake(); answer(p).join(5); assert until(lambda: p.n == his); time.sleep(0.2); got = [n for by, n in p.hist if by == "bob"]
-    assert p.said[0][1] == round(voice / 80 * 100) and [n for by, n in p.hist if by == "ma"][0] == round(round(voice / 80 * 100) / 100 * 80) and got == [x for x in (listen, before) if x] + [his] and p.n == his
+    p = make(his); wake(); answer(p).join(5); assert until(lambda: p.n == his); time.sleep(0.2); got = [n for by, n in goals(p.hist, his) if by == "bob"]
+    assert p.said[0][1] == round(voice / 80 * 100) and [n for by, n in p.hist if by == "ma"][0] == round(round(voice / 80 * 100) / 100 * 80) and got == [x for x in (listen, before) if x] + [his] and p.n == his and max(n for by, n in p.hist if by == "bob") <= his
 
 
 def test_another_receiver_keeps_its_share(make):
@@ -329,6 +342,18 @@ def test_the_knob_then_a_second_answer_queued_during_the_first(make, lag, his):
 @pytest.mark.parametrize("lag", LAGS)
 @pytest.mark.parametrize("his", [20, 40, 70])
 def test_the_knob_then_a_new_question_during_the_answer(make, lag, his):
-    p = make(); p.lag = lag; p.clip = 0.6 + 2 * lag; wake(); time.sleep(lag + 0.05); p.set(his / 80, "knob"); time.sleep(lag + 0.05)
-    a = answer(p); assert until(lambda: p.saying); time.sleep(lag + 0.1); wake(); a.join(8); time.sleep(lag + 0.1); b = answer(p, "Two."); b.join(8); time.sleep(1.2 + 2 * lag)
+    p = make(); p.lag = lag; p.clip = 1.0 + 3 * lag; wake(); time.sleep(lag + 0.05); p.set(his / 80, "knob"); time.sleep(lag + 0.05)
+    a = answer(p); assert until(lambda: p.saying); time.sleep(lag + 0.1); wake(); time.sleep(lag + 0.1); assert p.saying; b = answer(p, "Two."); a.join(8); b.join(8);  # its answer is ready while the first still plays
+    time.sleep(1.2 + 2 * lag)
     assert p.n == his and volumes.last(RX) == pytest.approx(his / 80) and not duck._dips and not duck._owed
+
+
+@pytest.mark.parametrize("his", [20, 40, 70])
+def test_the_knob_while_our_restore_is_under_way(make, monkeypatch, his):
+    """His turn is reported before our call has come back. Was: our level counted as the newer one for two minutes, and the next question brought it back."""
+    p = make(); wake(); real = haact._default_call
+
+    def slow(*a):
+        r = real(*a); p.set(his / 80, "knob"); time.sleep(0.05); return r
+    monkeypatch.setattr(haact, "_default_call", slow); duck.restore(PINE); monkeypatch.setattr(haact, "_default_call", real)
+    time.sleep(0.8); assert p.n == his and volumes.last(RX) == pytest.approx(his / 80); wake(); duck.restore(PINE); time.sleep(0.5); assert p.n == his
