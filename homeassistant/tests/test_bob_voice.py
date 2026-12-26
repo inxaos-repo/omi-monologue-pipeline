@@ -1,10 +1,14 @@
 """bob_voice on real Home Assistant code with a fake omi-ingest. See ../README.md for how to run."""
+import time
+
 import homeassistant  # noqa: F401
 import pytest
 from homeassistant.components import conversation, intent as intent_component
 from homeassistant.core import Context
 from homeassistant.helpers import device_registry as dr
 from homeassistant.setup import async_setup_component
+
+from custom_components.bob_voice import hear_out
 
 
 @pytest.fixture
@@ -41,9 +45,18 @@ async def test_answer_and_follow_up(hass, agent, omi):
     assert authz == "Bearer tok"
 
 
-async def test_silent_answer(hass, agent):
-    text, r = await say(hass, "hello")
-    assert text == "" and not r.continue_conversation
+async def test_silent_answer(hass, agent, omi):
+    """Never too fast (2026-12-26 11:31: the speaker hung after 17 ms); an answer with words isn't held up."""
+    t = time.monotonic(); text, r = await say(hass, "hello")
+    assert text == "" and not r.continue_conversation and 0.95 <= time.monotonic() - t < 2
+    omi.reply = {"text": "Lima.", "continue": False}
+    t = time.monotonic(); assert (await say(hass, "hello"))[0] == "Lima." and time.monotonic() - t < 0.9
+
+
+async def test_never_mind_is_not_too_fast_either(hass, agent, omi):
+    hear_out.gave_up.set(True)
+    t = time.monotonic(); text, _ = await say(hass, "could you never mind")
+    assert text == "" and not omi.calls and time.monotonic() - t >= 0.95
 
 
 @pytest.mark.parametrize("status,raw", [(503, None), (401, None), (200, "nope")])
