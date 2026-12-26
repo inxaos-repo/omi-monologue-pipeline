@@ -80,6 +80,12 @@ def usable(room: str | None) -> dict | None:
     return c if c and not guests.on() and mode.speech_allowed() and _playing(c["player"]) else None
 
 
+def has(room: str | None) -> bool:
+    """A room whose answers come from its big speakers, whether music plays right now or not."""
+    from . import where
+    return bool(room) and where.key(room) in rooms()
+
+
 def confirms(entity: str) -> bool:
     return any(c["player"] == entity and c.get("after_pause") for c in rooms().values())
 

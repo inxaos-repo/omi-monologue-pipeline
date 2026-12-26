@@ -142,6 +142,21 @@ def beside(device: str) -> str | None:
     return near[0] if len(near) == 1 else None
 
 
+def ear(dev: str) -> dict | None:
+    """The latest "Hey Bob" at this speaker."""
+    return _ear.get(dev)
+
+
+def still_hears(dev: str) -> bool:
+    e = _ear.get(dev)
+    return bool(e and not e["end"] and not e.get("over") and time.time() - e["t"] < EAR_MAX)
+
+
+def taken_over(phone: str) -> bool:
+    """A room speaker has the real request, or completes it. Only looks."""
+    return _silenced.get(phone, 0) > time.time() or phone in _hushed
+
+
 def answers_for(item: dict) -> bool:
     """The phone's answer is ready: is a room speaker there to say it? Decided now, not when he asked. True = that one says it, or the phone does after all when
     the speaker's turn doesn't end in time."""
