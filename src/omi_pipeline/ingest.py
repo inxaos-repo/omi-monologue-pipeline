@@ -759,7 +759,9 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     from . import duck
                     from . import room
                     room.worn_wake(device, _ms("wake_ms"))
-                    duck.on_wake(device, _turn_meta(q).get("wake_ms"))
+                    th = duck.on_wake(device, _turn_meta(q).get("wake_ms"))
+                    from . import aloud
+                    aloud.stop_worn(device, _turn_meta(q).get("wake_ms"), th)
                 except Exception as e:
                     log(f"duck hook: {e}")
             log(f"stored {f.name} ({len(body)} B, frames={frames}) from {device}")

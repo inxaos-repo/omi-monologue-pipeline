@@ -54,7 +54,7 @@ _after: dict[str, dict] = {}        # entity -> {orig: his level, levels: Bob's 
 
 def _levels(d: dict) -> list[float]:
     """What Bob has set for this dip: listening, before the clip, his voice."""
-    return [d[k] for k in ("level", "before", "ours") if d.get(k) is not None]
+    return [d[k] for k in ("level", "before", "ours", "hush", "hushed") if d.get(k) is not None]
 
 
 def _bobs(v: float | None, levels: list[float]) -> bool:
@@ -499,7 +499,7 @@ def _save() -> None:  # under _lock
     if not p:
         return
     try:
-        o = {e: {k: d[k] for k in ("orig", "level", "before", "t", "ours", "until", "steps") if d.get(k) is not None} for e, d in {**_owed, **_dips}.items()}
+        o = {e: {k: d[k] for k in ("orig", "level", "before", "t", "ours", "until", "steps", "hush") if d.get(k) is not None} for e, d in {**_owed, **_dips}.items()}
         if not o:
             p.unlink(missing_ok=True)
             return
@@ -551,7 +551,7 @@ def recover() -> int:
     for e, d in old.items():
         if isinstance(d, dict) and time.time() - float(d.get("t", 0)) < KEEP_S:
             n += 1
-            d = {"entity": e, "orig": float(d["orig"]), "level": float(d["level"]), "t": d["t"], **{k: d[k] for k in ("ours", "before", "until", "steps") if d.get(k)}}
+            d = {"entity": e, "orig": float(d["orig"]), "level": float(d["level"]), "t": d["t"], **{k: d[k] for k in ("ours", "before", "until", "steps", "hush") if d.get(k)}}
             _undo(d, None, "restart")
             if d.get("ours"):
                 _watch[0] = _watch[0] or object()
@@ -762,6 +762,33 @@ def before_clip(entity: str, lvl: float | None, voice=None) -> float | None:
     return ours
 
 
+HUSH_BELOW, HUSH_LEAST = 0.25, 0.05  # so far under Bob's voice he is as good as gone; 20 of the receiver's 80
+
+
+def hush(entity: str) -> bool:
+    """He said "Hey Bob" while Bob speaks through this player. Nothing Home Assistant can send ends a clip (Music Assistant throws pause away and makes stop and seek
+    wait), so it is turned down at once, and stays down until the clip is over: on_level undoes what the player does to the volume for the clip. His knob wins."""
+    with _io:
+        with _lock:
+            d = _dips.get(entity)
+            if not d or not d.get("sent") or d.get("cmd") or d.get("his") is not None or d.get("by_hand") is not None or d.get("ours") is None:
+                return False  # no clip, or he has just set the level himself
+            low = d["hush"] = max(HUSH_LEAST, min(_down_to(entity, d["orig"]), d["ours"] - HUSH_BELOW))
+            low = d["hush"] = round(min(low, d["orig"]), 4)
+            _save()
+        return _set(entity, low, None, "stopped")
+
+
+def _hush_again(d: dict, seen: float) -> None:
+    """The player has turned the clip up after all, because "Hey Bob" came just before its first word."""
+    with _io:
+        with _lock:
+            if _dips.get(d["entity"]) is not d or d.get("hush") is None:
+                return
+            to = min(d["hush"], d["his"]) if d.get("his") is not None else d["hush"]
+        _set(d["entity"], to, None, "stopped")
+
+
 def release_voice(entity: str, key: str) -> None:
     """The announcement is really over, and its player has put back the level it found."""
     with _io:
@@ -779,6 +806,9 @@ def release_voice(entity: str, key: str) -> None:
             turned = d.get("turned")
             _spoke[entity] = (_levels(d), time.time())
             waits = d.get("raised") and not d.get("back")  # the player's put-back isn't reported yet
+            hushed = (low := d.pop("hush", None)) is not None
+            if hushed:
+                d["hushed"] = low  # the player puts this back now, and Home Assistant may tell us only later: ours, never his
             for k in ("raised", "back", "sent", "turned"):
                 d.pop(k, None)
             if (own := d.pop("his", None)) is not None:  # changed after the player had put its level back: that is his, as it is
@@ -788,11 +818,16 @@ def release_voice(entity: str, key: str) -> None:
             if waits:
                 _went_out(d, None)
             if any(h.startswith(VOICE) for h in d["holders"]):
-                return _save()  # the next answer is waiting
+                _save()  # the next answer is waiting
+                if hushed and own is None and by_hand is None:  # or it would start from "stopped" and take that for his level
+                    to = d["orig"] if d.get("flat") or d.get("cmd") else d["level"]
+                    _went_out(d, to)
+                    _set(entity, to, None, "after stopped")
+                return
             left, flat = set(d["holders"]), d.pop("flat", False)
             _save()
         if left:
-            if flat or turned or d.get("before"):  # he spoke again during the answer: there was no dip yet, or the music had come up a little for the clip
+            if flat or turned or hushed or d.get("before"):  # he spoke again during the answer: there was no dip yet, or the music had come up a little for the clip
                 with _lock:
                     d["level"] = _down_to(entity, d["orig"])
                     if own is not None:
@@ -833,6 +868,12 @@ def on_level(data: dict) -> None:
         if not d.get("sent"):  # no clip yet: he is talking, or the answer is being prepared
             if _foreign(d, v):
                 _turned(d, v)
+            return
+        if d.get("hush") is not None:
+            if abs(v - d["ours"]) <= EXACT:  # not TOL: his own level can be close to it
+                _later(0.05, _hush_again, d, v)
+            elif not _bobs(v, [d["hush"]] + [d[k] for k in ("level", "before") if d.get(k) is not None]):
+                d["his"] = v
             return
         put_back = [d[k] for k in ("level", "before") if d.get(k) is not None] + ([d["orig"]] if d.get("turned") == "fade" else [])
         if abs(v - d["ours"]) <= TOL and not d.get("back"):

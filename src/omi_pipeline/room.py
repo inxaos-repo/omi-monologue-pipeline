@@ -417,15 +417,18 @@ def on_satellite(data: dict) -> None:
         _speaking.pop(dev, None)
     if not dev or not player(dev):
         return
-    from . import duck, ledger
-    now = time.time()
+    from . import aloud, duck, ledger
+    now, th = time.time(), None
     if new == "listening" and not duck.ducked(dev) and ledger.claim(f"dip:{eid}:{(data['new_state'].get('context') or {}).get('id') or int(now)}", now):
-        duck.on_wake(dev, int(now * 1000), player(dev))  # claimed: in a rollout both pods see this event
+        th = duck.on_wake(dev, int(now * 1000), player(dev))  # claimed: in a rollout both pods see this event
     elif new in ("listening", "processing", "responding"):
         if duck.ducked(dev):
             duck.on_wake(dev, int(now * 1000), player(dev))  # still busy: keep it down
     else:
         duck.on_turn_end(dev)
+    if new == "listening" and (data.get("old_state") or {}).get("state") != "listening":
+        from . import where
+        aloud.stop(where.room_of(dev), _woke[dev], th)
 
 
 def listening_elsewhere() -> str | None:

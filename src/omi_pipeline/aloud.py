@@ -25,6 +25,9 @@ the speaker there says it. "Muted." stays where it was.
 
 "filler": 2.5 = when an answer takes longer than that, the small speaker he asked says a short line ("Give me a moment."), once (room.run). Unset = off.
 
+"stop": true = "Hey Bob" while an answer plays stops it: the player goes down at once and stays down until the clip is over (duck.hush), and he is listened to. If he
+then says nothing, the answer goes to Telegram. Unset = it plays on.
+
 Time until he hears it: 2.9 s for AirPlay, measured, plus rendering, because the clip must be complete first: 1.1 s for a few words, 0.6 of the length for more.
 Music Assistant plays what it has after 30 s, so a long clip would be cut: Home Assistant renders it first (ready()) and keeps it, and then it is sent.
 1209 characters took 50 s to render (2026-12-25). A fixed line such as "Skipped." is rendered once.
@@ -405,6 +408,50 @@ def _send(t: dict, text: str, mine: str | None) -> str:
         return "said" if r.get("ok") else "unknown" if r.get("unknown") or took > SURE_S else "not sent"
     finally:
         rec["end"] = time.time()
+
+
+STOPPED = "you stopped this"
+
+
+def stop(room: str | None, heard: float, dip: threading.Thread | None = None) -> bool:
+    """He said "Hey Bob" there. True = an answer was playing, and it is as good as over. What still waits is held by where.listening, and dropped once he asks.
+    dip = his new question joins the volume dip there; that comes first, or a very short turn ends before it was known."""
+    from . import duck, where
+    c = rooms().get(where.key(room))
+    if not c or not c.get("stop"):
+        return False
+    with _lock:
+        rec = next((x for x in said if x["end"] is None and where.key(x["room"]) == where.key(room) and x["t0"] < heard and not x.get("stopped")), None)
+        if not rec:
+            return False
+        rec["stopped"] = time.time()
+
+    kept = _wait(rec["text"], False)  # until it is clear whether he asks something: a restart meanwhile would lose it
+
+    def work():
+        if dip:
+            dip.join(1)
+        ok = duck.hush(c["volume"])
+        print(f"[omi-aloud] {rec['room']}: stopped by \"Hey Bob\" after {rec['stopped'] - rec['t0']:.1f} s, turned down: {ok}", flush=True)
+        end = time.monotonic() + 45
+        time.sleep(env.num("OMI_STOPPED_WAIT_S", "8"))
+        while where.listening(rec["room"]) and time.monotonic() < end:
+            time.sleep(0.2)
+        mine = _take(kept)  # False: the next process has sent it already
+        if mine and not where.newer(rec["room"], heard) and not quick(None, rec["text"]):  # it woke for nothing, perhaps for Bob himself
+            from . import voiceguard
+            voiceguard.telegram_send(f"🔇 ({STOPPED}) {rec['text']}")
+    threading.Thread(target=work, daemon=True, name="stopped").start()
+    return True
+
+
+def stop_worn(device: str, wake_ms, dip: threading.Thread | None = None) -> bool:
+    """The same from the phone, which tells it with the first piece of the recording. Only in the room he is in."""
+    from . import clock, where
+    if not wake_ms or not any(c.get("stop") for c in rooms().values()) or not any(x["end"] is None for x in said):
+        return False
+    at = clock.ours(device, float(wake_ms) / 1000)
+    return stop(where.guess(device, at - 3)["room"], at, dip)
 
 
 def own_words(room: str | None, text: str, since: float | None, now: float) -> bool:
