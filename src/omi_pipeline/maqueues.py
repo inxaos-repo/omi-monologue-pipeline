@@ -111,8 +111,8 @@ def pick(qs: list[dict], spotify: dict, spotify_plays: bool, last: dict | None, 
     on, off = [q for q in have if q.get("state") == "playing"], [q for q in have if q.get("state") != "playing"]
     fresh = [q for q in off if time.time() - used(q) <= recent_s]
     twin = next((q for q in on + fresh if same_song(q, spotify)), None) if spotify.get("state") in ("playing", "paused") else None
-    if spotify_plays:
-        return ([twin] if twin else []), False
+    if spotify_plays:  # Home Assistant can be slow to see that Spotify stopped; a queue from hours ago with the same song is another matter
+        return ([twin] if twin and time.time() - used(twin) < 600 else []), False
     if on:
         return on, False
     if twin:

@@ -181,3 +181,24 @@ def test_what_the_agent_reads(house, ma):  # noqa: F811
     import pathlib
     assert "your phone" in musicmove.target_names() and all(musicmove.target(musicmove._clean(x))["source"] == "My Phone" for x in ("my phone", "phone", "the phone", "his phone", "my car", "the car", "your phone"))
     t = (pathlib.Path(__file__).parent.parent / "mcp/omi-speak-mcp").read_text(); assert "or to his phone" in t and "Spotify" not in str(musicmove.plan(musicmove.target("my phone")))
+
+
+# --- review of #186
+def test_a_failure_beside_an_older_longer_queue(house, ma):  # noqa: F811
+    ma.add(PQ, "My Phone", 50); ma.add(LQ, "Loft Receiver", 60, ago=20000); ma.fails = "HTTP 500"; r = house.run("move my music to the loft")
+    assert not r["ok"] and "still where it was" in r["spoken"] and "is there now" not in r["spoken"] and "replaced" not in r["spoken"] and media._last == {}
+
+
+def test_an_error_although_it_arrived(house, ma, monkeypatch):  # noqa: F811
+    ma.add(PQ, "My Phone", 50); o = ma.ask
+
+    def ask(c, **a):
+        r = o(c, **a)
+        if c.endswith("transfer"): raise OSError("timeout")
+        return r
+    monkeypatch.setattr(maqueues, "ask", ask); assert house.run("move my music to the loft")["spoken"] == "Music moved to the loft."
+
+
+@pytest.mark.parametrize("ago,queue", [(300, True), (3 * 3600, False)])
+def test_the_same_song_hours_ago_does_not_beat_spotify(house, ma, ago, queue):  # noqa: F811
+    ma.add(PQ, "My Phone", 50, ago=ago); ma.spotify("playing"); assert house.run("move my music to the loft")["ok"] and bool(ma.told) is queue

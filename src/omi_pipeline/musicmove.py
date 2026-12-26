@@ -650,7 +650,8 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
                 break
             sleep(0.5)
             levels.lower()
-        arrived = bool(there) and int(there.get("items") or 0) > 0 and (here or r.get("ok") or int(there["items"]) >= had["items"])
+        src = None if here or r.get("ok") else maqueues.find(maqueues.read(), queue_id=q["queue_id"])  # an error, and as many songs there: perhaps they were there before
+        arrived = bool(there) and int(there.get("items") or 0) > 0 and (here or r.get("ok") or int(there["items"]) >= had["items"] and src is not None and not maqueues.held(src))
         if arrived and ma:
             media._played("ma", eid)
         look = get_state if ma and not phone else lambda e: maqueues.as_state(now())
@@ -670,7 +671,7 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
                 return gone
             back = maqueues.find(maqueues.read(), queue_id=q["queue_id"]) or {}
             more = (" The whole queue is there now, but it doesn't play. Say play, or start it in the app." if arrived and not here else " It's still playing where it was." if back.get("state") == "playing" else
-                    " Your queue is still where it was." if maqueues.held(back) else "") + (" Spotify is paused." if spotify else "")
+                    " Your queue is still where it was." if maqueues.held(back) else " And the queue isn't where it was any more, so look in the app." if back else "") + (" Spotify is paused." if spotify else "")
             return {"ok": False, "error": r.get("error") or "target not playing", "spoken": f"Music Assistant couldn't {'start' if here or arrived else 'move'} it {where if here or arrived else _to(cmd['name'])}.{more}{lost if arrived else ''}"}
         levels.settle()
         got = now()
