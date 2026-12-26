@@ -325,7 +325,11 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
             _queue(item)
     turns.on_speak(device, item)
     if big:
-        aloud.start(big, text, lambda res, began, ended: _was_aloud(item, res, began, ended), may=lambda: _begins(item))
+        if aloud.slow(text):  # the music plays on until the clip is there
+            from . import duck
+            duck.on_turn_end(device)
+        aloud.start(big, text, lambda res, began, ended: _was_aloud(item, res, began, ended), told=bool(item.get("whole_sent")),
+                    may=lambda: _begins(item))
         return item
     _render(item)
     return item
@@ -382,8 +386,13 @@ def _was_aloud(item: dict, res: str, began: float, ended: float) -> None:
         with _cv:
             item["outcome"] = "said"
         turns.on_played(item["id"], began, ended)
+    elif res == "told":
+        item["outcome"] = aloud.LOST
     elif res == "overtaken":
-        _instead(item, aloud.OVERTAKEN)
+        if str(item.get("source") or "").removeprefix("voice-").replace("-", "_") in aloud.QUICK:
+            item["outcome"] = aloud.OVERTAKEN
+        else:
+            _instead(item, aloud.OVERTAKEN)
         turns.on_played(item["id"], None, None)
     else:
         _instead(item, "sent to the room's speakers, maybe not heard")

@@ -193,3 +193,13 @@ def test_a_step_that_fails(p, monkeypatch):
     monkeypatch.setattr(duck, "RETRY_S", (0.1,) * 5); real, n = duck._set, [0]
     def flaky(*a): n[0] += 1; return False if n[0] in (3, 4) else real(*a)
     monkeypatch.setattr(duck, "_set", flaky); wake(); assert until(lambda: p.n == 58 and not duck._owed)
+
+
+@pytest.mark.parametrize("lag", LAGS[:3])
+@pytest.mark.parametrize("his", [None, 20])
+def test_the_late_dip_of_a_long_answer_fades_too(p, monkeypatch, lag, his):
+    """The music is up while it is rendered, goes down in steps when the clip is ready, and his knob in the middle of that counts."""
+    p.lag = lag; monkeypatch.setattr(aloud, "ready", lambda *a: time.sleep(0.4 + lag) or p.hist.clear() or True); wake(); a = answer(p, "This is a long answer. " * 12)
+    if his: assert until(lambda: p.hist == [] or bob(p)[-1:] == [58], 4); time.sleep(0.5 + lag); th = turns(p, 0.0, [his], 0); th.join()
+    a.join(8); time.sleep(1.5 + 2 * lag); assert p.n == (his or 58) and volumes.last(RX) == pytest.approx((his or 58) / 80)
+    if not his: assert bob(p)[:7] == [54, 50, 46, 42, 38, 34, 30]

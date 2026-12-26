@@ -27,6 +27,7 @@ import json
 import os
 import threading
 import time
+import uuid
 
 MOVES = {"music_move"}
 QUIET = {"paused.", "stopped.", "muted."}
@@ -102,34 +103,175 @@ def for_worn(device: str, text: str | None = None, kind: str | None = None) -> d
     return target(room, text, kind) if text is not None else usable(room)
 
 
+QUICK = {"media", "music_move", "ha", "mode", "confirmation", "confirm"}  # "Skipped." is worth nothing once he has gone on; a failure is in Telegram anyway
 OVERTAKEN = "not said, because you spoke again before it was ready"
+LOST = "not said, because I was restarted before it was ready"
+TTS = "tts.xtts_bridge"
 
 
-def start(t: dict, text: str, done, may=None) -> threading.Thread:
-    """Beside the turn. done(result, began, ended): said | unknown (sent, no answer) | not sent | overtaken (he spoke again before it could begin).
-    may() is asked at the last moment before the clip goes out; False = the answer has been taken back."""
-    from . import duck
-    key = duck.hold_voice(t["volume"], t["level"], most=90 + len(text) / 5)  # before the turn ends: the music must not come up in between
+def slow(text: str) -> bool:
+    """Takes so long to render that the music plays on meanwhile, and goes down when the clip is there: 150 characters took 6 s, 1209 took 50 s."""
+    return len(text) > float(os.environ.get("OMI_ALOUD_DIP_CHARS", "150"))
 
-    asked = time.time()
+
+def start(t: dict, text: str, done, told: bool = False, may=None) -> threading.Thread:
+    """Beside the turn. done(result, began, ended): said | unknown (sent, no answer) | not sent | overtaken (he spoke again before it could begin) |
+    told (this process was taken for gone, and the text is in Telegram).
+    told = all of it is in Telegram already. may() -> False = he went on with his question, and this answer has been taken back."""
+    from . import duck, where
+    asked, key = time.time(), None
+    hold = lambda t, dip=False: duck.hold_voice(t["volume"], t["level"], most=90 + len(text) / 5, dip=dip)  # noqa: E731
+    if not slow(text):
+        key = hold(t)  # before the turn ends: for a short answer the music must not come up in between
+    mine = _wait(text, told)
 
     def work():
+        nonlocal t, key
         began, res = asked, "not sent"
         try:
             with _lock:
                 one = _one.setdefault(t["player"], threading.Lock())
             with one:
                 began = time.time()
-                res = _say(t, text, asked, may)
+                res = _prepare(t, text, asked)
+                if not res and not key:  # he may have changed the volume meanwhile, or paused
+                    if now := target(t["room"], text):
+                        t = now
+                        key = hold(t, dip=True)
+                    else:
+                        res = "not sent"
+                if not res:
+                    res = "overtaken" if where.newer(t["room"], asked) else "not sent" if not usable(t["room"]) else None
+                if not res:
+                    if (lvl := duck.before_clip(t["volume"], _step(t, "before"), lambda his: voice_level(t, his))) is not None:
+                        t["level"] = lvl  # he may have turned the knob since
+                    res = _send(t, text, mine) if may is None or may() else "overtaken"
         except Exception as e:  # noqa: BLE001
+            res = res or "not sent"
             print(f"[omi-aloud] {type(e).__name__}: {e}", flush=True)
         finally:
-            duck.release_voice(t["volume"], key)
+            if key:
+                duck.release_voice(t["volume"], key)
+            if not _take(mine):
+                res = "told"
         print(f"[omi-aloud] {t['room']}: {len(text)} characters at {t['level']:.2f}, {time.time() - began:.1f} s: {res}", flush=True)
         done(res, began, time.time())
     th = threading.Thread(target=work, daemon=True, name="aloud")
     th.start()
     return th
+
+
+def _prepare(t: dict, text: str, asked: float) -> str | None:
+    """Everything before the clip is sent. None = it may go."""
+    from . import clips, where
+    if where.newer(t["room"], asked):  # it waited behind another answer
+        return "overtaken"
+    if not usable(t["room"]) :
+        return "not sent"
+    clip = ready(text, t.get("tts", TTS))
+    end = time.monotonic() + 25
+    while where.listening(t["room"]) and not where.newer(t["room"], asked) and time.monotonic() < end:
+        time.sleep(0.05)  # not over his words; and if it was only noise, or Bob himself, the answer is still wanted
+    if where.newer(t["room"], asked):  # "stop", or the next question: nobody wants the old answer now, on any speaker
+        return "overtaken"
+    if clip and clips.let_through(t["player"]):  # "pause" during the last answer goes before this one
+        time.sleep(0.5)
+    return None if clip and usable(t["room"]) else "not sent"  # guests, silent mode or no music since then: the player would be switched on for this
+
+
+# --- an answer that waits must not get lost in a restart, nor be said and written both
+# Two processes overlap at every rollout: the old one goes on speaking for up to half a minute. So each has its own file and shows every 2 s that it is alive.
+_me = uuid.uuid4().hex[:8]
+_pending: dict[str, str] = {}
+_beat: list[threading.Thread | None] = [None]
+BEAT_S, GONE_S, LOOK_FOR_S = 2.0, 12.0, 180.0
+
+
+def _dir():
+    from pathlib import Path
+    d = os.environ.get("OMI_INTAKE_DIR")
+    return Path(d) if d else None
+
+
+def _file():
+    d = _dir()
+    return d / f"aloud-{_me}.json" if d else None
+
+
+def _wait(text: str, told: bool) -> str | None:
+    if told or not _file():
+        return None
+    mine = uuid.uuid4().hex[:8]
+    with _lock:
+        _pending[mine] = text
+        _save()
+        if not _beat[0] or not _beat[0].is_alive():
+            _beat[0] = threading.Thread(target=_alive, daemon=True, name="aloud-alive")
+            _beat[0].start()
+    return mine
+
+
+def _alive() -> None:
+    while True:
+        time.sleep(BEAT_S)
+        with _lock:
+            if not _pending:
+                _beat[0] = None
+                return
+            try:
+                os.utime(_file())
+            except OSError:
+                pass  # taken: _take() sees it
+
+
+def _take(mine: str | None) -> bool:
+    """It is about to be said, or needn't be any more. False = the next process thought this one was gone and has written it to him already."""
+    if mine is None:
+        return True
+    with _lock:
+        if _pending.pop(mine, None) is None:
+            return True
+        there = _file().exists()
+        _save() if there else None
+        return there
+
+
+def _save() -> None:  # under _lock
+    p = _file()
+    try:
+        if not _pending:
+            p.unlink(missing_ok=True)
+            return
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_pending))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    except OSError as e:
+        print(f"[omi-aloud] {e}", flush=True)
+
+
+def recover(look_for: float | None = None) -> int:
+    """At the start, and for a while: what a process that is really gone still had to say goes to Telegram, once."""
+    from . import voiceguard
+    d, n, end = _dir(), 0, time.monotonic() + (LOOK_FOR_S if look_for is None else look_for)
+    while d:
+        for p in d.glob("aloud-*.json"):
+            try:
+                if p == _file() or time.time() - p.stat().st_mtime < GONE_S:
+                    continue  # it lives, and may still say it
+                mine = p.with_name(p.name + ".told")
+                os.rename(p, mine)  # only one process gets it; and rather lost than twice
+                left = json.loads(mine.read_text())
+                mine.unlink(missing_ok=True)
+                for text in left.values() if isinstance(left, dict) else ():
+                    voiceguard.telegram_send(f"🔇 ({LOST}) {text}")
+                    n += 1
+            except (OSError, ValueError):
+                continue
+        if time.monotonic() >= end:
+            break
+        time.sleep(BEAT_S)
+    return n
 
 
 def ready(text: str, tts: str) -> bool:
@@ -148,32 +290,17 @@ def ready(text: str, tts: str) -> bool:
     return False
 
 
-def _say(t: dict, text: str, asked: float, may=None) -> str:
-    from . import clips, duck, haact, where
-    if where.newer(t["room"], asked):  # it waited behind another answer
-        return "overtaken"
-    tts = t.get("tts", "tts.xtts_bridge")
-    if not usable(t["room"]):
-        return "not sent"
-    clip = ready(text, tts)
-    if where.newer(t["room"], asked):  # "stop", or the next question: nobody wants the old answer now, on any speaker
-        return "overtaken"
-    if not clip:
-        return "not sent"
-    if clips.let_through(t["player"]):  # "pause" during the last answer goes before this one
-        time.sleep(0.5)
-    if not usable(t["room"]):  # guests or silent mode since then, or the music has stopped: Music Assistant would switch the player on for this
-        return "not sent"
-    if (lvl := duck.before_clip(t["volume"], _step(t, "before"), lambda his: voice_level(t, his))) is not None:
-        t["level"] = lvl  # he may have turned the knob since
-    if may is not None and not may():
-        return "overtaken"
+def _send(t: dict, text: str, mine: str | None) -> str:
+    """-> said | unknown | not sent | told"""
+    from . import haact
+    if not _take(mine):  # from here on it is said, with or without us
+        return "told"
     rec = {"room": t["room"], "text": text, "t0": time.time(), "end": None}
     with _lock:
         said.append(rec)
         del said[:-20]
     try:
-        r = haact.call("music_assistant", "play_announcement", {"message": text, "tts_entity_id": tts, "use_pre_announce": False,
+        r = haact.call("music_assistant", "play_announcement", {"message": text, "tts_entity_id": t.get("tts", TTS), "use_pre_announce": False,
                                                                 "announce_volume": round(t["level"] * 100)}, entities=[t["player"]], path="fast", transcript="[answer]")
         took = time.time() - rec["t0"]
         if r.get("unknown"):  # it may be playing still
@@ -198,3 +325,4 @@ def reset() -> None:  # tests
     with _lock:
         said.clear()
         _one.clear()
+        _pending.clear()

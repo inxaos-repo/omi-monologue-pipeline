@@ -102,12 +102,22 @@ def woke(device: str, now: float) -> float | None:
     return t if t and 0 <= now - t <= 30 else None
 
 
+_sat: dict[str, tuple[str, float]] = {}  # speaker -> its state, since
+
+
+def hearing() -> list[str]:
+    """Speakers that listen, or whose words are being worked out. 30 s at most: an event may be missed."""
+    return [d for d, (s, t) in list(_sat.items()) if s in ("listening", "processing") and time.time() - t < 30]
+
+
 def on_satellite(data: dict) -> None:
     """A state_changed event from HA: turn the room's own player down while its speaker listens and answers."""
     eid, new = str(data.get("entity_id") or ""), (data.get("new_state") or {}).get("state")
     if not eid.startswith("assist_satellite."):
         return
     dev = next((d for d, c in speakers().items() if c.get("satellite") == eid), None)
+    if dev:
+        _sat[dev] = (str(new), time.time())
     if dev and new == "listening" and (data.get("old_state") or {}).get("state") != "listening":
         _woke[dev] = time.time()
         from . import where
@@ -285,6 +295,9 @@ def late(device: str, text: str, wait: float = 7, say: str | None = None, big: b
             if big and (loud := aloud.target(where.room_of(dev), spoken.reword(say or text))):
                 res: list[str] = []
                 aloud.start(loud, spoken.reword(say or text), lambda r, *_: res.append(r)).join()
+                if res == ["told"]:
+                    box.append("telegram")
+                    return
                 if res == ["overtaken"]:
                     box.append("telegram" if voiceguard.telegram_send(f"🔇 ({aloud.OVERTAKEN}) {text}") else "lost")
                     return
@@ -534,7 +547,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
             elif res == "unknown":
                 from . import voiceguard
                 voiceguard.telegram_send(f"🔇 (sent to the {where.room_of(device)} speakers, maybe not heard) {line}")
-            elif res == "overtaken":
+            elif res == "overtaken" and kind not in aloud.QUICK:
                 from . import voiceguard
                 voiceguard.telegram_send(f"🔇 ({aloud.OVERTAKEN}) {line}")
         aloud.start(big, line, after)
@@ -542,6 +555,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
 
 
 def reset() -> None:  # tests
+    _sat.clear()
     with _cv:
         _turns.clear()
         _asked.clear()

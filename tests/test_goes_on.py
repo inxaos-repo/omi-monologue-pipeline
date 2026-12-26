@@ -51,6 +51,8 @@ def b(tmp_path, monkeypatch, env):  # noqa: F811
         o.heard += out; return out
     o.check, o.wakes, o.says, o.quiet, o.fetched, o.piece = check, wake, says, quiet, fetched, piece
     yield o
+    end = time.time() + 8  # a worker that is still at it would speak in the next test
+    while any(th.is_alive() for th in threading.enumerate() if th.name.startswith("heybob-omi")) and time.time() < end: time.sleep(0.02)
     goon.reset(); ledger.reset(); turns.reset(); room.reset()
 
 
@@ -192,7 +194,7 @@ def test_he_goes_on_while_the_receiver_gets_the_first_answer(b, monkeypatch, sta
     """Still being rendered, or cancelled because he spoke again: NOT said. Only once the clip is on its way it counts as said."""
     from omi_pipeline import aloud
     told, jobs = [], []; monkeypatch.setattr(aloud, "for_worn", lambda d, t=None: {"room": "Loft"}); monkeypatch.setattr(speak, "_instead", lambda i, why: told.append(why))
-    monkeypatch.setattr(aloud, "start", lambda t, text, done, may=None: jobs.append((text, done, may)))
+    monkeypatch.setattr(aloud, "start", lambda t, text, done, told=False, may=None: jobs.append((text, done, may)))
     b.wakes(); b.says(FIRST); b.agent.speaks(0, "The plan is short.")
     if state == "playing": assert jobs[0][2]()
     if state == "cancelled": jobs[0][1]("overtaken", time.time(), time.time())
