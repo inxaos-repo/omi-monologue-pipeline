@@ -24,7 +24,7 @@ def phones_clock(known=True):
 def both(first, then, known=True, pine=33.42, phone_=33.83, came=40.77):
     """-> what the ledger says to the second."""
     phones_clock(known); z = time.time() - came
-    a = ledger.admit("omi-wake", OMI, first, key=f"p{z}", ts=z + 34.40, heard=z + phone_ + AHEAD); assert a["act"]
+    a = ledger.admit("omi-wake", OMI, first, key=f"p{z}", ts=z + 34.40, heard=clock.ours(OMI, z + phone_ + AHEAD)); assert a["act"]
     return ledger.admit("omi-wake-pe", PINE, then, key=f"r{z}", ts=z + came, woke=z + pine)
 
 
@@ -66,5 +66,14 @@ def test_his_request_stays_his(led, line, heard, woke):
 @pytest.mark.parametrize("words", ["Skip.", "Next.", "Skip this song."])
 def test_the_real_route(led, monkeypatch, words):
     """Home Assistant's call for the PineVoice: nothing is done and nothing is said."""
-    phones_clock(); now = time.time(); ledger.admit("omi-wake", OMI, "next.", key="p", ts=now - 6.37, heard=now - 6.94 + AHEAD); room._woke[PINE] = now - 7.35
+    phones_clock(); now = time.time(); ledger.admit("omi-wake", OMI, "next.", key="p", ts=now - 6.37, heard=clock.ours(OMI, now - 6.94 + AHEAD)); room._woke[PINE] = now - 7.35
     r = room.run(PINE, words, be=Agent(led)); assert r["text"] == "" and not r["continue"] and led.asked == [] and json.dumps(led.ann) == "[]"
+
+
+@pytest.mark.parametrize("ahead", [0, 0.5, AHEAD, 1.0, 1.5])
+@pytest.mark.parametrize("gap", [1.2, 1.5, 2.5])
+def test_a_second_call_that_only_the_phone_hears(led, ahead, gap):
+    """The PineVoice had "Skip."; he calls again and only the phone hears it. responder.py has taken the phone's lead off already: twice, and the second skip is lost in silence."""
+    now = time.time(); t = now - gap - 1
+    if ahead: [clock.sent(OMI, now - 60 + i + ahead - 0.05, now - 60 + i) for i in range(4)]
+    ledger.admit("omi-wake-pe", PINE, "Skip.", key="r", ts=t, woke=t - 1.5); assert ledger.admit("omi-wake", OMI, "Skip.", key="p", ts=now, heard=clock.ours(OMI, t + gap + ahead))["act"]
