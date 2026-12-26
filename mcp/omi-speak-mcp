@@ -103,8 +103,10 @@ HA_TOOLS = [
          "hours": {"type": "number", "default": 24}, "source": {"type": "string"},
          "limit": {"type": "integer", "default": 30}}}},
     {"name": "music_move",
-     "description": "Move Damon's music to a room or group (downstairs, whole house, bedroom, house and "
-                    "patio, loft, media room, patio, kitchen, office, garage, downstairs or upstairs hallway, master bedroom, bathroom). Use this for 'move/put/send my music to X'; no entity search needed. "
+     "description": "Move Damon's music, the whole queue at the same song, to a room or group (downstairs, whole house, bedroom, house and "
+                    "patio, loft, media room, patio, kitchen, office, garage, downstairs or upstairs hallway, master bedroom, bathroom) "
+                    "or to his phone ('my phone', 'the car': the Music Assistant app on it, which also plays in his car; not the Omi app that you talk through). "
+                    "If the phone isn't connected it says so and nothing is moved. Use this for 'move/put/send my music to X'; no entity search needed. "
                     "dry=true only previews.",
      "inputSchema": {"type": "object", "properties": {
          "target": {"type": "string"}, "turn_id": {"type": "string"}, "device": {"type": "string"},

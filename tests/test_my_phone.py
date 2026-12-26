@@ -174,3 +174,10 @@ def test_the_log_has_no_token_and_the_same_gate(house, ma, monkeypatch):  # noqa
 
 def test_the_feed_is_no_spotify_of_its_own(house, ma):  # noqa: F811
     ma.add(PQ, "My Phone", 50); ma.spotify("playing", "Ascend"); house.s[SP]["attributes"]["source"] = FEED; assert house.run("move my music to the loft")["ok"] and house.did("media_pause") == [] and TRACK
+
+
+def test_what_the_agent_reads(house, ma):  # noqa: F811
+    """10:19: "I can't send music to your phone, only to the house speakers." The places it was given were rooms only."""
+    import pathlib
+    assert "your phone" in musicmove.target_names() and all(musicmove.target(musicmove._clean(x))["source"] == "My Phone" for x in ("my phone", "phone", "the phone", "his phone", "my car", "the car", "your phone"))
+    t = (pathlib.Path(__file__).parent.parent / "mcp/omi-speak-mcp").read_text(); assert "or to his phone" in t and "Spotify" not in str(musicmove.plan(musicmove.target("my phone")))

@@ -46,7 +46,7 @@ TARGETS = [
     (r"(?:the )?(?:master )?bathroom", "Master Bathroom Mini", None, "the bathroom"),
     (r"(?:the )?media ?room mini", "Media Room Mini", None, "the media room mini"),
     # the Music Assistant app on his phone, not the Omi app that Bob talks through; in the car it plays there
-    (r"(?:the |my )?(?:phone|car|truck|pixel)", maqueues.PHONE, None, "your phone"),
+    (r"(?:the |my |his |your )?(?:phone|car|truck|pixel)", maqueues.PHONE, None, "your phone"),
 ]
 SINGLE = {t[1] for t in TARGETS[TARGETS.index(next(t for t in TARGETS if t[1] == "Patio Speakers")):]}
 # Spotify's name -> Music Assistant's, where they differ: "Media Room" is a receiver, and a TV and a small speaker are called much the same
@@ -114,6 +114,8 @@ def enabled() -> bool:
 
 
 def plan(cmd: dict, dry: bool = False) -> list[dict]:
+    if cmd["source"] == maqueues.PHONE:
+        return [{"check": "the phone is connected to Music Assistant, else nothing happens"}, {"service": "music_assistant.transfer_queue", "to": cmd["source"]}, {"check": "same songs, song and position"}]
     steps = [{"service": "media_player.media_pause", "entity": SPOTIFY, "when": "if playing"},
              {"service": "media_player.select_source", "entity": SPOTIFY, "data": {"source": cmd["source"]}},
              {"check": f"source == {cmd['source']!r}"},
