@@ -51,6 +51,9 @@ def b(tmp_path, monkeypatch, env):  # noqa: F811
         o.heard += out; return out
     o.check, o.wakes, o.says, o.quiet, o.fetched, o.piece = check, wake, says, quiet, fetched, piece
     yield o
+    end = time.time() + 6
+    while [t for t in threading.enumerate() if t.name.startswith("heybob-")] and time.time() < end:
+        time.sleep(0.01)  # a turn still at work would speak into the next test
     goon.reset(); ledger.reset(); turns.reset(); room.reset()
 
 
