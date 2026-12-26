@@ -107,3 +107,88 @@ def test_the_agent_calls_with_the_phones_tag(n):
     n.wakes(); n.says("Tell me about the plan for the workshop."); to = n.agent.asked[0]["to"]
     from omi_pipeline import turns
     assert to.startswith(f"{PHONE}-t") and turns.open_turn(to) is None and room.plain(to) == PHONE and turns.open_turn(room.plain(to)) is not None
+
+
+# --- the review of 2026-12-25: his words were dropped when they were like Bob's
+W, SARAH, DENTIST = "Should I put Wisdom of the Council on the list?", "The meeting with Sarah starts at 3 PM tomorrow in the big conference room.", "I can remind you to call the dentist tomorrow morning."
+RAIN, PACK, LIST = "It is currently 58 degrees and cloudy in Portland, with rain later tonight.", "Do you want me to order the Delta Squad pack for $32.99?", "Should I add milk, eggs and bread to the shopping list?"
+THREE, BEST = "I found three: Andor, Shogun and Severance. Which one should I start?", "The best price is thirty five dollars at the shop in Beaverton."
+HIS = [(W, "Yes, put Wisdom of the Council on the list."), (PACK, "Yes, order the Delta Squad pack."), (SARAH, "Move the meeting with Sarah to 4 PM."), (SARAH, "The meeting with Sarah starts at 4 PM."),
+       (SARAH, "No, the meeting with Sarah starts at 4 PM."), (DENTIST, "Remind me to call the dentist tomorrow morning."), (DENTIST, "Yes, remind me to call the dentist tomorrow morning."), (RAIN, "Rain later tonight?"),
+       (RAIN, "What did you say about rain later tonight?"), (THREE, "Start Severance."),
+       (RAIN, "You said cloudy in Portland, with rain later tonight, what about tomorrow?"), ("I'll set a timer for ten minutes.", "Set a timer for twenty minutes."), (BEST, "Best price is thirty five dollars, really?")]
+SAME = [(W, "Put Wisdom of the Council on the list."), (PACK, "Order the Delta Squad pack."), ("Say stop if you want me to stop reading the list.", "Stop reading the list."),
+        ("Would you like the first one or the second one?", "The second one."),
+        (LIST, "Milk, eggs and bread."), (LIST, "Add eggs and bread to the shopping list."), (THREE, "Andor, Shogun and Severance."), ("Tell me more about the plan and I will write it down.", "Tell me more about the plan.")]
+
+
+OVER_HIM = [("Call Sarah.", "Call Sarah."), ("Lead by Example, 35.99. Call Sarah.", "Call Sarah."), ("Delta Squad, 32.99. Order it.", "Order it."), 
+            ("Order Delta Squad.", "Order Delta Squad."), ("I said Delta Squad, not Stronger Than Fear.", "I said Delta Squad, not Stronger Than Fear.")]
+
+
+def at_the_pinevoice(n, bob, his, ended=None, began=3.0):
+    """Through room.run: Bob's clip ended `ended` s before this speaker began to listen, None = it still plays."""
+    t = time.time(); said(t - 15, None if ended is None else t - began - ended, bob); room._woke[PINE] = t - began
+    out = room.run(PINE, his, be=n.agent, wait=0.1); return [a["q"] for a in n.agent.asked], out["kind"]
+
+
+def on_the_phone(n, bob, his, ended=None, ahead=0.0):
+    """Through responder.check: his words come in the piece after "Hey Bob."; the phone's clock is `ahead`."""
+    n.t = time.time() - 6; n.wakes(); true = n.t; n.t += ahead
+    said(true - 15, None if ended is None else true - ended, bob); n.says(his, received_at=true + 2.1); return [a["q"] for a in n.agent.asked]
+
+
+@pytest.mark.parametrize("bob,his", HIS)
+@pytest.mark.parametrize("where", [at_the_pinevoice, on_the_phone])
+def test_like_bobs_and_still_his(n, bob, his, where):
+    got = where(n, bob, his); assert (got[0] if where is at_the_pinevoice else got) == [his]
+
+
+@pytest.mark.parametrize("his,want", OVER_HIM)
+def test_he_talks_over_a_list(n, his, want):
+    assert at_the_pinevoice(n, BOB, his)[0] == [want]
+
+
+@pytest.mark.parametrize("his,kind", [("Lead by Example, 35.99. Stop.", "media"), ("Lead by Example, 35.99. What time is it?", "fast"), ("Louder.", "media")])
+def test_he_talks_over_a_list_and_no_agent_is_needed(n, his, kind):
+    assert at_the_pinevoice(n, BOB, his)[1] == kind
+
+
+def test_please_is_his():
+    assert ownwords.rest("The second one, please.", ["Would you like the first one or the second one?"]) == "The second one, please."
+
+
+def test_he_quotes_and_then_asks(n):
+    assert at_the_pinevoice(n, BEST, "The best price is thirty five dollars. What about Amazon?")[0] == ["What about Amazon?"]
+
+
+@pytest.mark.parametrize("bob,his", HIS + SAME)
+@pytest.mark.parametrize("where", [at_the_pinevoice, on_the_phone])
+def test_said_after_the_clip_nothing_is_taken(n, bob, his, where):
+    got = where(n, bob, his, ended=0.1); assert (got[0] if where is at_the_pinevoice else got) == [his]
+
+
+@pytest.mark.parametrize("where", [at_the_pinevoice, on_the_phone])
+def test_the_whole_answer_again_after_the_clip(n, where):
+    """aloud.own_words had a second of its own on top."""
+    got = where(n, "It is four in the afternoon.", "It is four in the afternoon.", ended=0.1); assert (got[0] if where is at_the_pinevoice else got) == ["It is four in the afternoon."]
+
+
+@pytest.mark.parametrize("bob,his", SAME)
+def test_word_for_word_during_the_clip_is_dropped_but_written_down(n, bob, his):
+    """The known limit: these can't be told from an echo."""
+    assert at_the_pinevoice(n, bob, his) == ([], "duplicate")
+    from omi_pipeline import turns
+    lines = [json.loads(x) for f in turns._dir().glob("own-words-*.jsonl") for x in f.read_text().splitlines()]; assert [(x["heard"], x["his"], x["all"], x["speaker"]) for x in lines if x["all"]] == [(his, "", True, PINE)] and lines[0]["reason"]
+
+
+def test_a_phone_whose_clock_is_ahead(n):
+    """0.7 s ahead, a piece from the end of the clip seems to begin after it."""
+    assert ownwords.fast_by([{"end": 10.0, "received_at": 9.3}, {"end": 12.0, "received_at": 12.4}]) == pytest.approx(0.7) and ownwords.fast_by([{"end": 1.0, "received_at": 1.5}]) == 0
+    assert on_the_phone(n, "Would you like the first one or the second one?", "The second one.", ended=-0.4, ahead=2.8) == []
+
+
+def test_written_once_and_without_words_for_guests(n, monkeypatch):
+    from omi_pipeline import guests, turns
+    t = time.time(); [ownwords.note(PHONE, "Read by example, 35.", "", t, t + 2) for _ in range(5)]; monkeypatch.setattr(guests, "on", lambda: True); ownwords.note(PHONE, "Something private.", "", t, t + 2)
+    f = next(turns._dir().glob("own-words-*.jsonl")).read_text(); assert f.count("\n") == 2 and "private" not in f and "Read by example" in f

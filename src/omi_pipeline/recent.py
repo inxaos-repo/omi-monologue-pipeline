@@ -166,18 +166,29 @@ def load(archive: Path, since: float, until: float, device: str | None = None) -
         c["wake"] = not c["music"] and not c.get("bob_playback") and has_wake(c["text"])
     phone_wake(out)
     from . import ownwords  # after it: a piece of Bob's can still be the one in which he was called
+    ahead = {d: ownwords.fast_by([c for c in out if c["device"] == d]) for d in {c["device"] for c in out}}
     for c in out:
+        fast = ahead[c["device"]]
         if c["text"] and not c["bob_playback"] and not c["music"]:
-            kept = ownwords.heard(c["device"], c["text"], c["start"], c["end"])
+            kept = ownwords.heard(c["device"], c["text"], c["start"] - fast, c["end"] - fast)
             if kept != c["text"]:
                 c["own"], c["text"] = True, kept
                 if not kept and not c["wake"]:
                     c["bob_playback"] = True  # not a word of his, and no gap either
         if ws := c.get("wake_stitch"):
-            kept = ownwords.heard(c["device"], ws.get("text") or "", c["start"] - 10, c["end"])
+            kept = ownwords.heard(c["device"], ws.get("text") or "", _joined_from(ws, c) - fast, c["end"] - fast)
             if kept != (ws.get("text") or ""):
                 c["wake_stitch"] = {**ws, "text": kept}
     return out
+
+
+def _joined_from(ws: dict, c: dict) -> float:
+    """When the joined recording began: the name of its first piece says so, to the second."""
+    try:
+        t = time.mktime(time.strptime(re.search(r"-(\d{8}-\d{6})-", str(ws.get("from")))[1], "%Y%m%d-%H%M%S"))
+        return t if 0 <= c["start"] - t <= 60 else c["start"] - 10
+    except (TypeError, ValueError):
+        return c["start"] - 10
 
 
 def phone_wake(chunks: list[dict]) -> None:

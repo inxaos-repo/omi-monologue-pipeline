@@ -183,7 +183,7 @@ def own_words(room: str | None, text: str, since: float | None, now: float) -> b
         return False
     heard = ledger.norm(text)
     with _lock:
-        lines = [x for x in said if where.key(x["room"]) == where.key(room) and x["t0"] <= now and (x["end"] or now) >= (since or now - 8) - 1]
+        lines = [x for x in said if where.key(x["room"]) == where.key(room) and x["t0"] <= now and (x["end"] or now) >= (since or now - 9)]
     return any(heard == ledger.norm(x["text"]) or len(heard.split()) >= 3 and ledger.similarity(heard, ledger.norm(x["text"])) >= 0.8 for x in lines)
 
 
