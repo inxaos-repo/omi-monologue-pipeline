@@ -132,12 +132,58 @@ def as_state(q: dict | None) -> dict:
     return {"state": q.get("state") or "idle", "attributes": {"friendly_name": q.get("display_name"), "media_title": song(q), "app_id": "music_assistant"}}
 
 
-def sender(command: str, **args):
+def sender(command: str, timeout: float = 45, **args):
     """For haact.call(caller=...): the same log and the same OKs as every other call, only sent to Music Assistant itself."""
     def send(domain, service, data, target):
-        ask(command, timeout=45, **args)
+        ask(command, timeout=timeout, **args)
         return {}
     return send
+
+
+# --- pause, resume and skip on a player that Home Assistant doesn't show, or shows as unavailable: the app on his phone, in the car
+SENDS = {"media_pause": "pause", "media_play": "play", "media_stop": "stop", "media_next_track": "next", "media_previous_track": "previous"}
+
+
+def entity(q: dict) -> str:
+    """What Home Assistant would call it."""
+    return "media_player." + re.sub(r"\W+", "_", _n(q.get("display_name"))).strip("_")
+
+
+def hidden(qs: list[dict] | None, states: list[dict]) -> list[dict]:
+    """The queues with something in them that no player in Home Assistant stands for."""
+    names, ids = set(), set()
+    for s in states:
+        a = s.get("attributes") or {}
+        if str(s.get("entity_id")).startswith("media_player.") and s.get("state") not in (None, "unavailable", "unknown"):
+            names.add(_n(a.get("friendly_name")))
+            ids.add(a.get("active_queue"))
+    return [q for q in qs or [] if held(q) and _n(q.get("display_name")) not in names and q["queue_id"] not in ids]
+
+
+def instead(entities: list[str], service: str, state) -> object | None:
+    """For haact.call: a command to a player that Home Assistant can't reach, sent to its queue. None: as always."""
+    if service not in SENDS or len(entities) != 1 or not enabled():
+        return None
+    s = state(entities[0]) or {}
+    if s.get("state") not in (None, "unavailable", "unknown"):
+        return None
+    q = next((q for q in read() or [] if entity(q) == entities[0] and q.get("available")), None)
+    return sender("player_queues/" + SENDS[service], timeout=8, queue_id=q["queue_id"]) if q else None
+
+
+def took(before: dict, service: str, wait_s: float = 2.0) -> bool | None:
+    """Did it do that? None: can't be read."""
+    end = time.monotonic() + wait_s
+    while True:
+        q = find(read(), queue_id=before["queue_id"])
+        if q:
+            done = {"media_play": q.get("state") == "playing", "media_next_track": q.get("current_index") != before.get("current_index") or not held(q),
+                    "media_previous_track": q.get("current_index") != before.get("current_index") or position(q) < before["at"]}.get(service, q.get("state") != "playing")
+            if done:
+                return True
+        if time.monotonic() >= end:
+            return False if q else None
+        time.sleep(0.15)
 
 
 def came_along(had: dict, got: dict | None, waited: float = 0.0) -> str | None:

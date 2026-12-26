@@ -487,9 +487,9 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
     def send():
         if domain != "media_player":
             return _send(base, domain, service, data, ents, caller, src)
-        from . import duck, media
+        from . import duck, maqueues, media
         duck.on_volume_call(ents, service, data, before=True, device=device)
-        r = _send(base, domain, service, data, ents, caller, src)
+        r = _send(base, domain, service, data, ents, caller or maqueues.instead(ents, service, state_of), src)  # his phone, when Home Assistant doesn't show it
         if r.get("ok") and service in ("media_pause", "media_stop"):
             clips.stopped(ents, number)
         if r.get("ok") or r.get("unknown"):

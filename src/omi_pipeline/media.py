@@ -434,6 +434,50 @@ def resumable(states: list[dict]) -> dict | None:
     return next((s for s in states if s.get("entity_id") == m["entity"] and (s.get("state") in ("paused", "idle") or group(s) and s.get("state") == "off")), None)
 
 
+def _changed(s: dict | None) -> float:
+    try:
+        return datetime.fromisoformat(str((s or {}).get("last_changed"))).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _hidden(states: list[dict], cmd: str, player: dict | None) -> dict | None:
+    """The queue that is meant, on a player that Home Assistant doesn't show (his phone, in the car). What Home Assistant shows as playing comes first; for "resume" it
+    is what stopped last. A queue nobody has touched for hours isn't started."""
+    from . import maqueues, musicmove
+    if cmd not in SPOKEN or cmd in VOLUME or not maqueues.enabled() or player and player.get("state") == "playing":
+        return None
+    qs = sorted(maqueues.hidden(maqueues.read(), states), key=maqueues.used, reverse=True)
+    if on := next((q for q in qs if q.get("state") == "playing" and q.get("available")), None):
+        return on
+    q = qs[0] if qs and cmd == "play" else None
+    return q if q and time.time() - maqueues.used(q) <= musicmove.pickup_s() and maqueues.used(q) > _changed(player) else None
+
+
+def _to_hidden(q: dict, cmd: str, device, turn_id, transcript) -> dict:
+    from . import haact, maqueues
+    e, name = maqueues.entity(q), str(q.get("display_name"))
+    if not q.get("available"):
+        who = "Your phone" if maqueues.find([q], name=maqueues.PHONE) else name
+        return {"ok": False, "error": "player not connected", "entity": e, "spoken": f"{who} isn't connected to Music Assistant. " + (
+            "Open the Music Assistant app on it, or name a room." if who == "Your phone" else "Name another room.")}
+    if cmd == "play" and q.get("state") == "playing":
+        return {"ok": True, "already": f"{e} already playing", "entity": e, "spoken": "It's already playing.", "track_before": maqueues.song(q)}
+    svc, had = SERVICES[cmd][0], {**q, "at": maqueues.position(q)}
+    r = haact.call("media_player", svc, {}, entities=[e], path="fast", device=device, turn_id=turn_id, transcript=transcript,
+                   caller=maqueues.sender("player_queues/" + maqueues.SENDS[svc], timeout=8, queue_id=q["queue_id"]))
+    out = {"service": f"media_player.{svc}", "entity": e, "track_before": maqueues.song(q)}
+    if r.get("replaced"):
+        return {**out, "ok": True, "replaced": True, "spoken": "I left that, because you asked for something else after it."}
+    if not r.get("ok"):
+        return {**out, "ok": False, "error": r.get("error") or r.get("approval") or "call failed", "spoken": f"Couldn't reach {'your phone' if maqueues.find([q], name=maqueues.PHONE) else name}."}
+    ok = maqueues.took(had, svc)
+    if not ok:
+        still = "I couldn't check it" if ok is None else {"play": "it isn't playing yet", "next": "it's still on the same song", "previous": "it's still on the same song"}.get(cmd, "it still shows as playing")
+        return {**out, "ok": False, "sent": True, "error": still, "spoken": f"I sent that, but {still}."}
+    return {**out, "ok": True, "spoken": SPOKEN[cmd]}
+
+
 def to_resume(q: str) -> bool:
     """Is there something to go on with, so that "play" must not fetch Spotify into the room? What was paused by voice; and for "resume" and
     the like also whatever else is paused."""
@@ -442,7 +486,12 @@ def to_resume(q: str) -> bool:
         st = haact.states(max_age=0) or []
     except Exception:  # noqa: BLE001
         return False
-    return bool(resumable(st)) or bool(re.search(r"\b(?:resume|unpause|continue|keep)\b", q, re.I) and resolve(st, "play"))
+    if resumable(st):
+        return True
+    if not re.search(r"\b(?:resume|unpause|continue|keep)\b", q, re.I):
+        return False
+    h = _hidden(st, "play", p := resolve(st, "play"))
+    return bool(p) and not h or bool(h and h.get("available"))  # his phone has gone: then its queue is fetched into this room
 
 
 # --- a receiver plays through real speakers: no big jumps by voice (a misheard "volume 100")
@@ -727,6 +776,8 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
             own = by.get(room_player) or {}
             player = own if own.get("state") in (("playing", "paused") if cmd["cmd"] == "play" else ("playing",)) else (
                 cmd["cmd"] == "play" and resumable(st) or resolve(st, cmd["cmd"]))
+        if q := _hidden(st, cmd["cmd"], player):
+            return _to_hidden(q, cmd["cmd"], device, turn_id, transcript)
         if not (player and player["entity_id"] in (room_player, volume_player, named)) and (ask := several(st)):
             return {"ok": False, "error": "several queues play", "spoken": ask}
         if not player:
