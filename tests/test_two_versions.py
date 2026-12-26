@@ -199,6 +199,9 @@ def two(h, monkeypatch):
     """The living room, and the Loft with its receiver; Home Assistant tells what the speaker does, as in the house."""
     monkeypatch.setenv("OMI_ROOM_SPEAKERS", '{"voice-pe": {"satellite": "assist_satellite.pe", "name": "Living room"}, "pinevoice": {"satellite": "assist_satellite.pine", "name": "Loft"}}')
     monkeypatch.setenv("OMI_ROOM_VOICE", LOFT); monkeypatch.setenv("OMI_ACK_WAIT_S", "0.8"); h.was = {}
+    from omi_pipeline import duck, haact
+    h.ha = {"media_player.ma": "paused", "media_player.rx": "on"}  # the Loft without music
+    monkeypatch.setattr(duck, "_get", lambda e: {"entity_id": e, "state": h.ha[e], "attributes": {"volume_level": 0.6}} if h.ha.get(e) else None); monkeypatch.setattr(haact, "state_of", duck._get)
 
     def sat(dev, state):
         e = "assist_satellite." + ("pe" if dev == PE else "pine")
@@ -225,56 +228,87 @@ def ack(text="On it."):
     return speak.enqueue(PHONE, text, source="voice-ack")
 
 
-def test_on_it_from_the_phone_beside_the_living_room(two):
-    two.wakes(PE); two.sat(PE, "processing"); two.asks(); ack(); assert phone_says() == ["On it."]
+NO_MUSIC = [("paused", "on"), ("idle", "on"), ("off", "on"), ("unknown", "on"), ("unavailable", "on"), (None, None), ("playing", "off"), ("playing", "standby"), ("playing", "unavailable"), ("playing", "unknown"), ("playing", None), ("paused", "off")]
+BOTH = pytest.mark.parametrize("dev", [PE, PINE])
 
 
-@pytest.mark.parametrize("music", ["playing", "paused"])
-def test_none_beside_the_loft(two, monkeypatch, music):
-    from omi_pipeline import haact
-    monkeypatch.setattr(haact, "state_of", lambda e: {"entity_id": e, "state": music, "attributes": {}})
-    two.wakes(PINE); two.sat(PINE, "processing"); two.asks(); assert ack()["outcome"] == "not said: the room speaker answers" and phone_says() == []
+@pytest.mark.parametrize("ma,rx", NO_MUSIC + [("playing", "on")])
+def test_on_it_from_the_phone_beside_the_living_room(two, ma, rx):
+    """What plays in the Loft makes no difference here."""
+    two.ha.update({"media_player.ma": ma, "media_player.rx": rx}); two.wakes(PE); two.sat(PE, "processing"); two.asks(); ack(); assert phone_says() == ["On it."]
 
 
-def test_it_waits_while_the_room_speaker_still_listens(two):
+@pytest.mark.parametrize("ma,rx", NO_MUSIC)
+def test_in_the_loft_without_music(two, ma, rx):
+    """Paused, off or not known: as on main, where the phone always says it."""
+    two.ha.update({"media_player.ma": ma, "media_player.rx": rx}); two.wakes(PINE); two.sat(PINE, "processing"); two.asks(); ack(); assert phone_says() == ["On it."]
+
+
+@pytest.mark.parametrize("still_listens", [False, True])
+def test_none_in_the_loft_with_music(two, still_listens):
+    two.ha["media_player.ma"] = "playing"; two.wakes(PINE)
+    if not still_listens: two.sat(PINE, "processing")
+    two.asks(); assert ack()["outcome"] == "not said: the room speaker answers"; two.sat(PINE, "processing"); time.sleep(0.2); assert phone_says() == []
+
+
+@pytest.mark.parametrize("how", ["ma", "spotify"])
+def test_the_music_starts_before_the_line(two, monkeypatch, how):
+    from omi_pipeline import duck, media
+    monkeypatch.setattr(duck, "loud_of", lambda st: "media_player.rx"); two.wakes(PINE); two.asks(); ack(); time.sleep(0.1); assert phone_says() == []
+    two.ha["media_player.ma" if how == "ma" else media.PREFERRED] = "playing"; two.sat(PINE, "processing"); time.sleep(0.3); assert phone_says() == []
+
+
+@pytest.mark.parametrize("on,wanted", [("media_player.rx", []), ("media_player.kitchen", ["On it."])])
+def test_spotify_straight_on_the_receiver_is_music_too(two, monkeypatch, on, wanted):
+    from omi_pipeline import duck, media
+    monkeypatch.setattr(duck, "loud_of", lambda st: on); two.ha[media.PREFERRED] = "playing"; two.wakes(PINE); two.sat(PINE, "processing"); two.asks(); ack(); assert phone_says() == wanted
+
+
+@BOTH
+def test_it_waits_while_the_room_speaker_still_listens(two, dev):
     """Otherwise it would be part of his sentence there, and keep the microphone open."""
-    two.wakes(PE); two.asks(); ack(); time.sleep(0.3); assert phone_says() == []; t = time.time(); two.sat(PE, "processing"); assert soon(phone_says) == ["On it."] and time.time() - t < 0.2
+    two.wakes(dev); two.asks(); ack(); time.sleep(0.3); assert phone_says() == []; t = time.time(); two.sat(dev, "processing"); assert soon(phone_says) == ["On it."] and time.time() - t < 0.2
 
 
-def test_home_assistant_never_says_it_stopped(two):
-    two.wakes(PE); two.asks(); t = time.time(); ack(); assert soon(phone_says) == ["On it."] and 0.7 < time.time() - t < 1.1
+@BOTH
+def test_home_assistant_never_says_it_stopped(two, dev):
+    two.wakes(dev); two.asks(); t = time.time(); ack(); assert soon(phone_says) == ["On it."] and 0.7 < time.time() - t < 1.1
 
 
-def test_the_answer_is_there_first(two):
-    two.wakes(PE); two.asks(); ack(); speak.enqueue(PHONE, "It costs 90 dollars.", source="ha"); two.sat(PE, "processing"); time.sleep(0.3); assert "On it." not in phone_says()
+@BOTH
+def test_the_answer_is_there_first(two, dev):
+    two.wakes(dev); two.asks(); ack(); speak.enqueue(PHONE, "It costs 90 dollars.", source="ha"); two.sat(dev, "processing"); time.sleep(0.3); assert "On it." not in phone_says()
 
 
-def test_he_says_hey_bob_again_meanwhile(two):
+@BOTH
+def test_he_says_hey_bob_again_meanwhile(two, dev):
     """The phone must hear him then: it hears no "Hey Bob" while it plays something."""
-    two.wakes(PE); two.asks(); ack(); two.sat(PE, "idle"); two.sat(PE, "listening"); time.sleep(1); assert phone_says() == []
+    two.wakes(dev); two.asks(); ack(); two.sat(dev, "idle"); two.sat(dev, "listening"); time.sleep(1); assert phone_says() == []
 
 
+@BOTH
 @pytest.mark.parametrize("how", ["ended", "next question", "silenced", "completed", "silent mode"])
-def test_no_longer_the_phones_request(two, monkeypatch, how):
-    two.wakes(PE); two.asks(); ack()
+def test_no_longer_the_phones_request(two, monkeypatch, how, dev):
+    two.wakes(dev); two.asks(); ack()
     if how == "ended": turns.end(PHONE, "x")
     elif how == "next question": two.asks("What time is it?")
     elif how == "silenced": room.silence(PHONE)
     elif how == "completed": room._hushed[PHONE] = threading.Event()
     else: monkeypatch.setattr(mode, "speech_allowed", lambda *a, **k: False)
-    two.sat(PE, "processing"); time.sleep(0.3); assert phone_says() == []
+    two.sat(dev, "processing"); time.sleep(0.3); assert phone_says() == []
 
 
+@BOTH
 @pytest.mark.parametrize("line", responder.ACCEPTED + responder.DIGGING + ["On it."])
 @pytest.mark.parametrize("before", ["", "What is on my calendar for tomorrow?"])
-def test_if_the_room_heard_it_after_all_it_is_not_his(two, line, before):
-    two.wakes(PE); two.sat(PE, "processing"); two.asks(); ack(line); time.sleep(0.01); assert room.without_bob(PE, f"{before} {line}".strip(), time.time() - 3, time.time() + 2) == before
+def test_if_the_room_heard_it_after_all_it_is_not_his(two, line, before, dev):
+    two.wakes(dev); two.sat(dev, "processing"); two.asks(); ack(line); time.sleep(0.01); assert room.without_bob(dev, f"{before} {line}".strip(), time.time() - 3, time.time() + 2) == before
 
 
-@pytest.mark.parametrize("dev,wanted", [(PE, 1), (PINE, 0)])
-def test_the_whole_way_with_a_slow_agent(two, monkeypatch, dev, wanted):
+@pytest.mark.parametrize("dev,ma,wanted", [(PE, "playing", 1), (PE, "paused", 1), (PINE, "playing", 0), (PINE, "paused", 1)])
+def test_the_whole_way_with_a_slow_agent(two, monkeypatch, dev, ma, wanted):
     """The phone was first and its agent takes long: one short line where the room has none, then one answer."""
-    got = []; q = speak._queue
+    two.ha["media_player.ma"] = ma; got = []; q = speak._queue
     monkeypatch.setattr(speak, "_queue", lambda i: (got.append((i["source"], i["text"])), q(i))[1]); monkeypatch.setenv("OMI_ANSWER_ACK_S", "0.1")
 
     class Slow:
