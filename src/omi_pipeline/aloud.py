@@ -255,7 +255,7 @@ def _prepare(t: dict, text: str, asked: float) -> str | None:
         return "not sent"
     clip = ready(text, t.get("tts", TTS))
     end = time.monotonic() + 25
-    while where.listening(t["room"]) and not _gone_on(t, asked) and time.monotonic() < end:
+    while where.listening(t["room"], where.last_asked(t["room"])) and not _gone_on(t, asked) and time.monotonic() < end:
         time.sleep(0.05)  # not over his words; and if it was only noise, or Bob himself, the answer is still wanted
     if _gone_on(t, asked):  # "stop", or the next question: nobody wants the old answer now, on any speaker
         return "overtaken"

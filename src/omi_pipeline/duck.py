@@ -643,7 +643,8 @@ def _talking(device: str) -> bool:
     if speak.playing(device) or responder.hearing(device):
         return True
     sat = room.speakers().get(room.split(device)[0], {}).get("satellite")
-    return bool(sat) and (_get(sat) or {}).get("state") in ("responding", "listening")  # listening: he paused, and it hears him out
+    state = (_get(sat) or {}).get("state") if sat else None
+    return state == "responding" or state == "listening" and room.still_hears(room.split(device)[0])  # he paused, and it hears him out; never longer than it can listen
 
 
 def _timeout(entity: str) -> None:

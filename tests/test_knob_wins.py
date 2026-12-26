@@ -1,5 +1,6 @@
 """His last turn of the knob always wins (review of 2026-12-26: turned during an answer, then a new question, and it ended at the old level or at one of Bob's). The
 stand-in is the pair of test_stuck_receiver.py, with the time the real call takes to come back after the player's put-back."""
+import os
 import threading
 import time
 
@@ -36,14 +37,13 @@ def right(p, orig, his):
 ASKS = {"clip": 0.1, "after back": 0.8}
 
 
-@pytest.mark.parametrize("orig", [48, 57])
-@pytest.mark.parametrize("lag", [0.0, 0.4])
-@pytest.mark.parametrize("his", [[41], [11], [50, 48, 45, 41]])
-@pytest.mark.parametrize("at,asks", [("clip", "none"), ("clip", "clip"), ("clip", "after back"), ("end", "after"), ("after back", "none"), ("after back", "clip"), ("after back", "after back"),
-                                     ("question", "clip"), ("question", "after back"), ("question", "after")])
-@pytest.mark.parametrize("second", ["ends", "answered"])
+CASES = [(orig, lag, his, at, asks, second) for orig in (48, 57) for lag in (0.0, 0.4) for his in ([41], [11], [50, 48, 45, 41])
+         for at, asks in [("clip", "none"), ("clip", "clip"), ("clip", "after back"), ("end", "after"), ("after back", "none"), ("after back", "clip"), ("after back", "after back"),
+                          ("question", "clip"), ("question", "after back"), ("question", "after")] for second in ("ends", "answered") if (asks, second) != ("none", "answered")]
+
+
+@pytest.mark.parametrize("orig,lag,his,at,asks,second", CASES if os.environ.get("OMI_TEST_ALL") else CASES[::7])
 def test_whenever_he_turns_it_and_asks(slow, orig, lag, his, at, asks, second):
-    if asks == "none" and second == "answered": pytest.skip("no second question")
     p = slow(orig); p.clip = 0.8; wake(); p.lag = lag; ts = []
 
     def later(s, f, *a): t = threading.Timer(s, f, a); ts.append(t); t.start()
