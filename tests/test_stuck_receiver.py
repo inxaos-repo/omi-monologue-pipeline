@@ -41,7 +41,10 @@ class Pair:
         if self.lag: threading.Timer(self.lag, self.tell, (n,)).start()
         else: self.tell(n)
 
+    over = False
+
     def tell(self, n):
+        if self.over: return  # its test has ended: a late report must not reach the next one
         self.shown, self.at = n, time.time()
         for e in (RX, MA):
             d = {"entity_id": e, "new_state": self.get(e)}; duck.on_level(d); volumes.on_state(d)
@@ -85,8 +88,10 @@ def until(f, s=3):
 
 @pytest.fixture
 def make(monkeypatch, tmp_path, env):  # noqa: F811
+    made = []
+
     def go(steps=57, conf=DAMON):
-        p = Pair(steps); duck.reset(); aloud.reset(); where.reset(); room.reset(); clips.reset(); volumes.reset()
+        p = Pair(steps); made.append(p); duck.reset(); aloud.reset(); where.reset(); room.reset(); clips.reset(); volumes.reset()
         for k, v in {"OMI_ROOM_VOICE": json.dumps(conf), "OMI_VOLUME_OF": json.dumps({MA: RX}), "OMI_INTAKE_DIR": str(tmp_path), "OMI_TELEMETRY_DIR": str(tmp_path / "t"), "OMI_DUCK": "1", "OMI_HASS_URL": "http://ha", "OMI_HASS_TOKEN": "t",
                      "OMI_ALOUD_LEAD_S": "0.1", "OMI_VOLUME_SETTLE_S": "0.3", "OMI_DUCK_NET_S": "0.8", "OMI_CLIP_AFTER_S": "0.02"}.items():
             monkeypatch.setenv(k, v)
@@ -97,6 +102,7 @@ def make(monkeypatch, tmp_path, env):  # noqa: F811
     yield go
     for th in threading.enumerate():
         if th.name == "aloud": th.join(5)
+    for p in made: p.over = True
     duck.reset(); clips.reset(); volumes.reset()
 
 
