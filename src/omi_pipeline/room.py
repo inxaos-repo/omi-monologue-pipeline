@@ -333,6 +333,22 @@ def without_bob(device: str, text: str, since: float | None, now: float) -> str:
     return text
 
 
+AGAIN = "Sorry, what was that?"
+_again: dict[str, float] = {}  # device -> when it asked him to repeat
+
+
+def _once_more(device: str, began: float) -> str:
+    """He called this speaker, and it understood nothing of what he said. It asks, once a minute at most; but not if the phone or another speaker has his request."""
+    from . import mode, where
+    until = time.monotonic() + (_f("OMI_STRAY_WAIT_S", "3") if any(abs(w - began) <= SAME_S for w in _worn.values()) else 0.3)
+    while time.monotonic() < until and not where.newer_elsewhere(device, began):
+        time.sleep(0.05)
+    if where.newer_elsewhere(device, began) or time.time() - _again.get(device, 0) < 60 or not mode.speech_allowed():
+        return ""
+    _again[device] = time.time()
+    return AGAIN
+
+
 def on_satellite(data: dict) -> None:
     """A state_changed event from HA: turn the room's own player down while its speaker listens and answers."""
     eid, new = str(data.get("entity_id") or ""), (data.get("new_state") or {}).get("state")
@@ -349,7 +365,7 @@ def on_satellite(data: dict) -> None:
             _answered[dev] = time.time()
         if new == "listening" and old != new:
             # Bob asked something: the microphone opened by itself, nobody said "Hey Bob". Straight from "responding" is a "Hey Bob" over his answer.
-            _reopened[dev] = old != "responding" and dev in _asked and time.time() - _answered.get(dev, 0) < 1.5
+            _reopened[dev] = old != "responding" and (dev in _asked or time.time() - _again.get(dev, 0) < 15) and time.time() - _answered.get(dev, 0) < 1.5
     if dev and new == "listening" and (data.get("old_state") or {}).get("state") != "listening":
         _woke[dev] = time.time()
         from . import where
@@ -478,6 +494,10 @@ def reply_device(device: str) -> str:
         return f"{t['device']}-t{t['id']}" if t else device
 
 
+def is_nothing(text: str) -> bool:
+    return text.strip().lower().strip(".") == NOTHING
+
+
 def offer(item: dict) -> bool:
     """A line Bob wants said in the room. True if a waiting turn took it; False = too late, not played."""
     dev, tag = split(item["device"])
@@ -491,6 +511,12 @@ def offer(item: dict) -> bool:
         elif tag in _void:
             item["late_to"] = "not said: another version of the question was answered"
             return False
+    if not ok and is_nothing(item.get("full") or item["text"]):
+        item["late_to"] = "not said: nothing was asked"  # after "Still working on it": the turn is over, and there is nothing to tell
+        if not (t and t["open"]):  # never a newer turn
+            from . import turns
+            turns.end(dev, "nothing-asked")
+        return False
     if not ok and one_brain(dev) and not is_test(dev) and item.get("source") == "api":
         item["late_to"] = late(dev, item.get("full") or item["text"], say=item["text"])
     elif not ok and not is_test(dev) and item.get("source") not in ("api", "voice-ack"):
@@ -687,7 +713,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if len(text) > 500:
         raise ValueError("text > 500 chars")
     now, test = time.time(), is_test(device)
-    from . import aloud, where
+    from . import aloud, recent as rec_, where
     began = woke(device, now)
     if not test:
         from . import ownwords
@@ -700,6 +726,12 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
             return {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
         why = "heard Bob himself" if aloud.own_words(where.room_of(device), text, began, now) else None
         kept = "" if why else without_bob(device, text, began, now)
+        if not why and rec_.other_script(text):
+            why, kept = "another script", ""
+        if not why and kept and began and not _reopened.get(device):
+            kept, before = ownwords.own_line(device, kept, began, now), kept
+            if kept != before:
+                why = "heard its own line"  # he called it while it talked; another speaker's voice more likely woke it by mistake
         if not why and kept:
             his = ownwords.heard(device, kept, frm, now)
             kept = his if his == kept or ownwords.enough(his) else ""
@@ -713,10 +745,13 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
             print(f"[omi-room] {device}: {why}: {guests.words(text)}{', asked: ' + guests.words(kept) if kept else ''}", flush=True)
         if not kept and why:
             responder._log({"ts": now, "device": device, "question": "", "kind": "dropped", "reason": why})
+            if began and not _reopened.get(device) and why in ("another script", "heard its own line") and (say := _once_more(device, began)):
+                _aloud.append({"device": device, "text": say, "at": time.time()})
+                return {"text": say, "continue": mode.followup_allowed(), "kind": "repeat", "turn_id": None, "late": False}
             return _phones_answer(device, now, began, conversation_id) or {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
         text = kept or text
     _speaking.pop(device, None)
-    if not test and responder.half(text):
+    if not test and responder.half(text) and not (_asked.get(device) and responder.whole_reply(text)):
         # half a sentence here: whoever hears more of it answers, and nobody talks over him
         other = ledger.taken(device, began or now - 3) or responder.still_hearing()
         if other:
@@ -766,6 +801,9 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if asked:
         wake.update(context=asked["text"], expects_reply=True,
                     followup={"parent_turn_id": asked["turn"], "conversation_id": asked["turn"], "depth": 1})
+    from . import goon
+    doubt = bool(_reopened.get(device)) or bool(asked) and not began  # not when he said "Hey Bob" after all
+    goon.heard(device, t["id"], doubt, t["lines"])
     with _cv:
         old = _turns.get(device)
         if old:
@@ -813,6 +851,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
                 del _void[:-20]
                 text, t["open"] = t["swap"], False
                 t = _turns[device] = new
+                goon.heard(device, t["id"], doubt, t["lines"])
                 out["turn_id"], unsure = t["id"], False
                 end = time.monotonic() + limit
                 start(t, {**wake, "question": text})
@@ -835,7 +874,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if replaced:
         return {**out, "kind": "superseded"}
     out["text"] = _text(t["lines"])
-    if out["text"].strip().lower().strip(".") == NOTHING or out["late"] and unsure:  # nothing was asked, and nothing runs
+    if is_nothing(out["text"]) or out["late"] and unsure:  # nothing was asked, and nothing runs
         print(f"[omi-room] {device}: nothing asked in {guests.words(text)}", flush=True)
         turns.end(device, "nothing-asked")  # if the agent says something after all, late() says it
         return {**out, "text": "", "kind": "nothing", "late": False}
@@ -844,7 +883,8 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if out["text"] and t.get("also"):
         out["text"] += " " + t["also"]
     if out["late"]:
-        out["text"] = (LATE_ONE if one_brain(device) else LATE) if mode.speech_allowed() else ""
+        # Not if he has asked something elsewhere meanwhile: it would talk over that. The answer itself still comes when it is there.
+        out["text"] = (LATE_ONE if one_brain(device) else LATE) if mode.speech_allowed() and not where.newer_elsewhere(device, t["at"]) else ""
     elif kind == "error" and not out["text"]:
         out["text"] = "Sorry, something went wrong." if mode.speech_allowed() else ""
     elif kind == "mode" and not out["text"] and mode.speech_allowed():
@@ -927,7 +967,7 @@ def reset() -> None:  # tests
     _sat.clear(), _answered.clear(), _reopened.clear(), voices.reset()
 
 
-    _ear.clear(), _aloud.clear(), _woke.clear(), _worn.clear(), _void.clear(), _offered.clear(), _hushed.clear(), _silenced.clear()
+    _ear.clear(), _aloud.clear(), _woke.clear(), _worn.clear(), _void.clear(), _offered.clear(), _hushed.clear(), _silenced.clear(), _again.clear()
     with _cv:
         _turns.clear()
         _asked.clear()

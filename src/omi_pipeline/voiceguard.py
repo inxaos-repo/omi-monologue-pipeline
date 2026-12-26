@@ -179,6 +179,8 @@ def telegram_send(text: str) -> bool:
     tok = os.environ.get("OMI_TELEGRAM_BOT_TOKEN", "")
     if not tok:
         return False
+    from . import late
+    text = late.now(text)
     if len(text) > 4000:  # Telegram takes 4096: in several messages, cut between words
         cut = max(text.rfind("\n", 2000, 4000), text.rfind(" ", 0, 4000)) + 1 or 4000
         return telegram_send(text[:cut].rstrip()) and telegram_send(text[cut:].lstrip())

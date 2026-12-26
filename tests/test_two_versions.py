@@ -497,3 +497,25 @@ def test_two_separate_requests_both_survive(h, apart):
 
 def test_two_real_requests_at_two_speakers_both_survive(h):
     h.hears(PE, "What time is it?", 9); h.done(); h.hears(PINE, "Pause my music.", 3); h.done(); assert h.ran == [(PE, "What time is it?"), (PINE, "Pause my music.")]
+
+
+# --- 2026-12-26 10:13: "Move my music to the loft." on the phone, 0.7 s later "We'll put music to the launch." from the Loft; that one said "I'm still working on that."
+LOFT_MOVE, LAUNCH = "Move my music to the loft.", "We'll put music to the launch."
+
+
+@pytest.mark.parametrize("gap", [0.05, 0.7])
+def test_1013_the_phone_was_first(h, gap):
+    h.takes[PHONE] = 1.0; h.phone(LOFT_MOVE, 3.0); time.sleep(gap); h.hears(PINE, LAUNCH, 3.4 + gap); h.done(); assert h.ran == [(PHONE, LOFT_MOVE)] and h.aloud() == [f"<{LOFT_MOVE}>"]
+
+
+@pytest.mark.parametrize("gap", [0.05, 0.4])
+def test_1013_the_loft_was_first(h, gap):
+    room._worn[PHONE] = time.time() - 3; h.hears(PINE, LAUNCH, 3.4); time.sleep(gap); h.phone(LOFT_MOVE, 3.0 + gap); h.done(); assert [q for _, q in h.ran] == [LOFT_MOVE] and len(h.aloud()) == 1 and h.aloud()[0].endswith(f"<{LOFT_MOVE}>")  # and which one he went with
+
+
+@pytest.mark.parametrize("first", [PINE, PHONE])
+def test_1019_to_my_phone_runs_once(h, first):
+    q = "Move my music to my phone."; room._worn[PHONE] = time.time() - 3
+    for d in (first, PHONE if first == PINE else PINE):
+        h.phone(q, 3) if d == PHONE else h.hears(d, q, 3); time.sleep(0.3)
+    h.done(); assert len(h.ran) == 1 and h.aloud() == [f"<{q}>"]

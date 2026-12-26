@@ -175,9 +175,14 @@ _OPPOSITE = [({"on"}, {"off"}), ({"up", "louder", "increase", "raise"}, {"down",
 _NOISE = {"", "you", "thank you", "thanks for watching", "thank you for watching", "bye", "bye bye", "so", "uh", "um", "hmm", "mm", "oh", "ah", "the", "i", "a", "and"}
 
 
+# The end of a video, made up from near silence: 50 times in four weeks of background recordings, nearly always word for word. Only as the whole sentence.
+_INVENTED = re.compile(r"(?:and |so )?(?:we ?ll|i ?ll|we will|i will) see you (?:in the )?next (?:time|video|one)")
+
+
 def noise(text: str) -> bool:
     """What the transcriber makes of music or silence. "Stop", "yes" and the like are words he says."""
-    return norm(text) in _NOISE
+    n = norm(text)
+    return n in _NOISE or bool(_INVENTED.fullmatch(n))
 
 
 def difference(a: str, b: str) -> str | None:
@@ -253,7 +258,7 @@ def admit(*a, **kw) -> dict:
 def _admit(source: str, device: str | None, text: str, *, key: str | None = None, ts: float | None = None,
           intent: str | None = None, turn_id: str | None = None, heard: float | None = None,
           woke: float | None = None, began: float | None = None) -> dict:
-    """When he said the wake word: heard = by the device's own clock, woke = a room speaker, by Home Assistant.
+    """When he said the wake word: heard = by a phone, already by our clock (responder.py takes its lead off), woke = a room speaker, by Home Assistant.
     began = start of the recording that holds the wake, for a phone that found it in the text only."""
     now = ts or time.time()
     ev = {"event_id": uuid.uuid4().hex[:16], "ts": now, "source": source, "device": device,

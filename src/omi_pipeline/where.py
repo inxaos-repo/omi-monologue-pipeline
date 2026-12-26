@@ -20,6 +20,8 @@ import time
 import uuid
 
 RECENT_S = 180.0  # 2026-12-25: he was still there 2:23 after a request at the room speaker, and on his way out after 4:10
+STAY_S = 1200.0   # longer only with every sign in _still_there(). 12-25 and 12-26: right 8 of 8 times, up to 18 min after the last request
+MOVED_S = 45.0    # in the Loft the motion sensor saw him again at least every minute while he was there
 CHECK_S = 120.0
 _lock = threading.Lock()
 _clues: list[dict] = []
@@ -127,6 +129,13 @@ def newer(room: str | None, since: float) -> bool:
         return max(_went.get(WORN, 0), _went.get(key(room), 0)) > since
 
 
+def newer_elsewhere(device: str, since: float) -> bool:
+    """Has he asked something since then at another speaker, or at the one he wears?"""
+    own = key(room_of(device))
+    with _lock:
+        return any(t > since for k, t in _went.items() if k != own)
+
+
 def newer_anywhere(since: float) -> bool:
     with _lock:
         return max(_went.values(), default=0) > since
@@ -155,7 +164,7 @@ def asked(device: str, text: str) -> None:
 
 
 def guess(device: str, since: float, until: float | None = None, now: float | None = None) -> dict:
-    """For a request said between since and until. -> {id, room, confidence: same-request | recent | none, clues, at}"""
+    """For a request said between since and until. -> {id, room, confidence: same-request | recent | still-there | none, clues, at}"""
     now = now or time.time()
     until = until or now
     mine = room_of(device)
@@ -170,6 +179,8 @@ def guess(device: str, since: float, until: float | None = None, now: float | No
         last = next((c for c in reversed(sorted(clues, key=lambda c: c["t"])) if c["kind"] in ("request", "wake", "named")), None)
         if last and last["kind"] == "request" and now - last["t"] <= _f("OMI_WHERE_RECENT_S", RECENT_S):
             where, sure, used = last["room"], "recent", [last]
+        elif last and last["kind"] in ("request", "wake") and now - last["t"] <= _f("OMI_WHERE_STAY_S", STAY_S) and _still_there(last["room"], last["t"], now):
+            where, sure, used = last["room"], "still-there", [last]
         elif last:
             used = [last]
     g = {"id": uuid.uuid4().hex[:8], "device": device, "room": where, "confidence": sure, "at": now,
@@ -181,6 +192,44 @@ def guess(device: str, since: float, until: float | None = None, now: float | No
             del _open[:-20]
         _log("guess", g)
     return g
+
+
+def _stay(room: str) -> dict:
+    """OMI_WHERE_STAY: {"Loft": {"motion": "binary_sensor.x", "left": ["binary_sensor.on_the_way_out", ...]}}. Without it: RECENT_S and no longer."""
+    try:
+        o = json.loads(os.environ.get("OMI_WHERE_STAY") or "{}")
+        return next((v for k, v in o.items() if key(k) == key(room) and isinstance(v, dict)), {})
+    except (ValueError, AttributeError):
+        return {}
+
+
+def _changed(s: dict) -> float | None:
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(s.get("last_changed"))).timestamp()
+    except ValueError:
+        return None
+
+
+def _still_there(room: str, since: float, now: float) -> bool:
+    """All of it: his music plays there, the motion sensor there has just seen somebody, and nobody has moved on the way out since his last words there. Any doubt, or a
+    sensor that says nothing: no. An answer on the phone is always heard, one in an empty room isn't."""
+    from . import aloud, haact
+    c = _stay(room)
+    if not c.get("motion") or not aloud.usable(room):
+        return False
+    try:
+        m = haact.state_of(c["motion"]) or {}
+        t = _changed(m)
+        if m.get("state") not in ("on", "off") or t is None or t < since or now - t > (300 if m["state"] == "on" else MOVED_S):
+            return False
+        for e in c.get("left") or []:
+            x = haact.state_of(e) or {}
+            if x.get("state") not in ("on", "off") or x["state"] == "on" or (_changed(x) or now) > since:
+                return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _away() -> bool:

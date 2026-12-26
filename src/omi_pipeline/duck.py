@@ -168,6 +168,11 @@ def _fading(e: str, v: float) -> bool:  # under _lock
         f["seen"], v = i, f["sent"][s[1]][0]
     f["stop"].set()
     d = _dips.get(e)
+    if not d and f.get("up"):
+        f["his"], f["turn"] = v, f.get("turn", 0) + 1
+        _hand[e] = time.time()
+        _later(LOWER_S, _keep_his, e, f, f["turn"])
+        return True
     if not d or d.get("sent") or d.get("cmd"):
         return False
     d.update(orig=v, turned="fade")
@@ -529,6 +534,8 @@ def _duck(device: str, wake_ms, player: str | None = None) -> None:
         if not p:
             return
         entity = p["entity_id"]
+        if (_fades.get(entity) or {}).get("up"):
+            _cut(entity)  # on its way up: down again from there
         with _io:
             if _join(device, entity, asked):
                 return
@@ -771,7 +778,90 @@ def restore(device: str, why: str = "turn_end") -> bool:
     return _finish(d["entity"], device, why)
 
 
+# --- after a skip, pause or stop the speakers go on with the old music for a while
+# Loft, 2026-12-26, by the phone's recording: the new song was heard 1.3 to 2.1 s after the command (AirPlay's buffer), and Home Assistant showed it after 0.05 s. Whoever
+# turns the music up in between makes the old song loud. So the dip stays, and then the level comes back in small steps.
+CHANGES = {"media_next_track", "media_previous_track", "media_pause", "media_stop"}
+_change: dict[str, float] = {}  # volume entity -> when the sound was changed there
+SETTLE = "settle"
+
+
+def on_change(entities: list[str], service: str) -> None:
+    if service in CHANGES:
+        for e in entities:
+            _change[volume_of(e)] = time.time()
+
+
+def changing(entity: str, within: float | None = None) -> float:
+    """Seconds until the speakers have come to the new sound. within: did it change that short a time ago?"""
+    ago = time.time() - _change.get(entity, 0)
+    if within is not None:
+        return max(0.0, within - ago)
+    return max(0.0, _env("OMI_DUCK_AUDIBLE_S", 2.2) - ago)
+
+
+def _settled(d: dict, device: str | None, why: str) -> None:
+    with _lock:
+        if _dips.get(d["entity"]) is not d or SETTLE not in d["holders"]:
+            return
+        d["holders"].discard(SETTLE)
+        if d["holders"]:
+            return  # he talks again, or Bob does
+    _finish(d["entity"], device, why)
+
+
+def _raise(e: str, d: dict, start: float) -> bool | None:  # under _io
+    """Back to his level in small steps, if the room's settings ask for it ("rise"). None = ended early: by his knob (f["his"]), or because he talks again."""
+    from . import aloud
+    how, to = aloud.rise(e), d["orig"]
+    if not how or to - start <= how[0]:
+        return _set(e, to, None, "restore")
+    step, gap = how
+    n = math.ceil((to - start) / step - 0.001)
+    path = [round(start + step * i, 4) for i in range(1, n)] + [to]
+    with _lock:
+        old = _pending(e)
+        f = _fades[e] = {"on": True, "stop": threading.Event(), "sent": (old["sent"][old["seen"]:] if old else []) + [(start, time.time())], "seen": 0, "up": True}
+        d["steps"] = path
+        _save()
+    ok = None
+    try:
+        for i, x in enumerate(path):
+            if i and f["stop"].wait(gap):
+                return None
+            with _lock:
+                if f["stop"].is_set() or _owed.get(e) is not d:
+                    return None
+                f["sent"].append((x, time.time()))
+            ok = _set(e, x, None, "restore")
+            if not ok:
+                return False
+        return ok
+    finally:
+        with _lock:
+            f["on"] = False
+            d["level"] = f["sent"][-1][0]
+
+
+def _keep_his(e: str, f: dict, turn: int) -> None:
+    """He turned the knob on the way up. If a step of ours went over it, his level comes back, a moment after his last turn."""
+    with _io:
+        v = _reported(_get(e))
+        with _lock:
+            if _fades.get(e) is not f or f.get("turn") != turn or e in _dips or v is None or abs(v - f["his"]) <= EXACT or not any(abs(v - x) <= EXACT for x, _ in f["sent"]):
+                return
+            to = f["his"]
+        _set(e, to, None, "his knob")
+
+
 def _finish(entity: str, device: str | None, why: str) -> bool:
+    if why in ("turn_end", "voice_end") and (wait := changing(entity)):
+        with _lock:
+            d = _dips.get(entity)
+            if d:
+                d["holders"].add(SETTLE)
+                _later(wait, _settled, d, device, why)
+                return False
     with _lock:
         d = _dips.pop(entity, None)
         if d and d.get("timer"):
@@ -797,7 +887,17 @@ def _undo(d: dict, device: str | None, why: str, n: int = 0) -> bool:
             now, moved = x, abs(x - d["orig"]) > EXACT and abs(x - d["level"]) > EXACT
         if moved and (_on_its_way(e, now) or any(abs(now - x) <= EXACT for x in d.get("steps", []))):
             moved = False
-        ok = not moved and not gone and _set(e, d["orig"], device, "restore")  # volume only: never resumes a paused player
+        up = not moved and not gone and not n and why in ("turn_end", "voice_end") and now is not None
+        ok = _raise(e, d, now) if up else not moved and not gone and _set(e, d["orig"], device, "restore")  # volume only: never resumes a paused player
+        if ok is None:
+            with _lock:
+                mine = _owed.get(e) is d
+                moved = mine and _fades[e].get("his") is not None
+                if not moved:  # he talks again: that dip knows his level from _owed. If nobody took it: all the way
+                    if mine:
+                        _later(1.0, _undo, d, device, why, 1)
+                    _save()
+                    return False
         with _lock:
             if moved or ok or time.time() - d["t"] > KEEP_S:
                 _owed.pop(e, None)
@@ -856,6 +956,11 @@ def release_for_volume(device: str | None = None) -> None:
         entities = [e for e, d in _dips.items() if not any(h.startswith(VOICE) for h in d["holders"])]  # else the level is Bob's voice right now
     for e in entities:
         _finish(e, device, "volume_cmd")
+    for e in [e for e, f in list(_fades.items()) if f.get("up") and f["on"]]:  # on its way up: the command counts from his level
+        _cut(e)
+        with _io:
+            if (d := _owed.get(e)) and _fades[e].get("his") is None:
+                _set(e, d["orig"], device, "restore")
     with _lock:
         _owed.clear()
         _save()
@@ -867,7 +972,7 @@ def reset() -> None:  # tests
         for d in _dips.values():
             if d.get("timer"):
                 d["timer"].cancel()
-        for t in (_dips, _owed, _known, _seen):
+        for t in (_dips, _owed, _known, _seen, _change):
             t.clear()
     _caller = _getter = _watch[0] = None
     _held.clear()

@@ -434,6 +434,11 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     if room.one_brain(device) and spoken.secret(str(data.get("text", ""))):
                         log(f"speak for {device} refused: secret")
                         return self._reply(200, {"refused": "secret", "message": spoken.REFUSED})
+                    if room.is_personal(room.plain(device)) and room.is_nothing(str(data.get("text", ""))):
+                        from . import goon
+                        goon.nothing(device)
+                        log(f"speak for {room.plain(device)}: nothing was asked, nothing is said")
+                        return self._reply(200, {"id": None, "ok": True, "message": "Good, nothing is said. You are done."})
                     item = speak.enqueue(device, str(data.get("text", "")), data.get("voice"))
                 elif u.path == "/v1/tell":  # Damon's own chat only; the caller can't name a recipient
                     from . import room, voiceguard
@@ -605,6 +610,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(400, {"error": "domain and service required"})
                 from . import room
                 agent = j.get("agent")
+                from . import goon
+                unsure = agent != "main" and goon.unsure(j.get("device") or (_turns.open_turn(None) or {}).get("device"))
                 if agent != "main" and (j.get("device") or room.recent()):  # drop the turn tag; unnamed -> room turn?
                     j["device"] = room.split(j.get("device"))[0] or (
                         None if _turns.open_turn(None) else room.recent())
@@ -617,7 +624,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                                entities=[ents] if isinstance(ents, str) else list(ents), path="agent", agent=agent,
                                device=j.get("device") or (ot or {}).get("device"), turn_id=tid,
                                transcript=j.get("transcript") or (ot or {}).get("transcript"),
-                               session_key=j.get("session_key"))
+                               session_key=j.get("session_key"), unsure=unsure)
                 return self._reply(200, r)
             if u.path == "/v1/voice/hearing":
                 return self._hearing(self.rfile.read(n) if 0 < n <= 4096 else b"")
