@@ -464,3 +464,9 @@ def test_other_ends_of_a_move_are_told_as_they_are(tool, monkeypatch):
     seen = []
     monkeypatch.setattr(tool, "_ingest", lambda *a, timeout=15: seen.append(timeout) or {"ok": False, "error": "x"})
     assert tool.ha_tool("music_move", {"target": "downstairs"})[1] is True and seen == [50]
+
+
+def test_a_second_move_while_one_runs_claims_nothing(house, monkeypatch):
+    """"resume." starts one, and the fuller sentence comes while it is still at it."""
+    house.s[LOFT]["state"] = "playing"; monkeypatch.setattr(musicmove, "_busy", {go("move the music to downstairs")["source"]}); r = house.run("move the music to downstairs")
+    assert house.did("transfer_queue") == [] and r.get("already") and not any(w in (r.get("spoken") or "").lower() for w in ("moved", "now playing", "is playing in", "done"))

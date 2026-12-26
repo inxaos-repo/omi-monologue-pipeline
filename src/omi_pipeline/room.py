@@ -99,7 +99,7 @@ _woke: dict[str, float] = {}  # speaker -> when it began to listen
 def woke(device: str, now: float) -> float | None:
     """When he said the wake word there: Home Assistant shows the speaker listening from that moment. Used once."""
     t = _woke.pop(device, None)
-    return t if t and 0 <= now - t <= 30 else None
+    return t if t and 0 <= now - t <= 40 else None  # it listens for 30 s at most, then come the words
 
 
 _sat: dict[str, tuple[str, float]] = {}  # speaker -> its state, since
@@ -108,6 +108,199 @@ _sat: dict[str, tuple[str, float]] = {}  # speaker -> its state, since
 def hearing() -> list[str]:
     """Speakers that listen, or whose words are being worked out. 30 s at most: an event may be missed."""
     return [d for d, (s, t) in list(_sat.items()) if s in ("listening", "processing") and time.time() - t < 30]
+
+
+# --- one sentence, several microphones: the one he wears says WHAT, the room speaker he stands at answers
+# Work starts with whoever has the words first. A room speaker's turn can't be cut short (a PineVoice that is interrupted while it listens keeps streaming and
+# hears no wake word any more), so when the phone was first, the room's own turn takes over the phone's answer as soon as it ends.
+_ear: dict[str, dict] = {}    # speaker -> {t: listening since, end: when it had the sound, None = still listening}; the last one stays, with over = True
+_worn: dict[str, float] = {}  # phone or pendant -> its last wake, by our clock
+_aloud: list[dict] = []       # what Bob said on room speakers {device, text, at}
+_offered: dict[str, dict] = {}  # speaker -> the phone's answer, waiting for this speaker's turn to take it
+_hushed: dict[str, threading.Event] = {}
+_silenced: dict[str, float] = {}  # phone -> until when nothing it says for its last request is heard: a room speaker had the real one
+_void: list[str] = []         # turns whose words were corrected: what still comes for them is not said
+EAR_MAX = 16.5  # Home Assistant listens 15 s at most, then come the words
+SAME_S = 1.5    # two wakes of one "Hey Bob", by one clock
+NOTHING = "(nothing)"  # what the agent says when nothing was asked
+
+
+def worn_wake(device: str, wake_s: float | None) -> None:
+    """A phone reports its wake within about 0.1 s, long before the words."""
+    from . import clock
+    if wake_s and is_personal(device):
+        _worn[device] = clock.ours(device, wake_s)
+
+
+def beside(device: str) -> str | None:
+    """The one private room speaker that woke for the phone's open request. None = none, or several and nothing that tells which."""
+    from . import turns
+    at = turns.wake_or_recording(device)
+    if not at or is_room(device):
+        return None
+    near = [d for d, e in list(_ear.items()) if d != device and at[0] <= e["t"] <= at[1] and not is_test(d) and is_private(d)]
+    return near[0] if len(near) == 1 else None
+
+
+def answers_for(item: dict) -> bool:
+    """The phone's answer is ready: is a room speaker there to say it? Decided now, not when he asked. True = that one says it, or the phone does after all when
+    the speaker's turn doesn't end in time."""
+    dev = beside(item["device"])
+    if not dev:
+        return False
+    e, now = _ear[dev], time.time()
+    with _cv:
+        t = _turns.get(dev)
+        there = bool(t and t["open"] and t.get("adopts") == item["device"])
+        if not there and (e.get("over") or not (now - e["end"] < 3 if e["end"] else now - e["t"] < EAR_MAX or dev in _speaking and speaking())):
+            return False
+        _offered[dev] = item
+        _cv.notify_all()
+    until = time.monotonic() + _f("OMI_ROOM_TAKES_S", "5")  # it still listens, or its words are on their way
+
+    def wait():
+        from . import speak
+        with _cv:
+            while _offered.get(dev) is item and time.monotonic() < until and not (e.get("over") and not there):
+                _cv.wait(0.2)
+            left = _offered.get(dev) is item
+            if left:
+                _offered.pop(dev)
+        if left:
+            speak.back_to_phone(item)
+    threading.Thread(target=wait, daemon=True, name="room-takes").start()
+    return True
+
+
+def hush(phone: str, wait: float = 6.0) -> None:
+    """The phone carried out a piece of the sentence and this speaker completes it: the phone's own line isn't needed, but its command must be over first."""
+    from . import turns
+    if phone not in turns.waiting():
+        return
+    done = _hushed[phone] = threading.Event()
+    done.wait(wait)
+    _hushed.pop(phone, None)
+
+
+def silence(phone: str) -> None:
+    """The phone took a scrap for the request. It did nothing, so nobody waits for it, and what it still wants to say isn't said."""
+    _silenced[phone] = time.time() + 60
+
+
+def heard_again(phone: str) -> None:
+    """A new request on the phone: its answers count again."""
+    _silenced.pop(phone, None)
+
+
+def hushed(phone: str) -> bool:
+    if _silenced.get(phone, 0) > time.time():
+        return True
+    e = _hushed.get(phone)
+    if e:
+        e.set()
+    return bool(e)
+
+
+def correct(device: str, event_id: str, text: str) -> str:
+    """The Omi understood something else than this speaker, for the same request. -> swapped: the speaker goes on with these words |
+    done: too late, it was carried out or answered already."""
+    with _cv:
+        t = _turns.get(device)
+        if not t or t.get("event") != event_id or not t["open"] or t["acting"] or _text(t["lines"]) or t.get("swap"):
+            return "done"
+        t["swap"] = text
+        _cv.notify_all()
+        return "swapped"
+
+
+def agree(device: str, event_id: str) -> None:
+    """The Omi understood the same: nothing to wait for."""
+    with _cv:
+        t = _turns.get(device)
+        if t and t.get("event") == event_id:
+            t["agreed"] = True
+            _cv.notify_all()
+
+
+def already(device: str, event_id: str, did: str, heard: str) -> None:
+    """The other version was carried out before the Omi's words came. Say so, once; nothing is reversed."""
+    line = f"I heard that two ways. I went with \"{did.strip().rstrip('.')}\", not \"{heard.strip().rstrip('.')}\"."
+    with _cv:
+        t = _turns.get(device)
+        if t and t.get("event") == event_id and t["open"]:
+            t["also"] = line
+            return
+    if is_room(device):
+        threading.Thread(target=after, args=(device, line), daemon=True, name="two-ways").start()
+
+
+def _waits_for_worn(device: str, text: str, began: float | None) -> bool:
+    """A command, and the phone woke for it as well: its words are on their way (0.2 to 1.5 s later in five of six cases on 2026-12-25).
+    A question starts at once: nothing is done by it, and it can still be corrected. "Pause" and "skip" don't wait either."""
+    from . import ledger, versions
+    return bool(began) and ledger.worn_wins() and is_private(device) and not _asks(text) and not versions.complete(text) and any(abs(w - began) <= SAME_S for w in _worn.values())
+
+
+_ACTION = re.compile(r"\b(?:turn|switch|set|start|stop|paus|skip|play|resum|open|clos|lock|unlock|dim|mov|put|send|call|text|add|remind|cancel|delet|remov|order|buy|arm|disarm|restart|reboot|mut|print|book)"
+                     r"(?:e|ing|ting|ping|ning)?\b", re.I)
+
+
+def _asks(text: str) -> bool:
+    """A question that nothing is done for. With an action word in it, it is a command: "How about turning on the fan?" """
+    state = re.match(r"^\W*(?:hey bob\W*)?(?:is|are|was|were)\b", text, re.I) and not re.search(r"\b(?:and|then)\b", text, re.I)  # "Is the garage open?"
+    acts = _ACTION.search(re.sub(r"(?:'s|\bis|\bare|\bwas)((?: \w+){0,3}) playing\b", r"\1", text, flags=re.I))  # "What's playing?"
+    return (state or not acts) and bool(re.match(r"^\W*(?:hey bob\W*)?(?:what|who|when|where|why|how|which|is|are|was|were|do|does|did)\b", text, re.I))
+
+
+_DO = re.compile(r"^\W*(?:please\W+)?(?:re)?(?:start|stop|call|text|message|send|tell|remind|add|remove|delete|set|show|open|close|lock|unlock|turn|play|pause|move|make|find|search|look|check|read|write|print|"
+                 r"cancel|clear|update|run|launch|order|buy|book|help|go|give|get|put|take|say|repeat|dim|activate|enable|disable|arm|disarm|heat|cool|warm|wake|note|remember|forget|yes|no)\b", re.I)
+
+
+def doubtful(text: str) -> bool:
+    """A few words that ask for nothing we know: "That was it." The agent may say that nothing was asked."""
+    from . import haact, media, musicmove, trivia
+    from . import status as qstatus
+    if _asks(text) or _DO.match(text) or len(text.split()) > 4:
+        return False
+    return not (media.classify(text) or musicmove.classify(text) or haact.classify(text) or qstatus.classify(text) or trivia.answer(text) or musicmove.looks_like_move(text))
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def _bobs(said: str, answer: str) -> bool:
+    import difflib
+    a, b = _plain(said), _plain(answer)
+    from . import ledger
+    if len(a) < 4 or not b or ledger._QUESTION.search(said):  # "Is the office light on?" is not "The office light is on."
+        return False
+    if difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.9:
+        return True
+    return len(a) >= 12 and a in b and not answer.rstrip().endswith("?")  # part of a long answer; the words of a question may be his reply
+
+
+def without_bob(device: str, text: str, since: float | None, now: float) -> str:
+    """The words without what Bob said elsewhere while this one listened. "" = nothing else was heard. When in doubt they are his.
+    Big speakers are heard 3 to 4 s after the line was sent, so for those the real end of the announcement counts, not the start."""
+    if since is None:
+        return text
+    from . import aloud, speak
+    with speak._cv:
+        lines = [(i["device"], i["text"], i.get("delivered_at") or i["queued_at"], None) for i in speak._items.values() if not i.get("elsewhere")]
+    lines += [(x["device"], x["text"], x["at"], None) for x in _aloud]
+    with aloud._lock:
+        lines += [(None, x["text"], x["t0"], x["end"] or now) for x in aloud.said]
+    ws = text.split()
+    for dev, line, at, end in lines:
+        if dev == device or at > now or (end < since - 0.5 if end else at < since - 0.5):
+            continue
+        if _bobs(text, line):
+            return ""
+        for i in range(2, len(ws)):  # his question first, then Bob's answer to it
+            if ws[i - 1][-1] in ".?!" and _bobs(" ".join(ws[i:]), line):
+                return " ".join(ws[:i])
+    return text
 
 
 def on_satellite(data: dict) -> None:
@@ -122,6 +315,15 @@ def on_satellite(data: dict) -> None:
         _woke[dev] = time.time()
         from . import where
         where.note(dev, "wake", t=_woke[dev])
+        with _cv:
+            _ear[dev] = {"t": _woke[dev], "end": None}
+    elif dev and dev in _ear and new != "listening":
+        with _cv:
+            if new == "processing":
+                _ear[dev]["end"] = _ear[dev]["end"] or time.time()
+            else:
+                _ear[dev]["over"] = True
+            _cv.notify_all()
     if dev and new != "listening":
         _speaking.pop(dev, None)
     if not dev or not player(dev):
@@ -247,6 +449,9 @@ def offer(item: dict) -> bool:
         if ok:
             t["lines"].append(item)
             _cv.notify_all()
+        elif tag in _void:
+            item["late_to"] = "not said: another version of the question was answered"
+            return False
     if not ok and one_brain(dev) and not is_test(dev) and item.get("source") == "api":
         item["late_to"] = late(dev, item.get("full") or item["text"], say=item["text"])
     elif not ok and not is_test(dev) and item.get("source") not in ("api", "voice-ack"):
@@ -308,6 +513,7 @@ def late(device: str, text: str, wait: float = 7, say: str | None = None, big: b
                     box.append(instead())
                     return
             th = duck.on_wake(dev, f"late:{time.time()}", player(dev)) if player(dev) else None  # beside the announcement: it never waits for this
+            _aloud.append({"device": dev, "text": spoken.reword(say or text), "at": time.time()})
             try:
                 ok = _announce(sat, spoken.reword(say or text))
             finally:
@@ -435,7 +641,7 @@ def _guests_now(device: str, t: dict, kind: str | None) -> str | None:
 
 def run(device: str, text: str, conversation_id: str | None = None, be=None, wait: float | None = None) -> dict:
     """One room turn. -> {text, continue, kind, turn_id, late}. Empty text = say nothing."""
-    from . import followup, ledger, mode, responder, turns
+    from . import followup, ledger, mode, responder, turns, versions
     text = " ".join((text or "").split())
     if not text:
         raise ValueError("empty text")
@@ -444,9 +650,19 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     now, test = time.time(), is_test(device)
     from . import aloud, where
     began = woke(device, now)
-    if not test and aloud.own_words(where.room_of(device), text, began, now):
-        print(f"[omi-room] {device}: heard Bob himself: {text!r}", flush=True)
-        return {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
+    if not test:
+        why = "heard Bob himself" if aloud.own_words(where.room_of(device), text, began, now) else None
+        kept = "" if why else without_bob(device, text, began, now)
+        if not why and kept != text:
+            why = "heard Bob as well" if kept else "heard Bob himself"
+        if not why and device not in _asked and ledger.noise(text):
+            why, kept = "noise", ""
+        if why:
+            print(f"[omi-room] {device}: {why}: {text!r}{', asked: ' + repr(kept) if kept else ''}", flush=True)
+        if not kept and why:
+            responder._log({"ts": now, "device": device, "question": "", "kind": "dropped", "reason": why})
+            return _phones_answer(device, now, began, conversation_id) or {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
+        text = kept or text
     _speaking.pop(device, None)
     if not test and responder.half(text):
         # half a sentence here: whoever hears more of it answers, and nobody talks over him
@@ -455,8 +671,8 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
             print(f"[omi-room] {device}: {text!r} left to {other}", flush=True)
             responder._log({"ts": now, "device": device, "question": text, "kind": "dropped", "reason": f"half a sentence, {other} hears the rest",
                             **({} if is_private(device) else {"shared": True})})
-            return {"text": "", "continue": False, "kind": "left", "turn_id": None, "late": False}
-    t = {"id": uuid.uuid4().hex[:8], "device": device, "at": now, "open": True, "lines": [], "rec": None, "done": False, "private": is_private(device)}
+            return _phones_answer(device, now, began, conversation_id) or {"text": "", "continue": False, "kind": "left", "turn_id": None, "late": False}
+    t = {"id": uuid.uuid4().hex[:8], "device": device, "at": now, "open": True, "lines": [], "rec": None, "done": False, "private": is_private(device), "acting": False}
     out = {"text": "", "continue": False, "kind": None, "turn_id": t["id"], "late": False}
     who = agent(device)  # changes with guest mode: nothing said to Damon alone may reach the shared agent
     for memory in (_asked, _last):
@@ -468,13 +684,28 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if asked and (followup.END_RE.match(text) or _NO.match(text)):  # "no thanks" / "never mind"
         return {**out, "kind": "ended"}
     wake = {"question": text, "chunk": None, "detected_at": now, "context": "", "endpoint_reason": "eou"}
+    went, lead = None, ""  # other words than this speaker understood, and how that is said
     if not test:
         ev = ledger.admit("omi-wake-pe", device, text, key=f"{device}:{t['id']}", ts=now, woke=began)
-        if not ev["act"]:
+        first = ev.get("first") or {}
+        if ev["reason"] == "instead":  # the phone was first, with "That was it." or "Set a timer"
+            print(f"[omi-room] {device}: {first['device']} had only {first['text']!r}, nothing was done for it; this one counts", flush=True)
+            silence(first["device"])
+            t["agreed"] = True  # its words are known: nothing to wait for
+        elif not ev["act"]:
             print(f"[omi-room] {device}: no answer to {text!r}: {ev['reason']} of {ev.get('ref')}", flush=True)
             responder._log({"ts": now, "device": device, "question": text, "kind": "dropped", "reason": f"{ev['reason']} of {ev.get('ref')}",
                             **({} if is_private(device) else {"shared": True})})  # perhaps a guest's words
-            return {**out, "kind": "duplicate"}
+            full = versions.whole(first.get("text") or "", text) if is_personal(first.get("device")) and is_private(device) else None
+            if not full:
+                return _phones_answer(device, now, began, conversation_id) or {**out, "kind": "duplicate"}
+            print(f"[omi-room] {device}: {first['device']} had only {first['text']!r}; completed to {full!r}", flush=True)
+            hush(first["device"])
+            text = went = wake["question"] = full
+            lead = f"At first I only heard \"{first['text'].strip().rstrip('.!')}\"."
+        elif ev.get("rest"):  # the other device has done the first half
+            text = wake["question"] = ev["rest"]
+        t["event"] = ev["event_id"]
         wake["ledger"] = {"event_id": ev["event_id"], "reason": ev["reason"]}
     prev = _last.get(device)
     if not asked and prev and now - prev["at"] < 180:
@@ -490,20 +721,50 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         _turns[device] = t
         _cv.notify_all()
 
-    def work():
-        _mine.turn = t
-        try:
-            t["rec"] = responder.handle(device, wake, be)
-        except Exception as e:  # noqa: BLE001
-            t["rec"] = {"kind": "error", "error": f"{type(e).__name__}: {e}"[:200]}
-        with _cv:
-            t["done"] = True
-            _cv.notify_all()
-    threading.Thread(target=work, daemon=True, name=f"room-{device}").start()
+    def start(t, wake):
+        def work():
+            _mine.turn = t
+            try:
+                t["rec"] = responder.handle(device, wake, be)
+            except Exception as e:  # noqa: BLE001
+                t["rec"] = {"kind": "error", "error": f"{type(e).__name__}: {e}"[:200]}
+            with _cv:
+                t["done"] = True
+                _cv.notify_all()
+        threading.Thread(target=work, daemon=True, name=f"room-{device}").start()
 
-    end = time.monotonic() + (_f("OMI_ROOM_WAIT_S", "20") if wait is None else wait)
+    if not went and _waits_for_worn(device, text, began):
+        # "Cheers." is hardly what he wanted: the phone's "Skip." came 1.7 s after it (2026-12-25 19:56)
+        until = time.monotonic() + (_f("OMI_STRAY_WAIT_S", "3") if versions.did_nothing(text) else _f("OMI_WORN_WAIT_S", "1.5"))
+        with _cv:
+            while t["open"] and not t.get("swap") and not t.get("agreed") and (left := until - time.monotonic()) > 0:
+                _cv.wait(left)
+    with _cv:
+        if t.get("swap"):
+            went = t.pop("swap")
+            lead = f"I went with \"{went.strip().rstrip('.?!')}\"."
+        t["acting"] = went is not None or not (_asks(text) or versions.did_nothing(text))  # from here on it can't be corrected
+    if went and went != text:
+        text = went
+        wake["question"] = went
+    if t["open"]:
+        start(t, wake)
+
+    limit = _f("OMI_ROOM_WAIT_S", "20") if wait is None else wait
+    unsure = not test and not asked and doubtful(text)
+    end = time.monotonic() + (min(limit, _f("OMI_ROOM_DOUBT_S", "8")) if unsure else limit)
     with _cv:
         while t["open"]:
+            if t.get("swap"):  # a question that the Omi understood better: the first one is not answered any more
+                new = {**t, "id": uuid.uuid4().hex[:8], "lines": [], "rec": None, "done": False, "acting": True, "swap": None, "agent": False}
+                _void.append(t["id"])
+                del _void[:-20]
+                text, t["open"] = t["swap"], False
+                t = _turns[device] = new
+                out["turn_id"], unsure = t["id"], False
+                end = time.monotonic() + limit
+                start(t, {**wake, "question": text})
+                continue
             if t.get("acked"):
                 break
             kind = (t["rec"] or {}).get("kind")
@@ -522,6 +783,14 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if replaced:
         return {**out, "kind": "superseded"}
     out["text"] = _text(t["lines"])
+    if out["text"].strip().lower().strip(".") == NOTHING or out["late"] and unsure:  # nothing was asked, and nothing runs
+        print(f"[omi-room] {device}: nothing asked in {text!r}", flush=True)
+        turns.end(device, "nothing-asked")  # if the agent says something after all, late() says it
+        return {**out, "text": "", "kind": "nothing", "late": False}
+    if out["text"] and lead and kind != "confirmation":
+        out["text"] = f"{lead} {out['text']}"
+    if out["text"] and t.get("also"):
+        out["text"] += " " + t["also"]
     if out["late"]:
         out["text"] = (LATE_ONE if one_brain(device) else LATE) if mode.speech_allowed() else ""
     elif kind == "error" and not out["text"]:
@@ -535,6 +804,9 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         turns.end(device, "room-answered")
     if out["text"] and not out["late"] and kind != "confirmation" and moved is None:
         _last[device] = {"q": text, "a": out["text"], "at": time.time(), "agent": who}
+    if out["text"] and not test:
+        _aloud.append({"device": device, "text": out["text"], "at": time.time()})
+        del _aloud[:-20]
     if out["text"].endswith("?") and kind not in ("confirmation", "media") and mode.followup_allowed():
         out["continue"] = True  # and it stays at this speaker, which listens for the reply
         _asked[device] = {"text": out["text"], "turn": t["id"], "conv": conversation_id, "until": time.time() + 90, "agent": who}
@@ -554,8 +826,56 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     return out
 
 
+def _phones_answer(device: str, now: float, began: float | None, conversation_id: str | None) -> dict | None:
+    """This speaker heard the same request later than the phone, which is working on it: the answer is said here, where he stands."""
+    from . import mode, turns
+    with _cv:
+        ready = _offered.get(device)
+    phone = ready["device"] if ready else next((d for d in turns.waiting() if is_personal(d) and beside(d) == device), None) if began else None
+    if not phone:
+        return None
+    t = {"id": uuid.uuid4().hex[:8], "device": device, "at": now, "open": True, "lines": [], "rec": None, "done": False, "private": is_private(device), "acting": True, "adopts": phone}
+    end = time.monotonic() + _f("OMI_ROOM_WAIT_S", "20")
+    with _cv:
+        _turns[device] = t
+        _cv.notify_all()
+        gone = 0
+        while t["open"] and device not in _offered and (left := end - time.monotonic()) > 0:
+            _cv.wait(min(left, 0.25))
+            gone = 0 if phone in turns.waiting() else gone + 1
+            if not mode.speech_allowed():
+                break  # silent mode: the phone's side sends it to Telegram
+            if gone > 2 and device not in _offered:
+                break  # said elsewhere, or there is nothing to say
+        got = _offered.pop(device, None) if t["open"] else None
+        t["open"] = False
+        _cv.notify_all()
+    if not got:
+        return None
+    from . import speak
+    speak.said_in_room(got)
+    t["lines"] = lines = [got]
+    said = " ".join(x["text"] for x in lines)
+    if (moved := _guests_now(device, {**t, "lines": lines}, None)) is not None:
+        said = moved
+    if not mode.speech_allowed():  # silent mode came on while he waited
+        if said and got.get("source") != "api":  # the agent's own answers are in Telegram already
+            from . import voiceguard
+            voiceguard.telegram_send(f"🔇 {said}")
+        return {"text": "", "continue": False, "kind": "answer", "turn_id": t["id"], "late": False}
+    _aloud.append({"device": device, "text": said, "at": time.time()})
+    again = said.endswith("?") and mode.followup_allowed()
+    if again:
+        _asked[device] = {"text": said, "turn": t["id"], "conv": conversation_id, "until": time.time() + 90, "agent": agent(device)}
+    print(f"[omi-room] {device}: says the answer to what {phone} heard", flush=True)
+    return {"text": said, "continue": again, "kind": "answer", "turn_id": t["id"], "late": False}
+
+
 def reset() -> None:  # tests
     _sat.clear()
+
+
+    _ear.clear(), _aloud.clear(), _woke.clear(), _worn.clear(), _void.clear(), _offered.clear(), _hushed.clear(), _silenced.clear()
     with _cv:
         _turns.clear()
         _asked.clear()

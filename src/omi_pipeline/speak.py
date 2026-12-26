@@ -316,7 +316,22 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
         item["whole_sent"] = True
         threading.Thread(target=_send_whole, args=(item, full), daemon=True, name="speak-whole").start()
     from . import aloud, turns
+    if room.hushed(device):  # a room speaker completes what this one only half heard
+        item["outcome"] = "not said: completed by the room speaker"
+        turns.end(device, "completed-elsewhere")
+        return item
     big = None if source in aloud.NOT_ANSWERS else aloud.for_worn(device, text)
+    if source == "voice-ack" and not big and room.beside(device):
+        item["outcome"] = "not said: the room speaker answers"
+        return item
+    asked = not big and source not in aloud.NOT_ANSWERS and turns.open_turn(device) is not None
+    if asked and room.beside(device):  # one of two speakers: which one shows when this one's turn ends
+        with _cv:
+            _expire(item["queued_at"])
+            _items[item["id"]] = item
+        if room.answers_for(item):
+            turns.on_speak(device, item)
+            return item
     with _cv:
         _expire(item["queued_at"])
         item["aloud"] = bool(big)
@@ -367,6 +382,23 @@ def _render(item: dict) -> None:
     prerender(item)
     if managed(item["device"]):
         threading.Thread(target=_follow, args=(item,), daemon=True, name="speak-follow").start()
+
+
+def said_in_room(item: dict) -> None:
+    """A room speaker took the phone's answer: the phone's turn is over."""
+    from . import turns
+    item["outcome"], item["elsewhere"] = "said by the room speaker", True
+    turns.on_speak(item["device"], item)  # if it was taken before enqueue() came to it
+    turns.on_played(item["id"], time.time(), None)
+
+
+def back_to_phone(item: dict) -> None:
+    """The room speaker never came to it: the phone says it after all."""
+    with _cv:
+        item["queued_at"] = time.time()
+        _items[item["id"]] = item
+        _queue(item)
+    _render(item)
 
 
 def _was_aloud(item: dict, res: str, began: float, ended: float) -> None:

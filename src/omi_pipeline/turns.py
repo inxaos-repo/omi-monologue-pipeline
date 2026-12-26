@@ -113,8 +113,29 @@ def asked_between(device: str) -> tuple[float, float | None] | None:
         if not t:
             return None
         if t.get("wake_phone"):
-            return t["wake_phone"] - 3, t["wake_phone"] + 3
+            from . import clock
+            at = clock.ours(device, t["wake_phone"])
+            return at - 3, at + 3
         return t.get("chunk_recv", t["endpoint"]) - 14, None
+
+
+def wake_or_recording(device: str) -> tuple[float, float] | None:
+    """Between when and when he said "Hey Bob" for the open request, by our clock."""
+    from . import clock, room
+    with _lock:
+        t = (_open.get(device) or {}).get("_t")
+        if not t:
+            return None
+        if t.get("wake_phone"):
+            at = clock.ours(device, t["wake_phone"])
+            return at - room.SAME_S, at + room.SAME_S
+        return t.get("chunk_recv", t["endpoint"]) - 14, t["endpoint"]
+
+
+def waiting() -> list[str]:
+    """Devices whose request has no answer yet."""
+    with _lock:
+        return [d for d, tr in _open.items() if not tr["_t"].get("speak_queued")]
 
 
 def awaits_voice(device: str) -> bool:
