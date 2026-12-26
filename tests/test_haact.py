@@ -152,6 +152,16 @@ def test_listener_classification(monkeypatch):
     assert cl.on_event(_ev("call_service", {"domain": "system_log", "service": "write"}, "c7", "u2")) is None
 
 
+@pytest.mark.parametrize("own,parent", [("auto2", None), ("step", "auto2")])
+def test_an_automation_during_a_voice_turn_is_not_the_speakers(own, parent):
+    """2026-12-26 10:27:55: motion switched the Loft lights on while he talked to the PineVoice, and the log said that it had done that."""
+    cl = halisten.Classifier(token_user="tok", users={}, window=10); svc = {"domain": "light", "service": "turn_on", "service_data": {"entity_id": "light.loft_lights"}}
+    cl.on_event(_ev("state_changed", {"entity_id": "assist_satellite.pinevoice", "new_state": {"state": "listening"}}), now=100)
+    cl.on_event(_ev("automation_triggered", {"name": "Loft lights", "source": "state of binary_sensor.loft_motion"}, "auto2"), now=102)
+    assert cl.on_event(_ev("call_service", svc, own, pid=parent), now=102) is None
+    r = cl.on_event(_ev("call_service", svc, "said"), now=103); assert r["source"] == "voice_satellite" and r["device"] == "assist_satellite.pinevoice"
+
+
 def test_write_dedupes_by_context():
     haact.write({"source": "ha_user", "context_id": "dup"})
     haact.write({"source": "ha_user", "context_id": "dup"})
