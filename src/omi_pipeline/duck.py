@@ -695,6 +695,7 @@ def _duck(device: str, wake_ms, player: str | None = None, p: dict | None = None
             return
         entity = p["entity_id"]
         with _io(entity):
+            p = _get(entity) or p  # a change he asked for may just have been finished: from its end, not from the middle of it
             if _join(device, entity, asked):
                 return
             with _lock:
