@@ -133,6 +133,15 @@ def test_the_check_never_sees_the_message_it_is_compared_with(env):
     assert next(u for s, u in env.claude.seen if s is T.JUDGE_SYSTEM).count("has finished") == 1
 
 
+def test_word_for_word_is_right_without_asking(env):
+    env.claude.checks["ECAS"] = bob(kind="question", target="lookup", meaning="Is the ecaz image ready?")
+    n = env.say("Is the ECAS image ready yet?")
+    env.send("Is the ecaz image ready? And the other one?", 60)
+    env.claude.judge = {"v": "wrong", "err": "name"}
+    env.to(200)
+    assert env.day()["items"][n]["meaning_was"] == "right" and env.claude.n(T.JUDGE_SYSTEM) == 0
+
+
 def test_corrected_for_minutes_then_sent(env):
     env.claude.checks["third basket"] = bob()
     n = env.say("Put the third basket on the printer once the small ones are done")
