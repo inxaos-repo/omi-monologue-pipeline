@@ -808,6 +808,7 @@ def on_level(data: dict) -> None:
             near = next((b for b in _levels(w) if abs(x - b) <= TOL), None)
             if near is None or abs(w.setdefault("put", {}).setdefault(near, x) - x) > 0.001:
                 _hand[e] = time.time()  # the player puts back one value; a second one next to it (50, then 48) is his hand as well
+                _after.pop(e, None)
         d = _dips.get(e)
         if d and x is not None and d.get("turned") == "fade" and not d.get("sent") and not d.get("cmd") and _foreign(d, x):
             return _turned(d, x)  # nothing of ours is still to come: where the knob is now, the music is
