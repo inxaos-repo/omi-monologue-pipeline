@@ -716,7 +716,12 @@ def _handle(device: str, wake: dict, be=None) -> dict:
 
 def short_reply(wake: dict) -> bool:
     """"Yes, please." or "No." to a question of Bob's: a whole answer, no "okay, thanks" and no half a sentence."""
-    return bool(wake.get("followup")) and bool((wake.get("reply") or {}).get("asked", True)) and bool(followup.ANSWER.fullmatch(str(wake.get("question") or "")))
+    return bool(wake.get("followup")) and bool((wake.get("reply") or {}).get("asked", True)) and whole_reply(str(wake.get("question") or ""))
+
+
+def whole_reply(q: str) -> bool:
+    """To a question of Bob's "The office upstairs, please." is all he has to say, though it has no verb; "The office and the..." isn't."""
+    return bool(followup.ANSWER.fullmatch(q)) or not recent.unfinished(q) and not recent.cut_off(q)
 
 
 def heard_only(wake: dict) -> bool:

@@ -22,6 +22,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from pathlib import Path
 
 from . import env
@@ -227,9 +228,15 @@ def phone_wake(chunks: list[dict]) -> None:
                 run[0]["phone_wake_start"] = True
 
 
+def other_script(text: str) -> bool:
+    """"Музыка": what the transcriber makes of music when it guesses the language itself. He speaks English."""
+    a = [c for c in text or "" if c.isalpha()]
+    return bool(a) and sum("LATIN" not in unicodedata.name(c, "") for c in a) * 2 > len(a)
+
+
 def near_empty(text: str) -> bool:
     """A chunk with (almost) no words: the speaker has stopped."""
-    return len(re.sub(r"[^\w]", "", text or "")) < 3
+    return len(re.sub(r"[^\w]", "", text or "")) < 3 or other_script(text)
 
 
 def unfinished(text: str) -> bool:

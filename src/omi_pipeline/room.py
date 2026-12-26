@@ -333,6 +333,22 @@ def without_bob(device: str, text: str, since: float | None, now: float) -> str:
     return text
 
 
+AGAIN = "Sorry, what was that?"
+_again: dict[str, float] = {}  # device -> when it asked him to repeat
+
+
+def _once_more(device: str, began: float) -> str:
+    """He called this speaker, and it understood nothing of what he said. It asks, once a minute at most; but not if the phone or another speaker has his request."""
+    from . import mode, where
+    until = time.monotonic() + (_f("OMI_STRAY_WAIT_S", "3") if any(abs(w - began) <= SAME_S for w in _worn.values()) else 0.3)
+    while time.monotonic() < until and not where.newer_elsewhere(device, began):
+        time.sleep(0.05)
+    if where.newer_elsewhere(device, began) or time.time() - _again.get(device, 0) < 60 or not mode.speech_allowed():
+        return ""
+    _again[device] = time.time()
+    return AGAIN
+
+
 def on_satellite(data: dict) -> None:
     """A state_changed event from HA: turn the room's own player down while its speaker listens and answers."""
     eid, new = str(data.get("entity_id") or ""), (data.get("new_state") or {}).get("state")
@@ -697,7 +713,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if len(text) > 500:
         raise ValueError("text > 500 chars")
     now, test = time.time(), is_test(device)
-    from . import aloud, where
+    from . import aloud, recent as rec_, where
     began = woke(device, now)
     if not test:
         from . import ownwords
@@ -710,6 +726,12 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
             return {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
         why = "heard Bob himself" if aloud.own_words(where.room_of(device), text, began, now) else None
         kept = "" if why else without_bob(device, text, began, now)
+        if not why and rec_.other_script(text):
+            why, kept = "another script", ""
+        if not why and kept and began and not _reopened.get(device):
+            kept, before = ownwords.own_line(device, kept, began, now), kept
+            if kept != before:
+                why = "heard its own line"  # he called it while it talked; another speaker's voice more likely woke it by mistake
         if not why and kept:
             his = ownwords.heard(device, kept, frm, now)
             kept = his if his == kept or ownwords.enough(his) else ""
@@ -723,10 +745,13 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
             print(f"[omi-room] {device}: {why}: {guests.words(text)}{', asked: ' + guests.words(kept) if kept else ''}", flush=True)
         if not kept and why:
             responder._log({"ts": now, "device": device, "question": "", "kind": "dropped", "reason": why})
+            if began and not _reopened.get(device) and why in ("another script", "heard its own line") and (say := _once_more(device, began)):
+                _aloud.append({"device": device, "text": say, "at": time.time()})
+                return {"text": say, "continue": mode.followup_allowed(), "kind": "repeat", "turn_id": None, "late": False}
             return _phones_answer(device, now, began, conversation_id) or {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
         text = kept or text
     _speaking.pop(device, None)
-    if not test and responder.half(text):
+    if not test and responder.half(text) and not (_asked.get(device) and responder.whole_reply(text)):
         # half a sentence here: whoever hears more of it answers, and nobody talks over him
         other = ledger.taken(device, began or now - 3) or responder.still_hearing()
         if other:
@@ -942,7 +967,7 @@ def reset() -> None:  # tests
     _sat.clear(), _answered.clear(), _reopened.clear(), voices.reset()
 
 
-    _ear.clear(), _aloud.clear(), _woke.clear(), _worn.clear(), _void.clear(), _offered.clear(), _hushed.clear(), _silenced.clear()
+    _ear.clear(), _aloud.clear(), _woke.clear(), _worn.clear(), _void.clear(), _offered.clear(), _hushed.clear(), _silenced.clear(), _again.clear()
     with _cv:
         _turns.clear()
         _asked.clear()

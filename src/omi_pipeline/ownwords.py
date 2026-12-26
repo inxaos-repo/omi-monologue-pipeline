@@ -122,6 +122,15 @@ def heard(device: str | None, text: str, since: float, until: float) -> str:
     return his
 
 
+def own_line(device: str, text: str, since: float, until: float) -> str:
+    """The text without what this very speaker was saying when he called it: its microphone hears its own line. Only what it said on its own, and only while that
+    could be heard; an answer to a question of Bob's isn't looked at here, that microphone opens after the line."""
+    from . import room
+    ls = [x["text"] for x in list(room._aloud) if x["device"] == device and x["at"] <= until and x["at"] + SMALL_S + len(x["text"]) / 11 >= since]
+    his = rest(text, ls) if ls else text
+    return his if his == text or enough(his) else ""
+
+
 def fast_by(pieces: list[dict]) -> float:
     """How far a phone's clock is ahead, at least: a piece can't arrive before it ends. 0.7 s on 2026-12-25."""
     return max([0.0, *(min(p["end"] - p["received_at"], 5.0) for p in pieces if p.get("received_at"))])
