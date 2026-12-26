@@ -61,3 +61,29 @@ def test_a_failed_piece_holds_nobody_up(way, monkeypatch, step):
 def test_other_devices_do_not_wait(way):
     (way.arch / "omi-other-1.pending").write_text(json.dumps({"device": "omi-other", "received_at": time.time()})); recent.note(way.arch, "omi-other-1.pending")
     assert recent.pending_devices(way.arch) == {"omi-other"}; way.check(time.time() + 1); assert len(way.agent.asked) == 1
+
+
+# --- the phone calls the first piece the end of the sentence, and he goes on: the next piece is already here, not transcribed yet
+@pytest.fixture
+def eou(b, monkeypatch, tmp_path):  # noqa: F811
+    monkeypatch.setattr(recent, "pending", REAL_PENDING)
+    b.t = time.time() - 2.3; b.wake = b.t + 0.7; b.piece("Hey Bob.", 0.7, preroll=True); b.piece("Go ahead.", 1.5, eou=True); b.marker = b.arch / f"omi-{PHONE}-next.pending"
+
+    def coming(on):
+        b.marker.write_text(json.dumps({"device": PHONE, "received_at": time.time()})) if on else b.marker.unlink()
+        recent.note(b.arch, b.marker.name, present=on)
+    b.coming = coming; return b
+
+
+def test_the_first_piece_has_the_end_mark_and_more_is_here(eou):
+    now = time.time(); eou.coming(True); [eou.check(now + x) for x in (0, 0.3, 0.6)]; assert eou.agent.asked == []
+    eou.t = now - 0.1; eou.piece("and start on those 144.", 0.5, eou=True); eou.coming(False); [eou.check(now + x) for x in (0.8, 1.2, 2, 3)]
+    assert len(eou.agent.asked) == 1 and "ahead" in eou.agent.asked[0]["q"] and "144" in eou.agent.asked[0]["q"]
+
+
+def test_nothing_more_is_here(eou):
+    eou.check(time.time()); assert [x["q"] for x in eou.agent.asked] == ["Go ahead."]  # as before, without a wait
+
+
+def test_a_piece_that_never_comes_holds_it_up_a_moment(eou):
+    now = time.time(); eou.coming(True); eou.check(now + 0.9); assert eou.agent.asked == []; eou.check(now + 1.7); assert [x["q"] for x in eou.agent.asked] == ["Go ahead."]

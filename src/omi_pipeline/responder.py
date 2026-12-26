@@ -762,7 +762,7 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
     if newest is None:
         return None
     shape_ = question_shape(w)
-    if newest.get("eou") and not w.get("unfinished") and not dangling(str(w.get("question") or "")):
+    if newest.get("eou") and not w.get("_pending") and not w.get("unfinished") and not dangling(str(w.get("question") or "")):  # he went on: see that piece first, 1.5 s at most (above)
         return "eou"  # phone VAD saw the speech end (omi-phone-bridge end_of_utterance)
     arrived = max(newest.get("transcribed_at") or newest["end"], newest["end"])
     lag = max(0.0, arrived - newest["end"])
