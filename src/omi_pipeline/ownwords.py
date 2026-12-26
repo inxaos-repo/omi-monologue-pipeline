@@ -126,7 +126,11 @@ def own_line(device: str, text: str, since: float, until: float) -> str:
     """The text without what this very speaker was saying when he called it: its microphone hears its own line. Only what it said on its own, and only while that
     could be heard; an answer to a question of Bob's isn't looked at here, that microphone opens after the line."""
     from . import room
-    ls = [x["text"] for x in list(room._aloud) if x["device"] == device and x["at"] <= until and x["at"] + SMALL_S + len(x["text"]) / 11 >= since]
+    quiet = room._answered.get(device, 0)  # when it was seen to stop talking: after that it can't hear itself, and "Open the garage." right after "Shall I open the garage?" is his
+
+    def ends(x: dict) -> float:
+        return quiet + 0.5 if quiet > x["at"] else x["at"] + SMALL_S + len(x["text"]) / 11
+    ls = [x["text"] for x in list(room._aloud) if x["device"] == device and x["at"] <= until and ends(x) >= since]
     his = rest(text, ls) if ls else text
     return his if his == text or enough(his) else ""
 

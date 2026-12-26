@@ -75,3 +75,21 @@ def test_the_phone_too(v, monkeypatch, text):
 def test_a_reply_at_the_phone_needs_no_verb(v, monkeypatch, text):
     from test_late_followup import hears
     monkeypatch.setenv("OMI_UNCLEAR_ACK_S", "0"); assert hears(v, monkeypatch, 2.0, text)[-1].replace(" .", ".") == text and not any("Sorry" in x for x in spoken(v))
+
+
+# --- review of #187
+def sat(dev, old, new): room.on_satellite({"entity_id": room.speakers()[dev]["satellite"], "old_state": {"state": old}, "new_state": {"state": new, "context": {}}})
+
+
+@pytest.mark.parametrize("over", [True, False])
+def test_the_words_of_its_line_once_it_is_silent(q, over):
+    """"Tell him to say Hey Bob, open the garage": and that was then taken for its own line."""
+    said(PINE, "The plan is the workshop on Friday.", 3); room._asked.clear()
+    if over: sat(PINE, "processing", "responding"); sat(PINE, "responding", "idle"); time.sleep(0.8)
+    room._woke[PINE] = time.time(); r = room.run(PINE, "The plan is the workshop on Friday.", be=Agent(q)); assert (q.asked == ["The plan is the workshop on Friday."]) is over and (r["text"] == room.AGAIN) is not over
+
+
+def test_the_microphone_after_sorry_is_no_hey_bob(q):
+    from omi_pipeline import goon
+    assert ask(q, "Музыка", PINE)["text"] == room.AGAIN; sat(PINE, "processing", "responding"); sat(PINE, "responding", "idle"); time.sleep(0.05); sat(PINE, "idle", "listening"); assert room._reopened[PINE]
+    room.run(PINE, "Open the garage door.", be=Agent(q)); assert goon.unsure(f"{PINE}-t{room._turns[PINE]['id']}")
