@@ -1,6 +1,6 @@
-"""Wake-turn stitching regression: live 2026-12-01 16:20 PST phone chunks (tests/fixtures/wake_stitch).
-Per-chunk STT gave 'Hey, Bob.' + 'my Spotify' (the 'pause' fell on the chunk boundary) -> agent path.
-Ix whisper on the decoded+joined audio of the first two chunks: 'Hey, Bob, pause my Spotify.'"""
+"""Wake-turn stitching regression, on synthetic speech (tests/fixtures/wake_stitch_synthetic, see its README).
+Per-chunk STT gives 'Hey, Bob.' + 'was my Spotify.' (the 'pause' falls on the chunk boundary) -> agent path.
+Whisper on the decoded+joined audio of the first two chunks: 'Hey, Bob, pause my Spotify.'"""
 import json
 import shutil
 import wave
@@ -10,8 +10,8 @@ import pytest
 
 from omi_pipeline import recent as R, responder, wakestitch as W
 
-FIX = Path(__file__).parent / "fixtures" / "wake_stitch"
-STEMS = [f"omi-omi-phone-20261201-1620{s}" for s in ("29", "30", "32", "34", "36", "38")]
+FIX = Path(__file__).parent / "fixtures" / "wake_stitch_synthetic"
+STEMS = [f"omi-omi-phone-20260101-1200{s}" for s in ("00", "01", "03", "05", "07", "09")]
 STITCHED = "Hey, Bob, pause my Spotify."
 needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
 
@@ -21,8 +21,8 @@ def _metas():
 
 
 def replay(tmp_path, monkeypatch, upto=len(STEMS)):
-    """Feed the chunks one by one like transcribe_chunk does; whisper stubbed (per-chunk = live text,
-    stitched wav = what Ix whisper returned for the joined audio)."""
+    """Feed the chunks one by one like transcribe_chunk does; whisper stubbed (per-chunk = what it returned for each,
+    stitched wav = for the first two joined)."""
     calls = []
 
     def stt(p: Path) -> str:
@@ -44,11 +44,12 @@ def replay(tmp_path, monkeypatch, upto=len(STEMS)):
 
 
 @needs_ffmpeg
-def test_1620_pause_my_spotify_fast_path(tmp_path, monkeypatch):
+def test_pause_my_spotify_fast_path(tmp_path, monkeypatch):
     monkeypatch.setenv("OMI_MEDIA_CONTROL", "1")
     arch, calls = replay(tmp_path, monkeypatch, upto=2)
     assert len(calls) == 1 and 1.5 < calls[0] < 4.0  # wake chunk (pre-roll trimmed) + 2.06 s chunk
     m = _metas()
+    assert not any("pause" in x["transcript"] for x in m.values())  # no piece has the word: only the joined audio can
     cs = R.load(arch, m[STEMS[0]]["start"] - 10, m[STEMS[-1]]["end"] + 10, "omi-phone")
     w = R.find_wake(cs)
     assert w["stitched"] and w["question"] == "pause my Spotify."
@@ -57,13 +58,13 @@ def test_1620_pause_my_spotify_fast_path(tmp_path, monkeypatch):
 
 
 @needs_ffmpeg
-def test_1620_full_turn_endpoint_uses_stitched(tmp_path, monkeypatch):
+def test_full_turn_endpoint_uses_stitched(tmp_path, monkeypatch):
     arch, calls = replay(tmp_path, monkeypatch)
     m = _metas()
     cs = R.load(arch, m[STEMS[0]]["start"] - 10, m[STEMS[-1]]["end"] + 10, "omi-phone")
     w = R.find_wake(cs)
     assert w["question"] == "pause my Spotify." and w["question_complete"]
-    # stitching stops at wake_max (+slack): the 10 s chunk 162038 is past the cap
+    # stitching stops at wake_max (+slack): the 10 s chunk 120009 is past the cap
     assert len(calls) == 4
     assert all(c < 14.5 for c in calls)
 
