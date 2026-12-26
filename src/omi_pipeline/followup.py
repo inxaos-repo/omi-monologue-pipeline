@@ -87,7 +87,7 @@ def on_played(tr: dict) -> dict | None:
          "reply_question": text.rstrip().endswith("?"), "opened_at": time.time()}
     with _lock:
         _win[dev] = w
-        _opened[dev] = {"at": time.time(), "mark": None}
+        _opened[dev] = {"at": time.time(), "mark": None, "his": None}
     ledger.log("open", "followup-window", turn_id=w["parent_turn_id"], conversation_id=w["conversation_id"],
                device=dev, until=round(w["until"], 3), window_s=_f("OMI_FOLLOWUP_WINDOW_S", "8"))
     return public(w)
@@ -192,7 +192,8 @@ def score(text: str, start_delta: float, speaker: str | None, reply_question: bo
     """Rules classifier, 0..1. Timing + speaker + addressed-to-Bob plausibility."""
     f = {}
     s = 0.0
-    f["timing"] = 0.35 if start_delta <= _f("OMI_FOLLOWUP_START_S", "3") else (0.15 if start_delta <= 5 else 0.0)
+    # late in the window counts a little less, not more and more: he was asked, and may think first. An ordinary answer after 4 s was lost
+    f["timing"] = 0.35 if start_delta <= _f("OMI_FOLLOWUP_START_S", "3") else 0.25 if start_delta <= _f("OMI_FOLLOWUP_WINDOW_S", "8") else 0.0
     me = os.environ.get("OMI_FOLLOWUP_SPEAKER", "damon").lower()
     sp = (speaker or "unlabeled").lower()
     f["speaker"] = 0.25 if sp == me else (0.1 if sp in ("unlabeled", "", "unknown") else -0.6)
@@ -203,8 +204,8 @@ def score(text: str, start_delta: float, speaker: str | None, reply_question: bo
         p += 0.2
     if t.endswith("?"):
         p += 0.1
-    if reply_question and len(w) <= 6:
-        p += 0.15  # short answer to Bob's question
+    if reply_question and len(w) <= 12:
+        p += 0.15  # an answer to Bob's question
     if _NOT_BOB.search(t):
         p -= 0.6
     if len(w) > 40:
@@ -241,6 +242,8 @@ def find(device: str, cs: list[dict], wake: dict | None) -> dict | None:
         if not w or w["state"] != "open":
             return None
         w = dict(w)
+    if wake and is_mark(device, wake.get("wake_ms")) and not said_wake(device, cs):
+        return None  # not a "Hey Bob" but this window's own recording: reply() looks at it
     if wake and float(wake.get("detected_at") or 0) >= w["playback_end"] - 1:
         close(device, "wake")
         return None
@@ -292,8 +295,55 @@ def find(device: str, cs: list[dict], wake: dict | None) -> dict | None:
             "context": w["reply_text"], "followup": {**base, "score": round(sc, 3), "features": feats}, "_key": key}
 
 
+def said_wake(device: str, cs: list[dict]) -> bool:
+    """He says "Hey Bob" in the window."""
+    return any(recent.has_wake(c.get("text") or "") for c in cs if not c.get("preroll") and is_mark(device, c.get("wake_ms")))
+
+
+# whole answers, however short: "No." is otherwise taken for silence and "Yes, please." for half a sentence
+ANSWER = re.compile(r"\W*(?:(?:yes|yeah|yep|yup|no|nope|nah|sure|ok|okay|please|do it|do that|go ahead|not now|not yet|later|both|neither|the (?:first|second|third|last|other|left|right)(?: one)?|bob)\b\W*){1,4}", re.I)
+
+
+def reply(device: str, cs: list[dict], w: dict) -> dict | None:
+    """The recording of the window has a wake time of its own, so it comes in like a "Hey Bob" (`w`, from recent.find_wake). It is a reply to what Bob asked.
+    -> None: not such a recording. {}: nothing to do. Else the turn, with "reply": {"ok": is it for Bob, "asked": Bob had asked something, "end": he ends it}."""
+    if not is_mark(device, w.get("wake_ms")) or said_wake(device, cs):
+        return None
+    with _lock:
+        win, o = dict(_win.get(device) or {}), dict(_opened.get(device) or {})
+    if not win or o.get("his") is False:
+        return {}
+    mine = [c for c in cs if is_mark(device, c.get("wake_ms")) and not c.get("preroll") and (c.get("text") or "").strip() and not c.get("bob_playback") and not c.get("music")]
+    raw = " ".join(c["text"].strip() for c in mine)
+    q = str(w.get("question") or "").strip()
+    if recent.near_empty(q):
+        q = raw if ANSWER.fullmatch(raw) else ""
+    if not q or is_echo(q, win["reply_text"]):
+        return {}  # nobody said anything: nothing is said about it either
+    first = mine[0] if mine else {}
+    delta = max(0.0, (clock.ours(device, float(first["start"])) or 0) - win["playback_end"]) if first else 0.0
+    sc, feats = score(q, delta, first.get("speaker"), win["reply_question"])
+    return {**w, "question": q, "context": win["reply_text"],
+            "reply": {"ok": bool(o.get("his")) or sc >= _f("OMI_FOLLOWUP_THRESHOLD", "0.5"), "asked": win["reply_question"], "end": bool(END_RE.match(q))},
+            "followup": {"parent_turn_id": win["parent_turn_id"], "conversation_id": win["conversation_id"], "depth": win["depth"] + 1,
+                         "start_delta_s": round(delta, 2), "playback_end": win["playback_end"], "score": round(sc, 3), "features": feats}}
+
+
+def not_for_bob(device: str, w: dict) -> None:
+    """A finished reply that isn't one, or that ends the conversation."""
+    with _lock:
+        if _opened.get(device):
+            _opened[device]["his"] = False
+    why = "end-phrase" if w["reply"]["end"] else "not-for-bob"
+    close(device, why)
+    ledger.log("drop", "followup-end-phrase" if w["reply"]["end"] else "followup-below-threshold", turn_id=w["followup"]["parent_turn_id"], device=device,
+               text=str(w["question"])[:200], score=w["followup"]["score"], features=w["followup"]["features"], chunk=w["chunk"])
+
+
 def accepted(device: str, fu: dict) -> None:
     with _lock:
+        if _opened.get(device) and _opened[device]["mark"]:
+            _opened[device]["his"] = True  # what he adds belongs to it
         w = _win.get(device)
         if w:
             w["state"] = "pending"   # stays alive until this follow-up's reply plays (restarts window)

@@ -74,6 +74,26 @@ def address(device: str) -> str:
     return f"{device}-t{tag}" if tag else device
 
 
+def nothing(device: str) -> None:
+    """The agent found that nothing was asked. The turn ends silently, unless he has asked something newer there."""
+    from . import duck, room, turns
+    dev, tag = room.split(device)
+    with _lock:
+        if tag in _asked:
+            _asked[tag]["nothing"] = True
+        newest = next((x["tag"] for x in reversed(list(_asked.values())) if x["device"] == dev), None)
+    if tag is None or tag == newest:
+        turns.end(dev, "nothing-asked")
+        duck.on_turn_end(dev)
+
+
+def over(tag: str | None) -> bool:
+    """Found to be nothing, or he has asked something newer there."""
+    with _lock:
+        x = _asked.get(tag)
+        return bool(x) and (bool(x.get("nothing")) or any(y["device"] == x["device"] and y["at"] > x["at"] for y in _asked.values()))
+
+
 def using(tag: str | None):
     """Prompts made in this thread carry this tag."""
     _local.tag = tag

@@ -434,6 +434,11 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     if room.one_brain(device) and spoken.secret(str(data.get("text", ""))):
                         log(f"speak for {device} refused: secret")
                         return self._reply(200, {"refused": "secret", "message": spoken.REFUSED})
+                    if room.is_personal(room.plain(device)) and room.is_nothing(str(data.get("text", ""))):
+                        from . import goon
+                        goon.nothing(device)
+                        log(f"speak for {room.plain(device)}: nothing was asked, nothing is said")
+                        return self._reply(200, {"id": None, "ok": True, "message": "Good, nothing is said. You are done."})
                     item = speak.enqueue(device, str(data.get("text", "")), data.get("voice"))
                 elif u.path == "/v1/tell":  # Damon's own chat only; the caller can't name a recipient
                     from . import room, voiceguard
