@@ -474,6 +474,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             """POST /v1/voice/text-turn {device, text, ha_conversation_id?, satellite?}: a room speaker turn (room.py).
             Waits for Bob's answer -> {text, continue, kind, turn_id, late}; empty text = say nothing."""
             from . import responder, room
+            came = time.monotonic()
             try:
                 data = json.loads(body or b"{}")
                 device = _safe(str(data.get("device") or ""), "")
@@ -488,6 +489,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 return self._reply(400, {"error": str(e)})
             metrics.inc("omi_room_turns_total", device=device, kind=str(r["kind"]))
             log(f"room turn {r['turn_id']} on {device}: kind={r['kind']} chars={len(r['text'])} late={r['late']}")
+            if not r["text"]:  # the end of a run without an answer mustn't reach the speaker while its microphone is still stopping
+                time.sleep(max(0.0, room.QUIET_END_S - (time.monotonic() - came)))
             return self._reply(200, r)
 
         def _mode_post(self, u, body: bytes):
