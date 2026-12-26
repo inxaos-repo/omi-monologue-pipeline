@@ -1,7 +1,8 @@
 """Bob's answer through a room's own big speakers, while Music Assistant plays there.
 
 OMI_ROOM_VOICE = {"<room>": {"player": <Music Assistant player>, "volume": <what has the volume>, "tts": <tts entity>, "of": 80,
-                          "listen": 30, "before": 48, "voice": 60, "above": 3, "least": 15, "max": 0.82}}.
+                          "listen": 30, "before": 48, "voice": 60, "above": 3, "least": 15, "max": 0.82, "fade": 4, "fade_ms": 30}}.
+"fade": 4 = down in steps of at most 4 of 80, "fade_ms" apart, "fade_most_ms" (500) in all; without it in one.
 Unset or {} = off: every answer comes from the speaker or phone, as before.
 
 Damon's levels for the Loft, in steps of the receiver (2026-12-25, after a demo at 57): the music goes to "listen" while he talks, to "before" just before the clip,
@@ -65,6 +66,12 @@ def _step(c: dict, name: str) -> float | None:
 def listening_level(volume: str) -> float | None:
     """While he talks: a room's own number for this receiver, None = the usual share of the level."""
     return next((_step(c, "listen") for c in rooms().values() if c["volume"] == volume), None)
+
+
+def fade(volume: str) -> tuple[float, float, float] | None:
+    """How this receiver goes down when he speaks: (largest step, seconds between two, seconds at most). None = in one step."""
+    c = next((c for c in rooms().values() if c["volume"] == volume), None)
+    return (_step(c, "fade"), float(c.get("fade_ms", 30)) / 1000, float(c.get("fade_most_ms", 500)) / 1000) if c and c.get("fade") else None
 
 
 def voice_level(c: dict, his: float) -> float:
