@@ -71,8 +71,9 @@ _hand: dict[str, float] = {}         # entity -> when he last changed the volume
 
 def _foreign(d: dict, v: float | None) -> bool:  # under _lock
     """In this dip: a level that is neither one of Bob's (of this answer, or of the one before if that ended less than 10 s ago: a player can answer late) nor
-    the one from before. Once he has turned it in this dip, every further step is his, also one that passes a level of Bob's."""
-    if v is None or d.get("turned") is True:
+    the one from before. Once he has turned it in this dip, every further step is his, also one that passes a level of Bob's. Not once a clip has been sent:
+    then the receiver is at Bob's voice, and a second answer that is queued would take that for his (20 became 17, 70 became 75)."""
+    if v is None or d.get("turned") is True and not d.get("sent"):
         return v is not None and abs(v - d["orig"]) > 0.001
     a = _after.get(d["entity"]) or {}
     return abs(v - d["orig"]) > NEAR and not _bobs(v, _levels(d) + (a["levels"] if a and time.time() - a["end"] <= LATE_S else []))

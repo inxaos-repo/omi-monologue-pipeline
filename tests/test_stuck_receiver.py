@@ -307,3 +307,22 @@ def test_every_step_counts_while_the_answer_is_prepared(make, monkeypatch, steps
 
 def test_within_ten_seconds_the_answer_before_still_counts(make):
     p = make(); wake(); answer(p).join(5); assert until(lambda: p.n == 57); wake(); p.set(47 / 80, "ma"); assert duck._dips[RX]["orig"] == 0.7125; answer(p, "Two.").join(5); time.sleep(1.2); assert p.n == 57
+
+
+# --- the third review: a second answer or question while the first is said, after he has turned the knob
+@pytest.mark.parametrize("lag", LAGS)
+@pytest.mark.parametrize("his", [20, 40, 70])
+def test_the_knob_then_a_second_answer_queued_during_the_first(make, lag, his):
+    """Was: Bob's own voice was taken for his level. 20 became 17, 40 became 37, 70 became 75."""
+    p = make(); p.lag = lag; p.clip = 0.6 + 2 * lag; wake(); time.sleep(lag + 0.05); p.set(his / 80, "knob"); time.sleep(lag + 0.05)
+    a = answer(p); assert until(lambda: p.saying); time.sleep(lag + 0.1); b = answer(p, "Two."); a.join(8); b.join(8); time.sleep(1.2 + 2 * lag)
+    assert len(p.said) == 2 and p.said[0][1] == p.said[1][1]
+    assert p.n == his and volumes.last(RX) == pytest.approx(his / 80) and not duck._dips and not duck._owed
+
+
+@pytest.mark.parametrize("lag", LAGS)
+@pytest.mark.parametrize("his", [20, 40, 70])
+def test_the_knob_then_a_new_question_during_the_answer(make, lag, his):
+    p = make(); p.lag = lag; p.clip = 0.6 + 2 * lag; wake(); time.sleep(lag + 0.05); p.set(his / 80, "knob"); time.sleep(lag + 0.05)
+    a = answer(p); assert until(lambda: p.saying); time.sleep(lag + 0.1); wake(); a.join(8); time.sleep(lag + 0.1); b = answer(p, "Two."); b.join(8); time.sleep(1.2 + 2 * lag)
+    assert p.n == his and volumes.last(RX) == pytest.approx(his / 80) and not duck._dips and not duck._owed
