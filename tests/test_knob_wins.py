@@ -1,6 +1,7 @@
 """His last turn of the knob always wins (review of 2026-12-26: turned during an answer, then a new question, and it ended at the old level or at one of Bob's). The
 stand-in is the pair of test_stuck_receiver.py, with the time the real call takes to come back after the player's put-back."""
 import os
+import queue
 import threading
 import time
 
@@ -108,3 +109,46 @@ def test_after_a_restart_also_onto_a_level_of_bobs(make, monkeypatch, lag, his, 
     p.lag = lag; assert duck.recover() == 1 and until(lambda: p.n == 57); time.sleep(lag + 0.3)
     if a := duck._after.get(RX): a["end"] -= age
     turn(p, his); time.sleep(1.6 + lag); assert p.n == his[-1], p.hist
+
+
+@pytest.fixture
+def ordered(slow):
+    """Late reports in the order in which things happened, as Home Assistant sends them; the pair's own timers can overtake each other under load."""
+    pumps = []
+
+    def go(*a):
+        p, q = slow(*a), queue.Queue(); pumps.append(q)
+
+        def pump():
+            while (x := q.get()) is not None:
+                time.sleep(max(0.0, x[0] - time.time())); p.tell(x[1])
+
+        def set_(v, by="bob"):
+            p.n = round(v * 80); p.hist.append((by, p.n)); q.put((time.time() + p.lag, p.n)) if p.lag else p.tell(p.n)
+        threading.Thread(target=pump, daemon=True).start(); p.set = set_; return p
+    yield go
+    for q in pumps: q.put(None)
+
+
+ACROSS = [(gap, cut, n) for gap in (0.03, 0.06, 0.1, 0.15) for cut in (1, 2, 3, 4) for n in range(6 if os.environ.get("OMI_TEST_ALL") else 1)]
+
+
+@pytest.mark.parametrize("gap,cut,n", ACROSS)
+def test_he_turns_on_across_our_restore(ordered, gap, cut, n):
+    """A slow turn, and ours goes out after his `cut`-th click. The clicks before it are reported first, then ours: he is further on by then. He was at 11 and got 45."""
+    p = ordered(57); wake(); time.sleep(0.1); p.lag = 0.4
+    for i, k in enumerate([50, 48, 45, 30, 20, 11]):
+        if i == cut: threading.Thread(target=duck.on_turn_end, args=(T.PINE,), daemon=True).start()
+        p.steps(k); time.sleep(gap)
+    time.sleep(1.8); assert p.n == 11, p.hist
+
+
+@pytest.mark.parametrize("at", [0.05, 0.15, 0.3, 0.6])
+def test_he_turns_it_during_an_answer_and_a_second_one_waits(slow, at):
+    """The second answer looked at the level while the first one was being said, and took what it saw for his: 11 became 30 or 48."""
+    p = slow(48); p.clip = 1.2; wake(); ts = []
+
+    def later(s, f, *a): t = threading.Timer(s, f, a); ts.append(t); t.start()
+
+    def during(): p.during = None; later(at, turn, p, [30, 11]); later(at + 0.25, wake, OMI); later(at + 0.35, lambda: answer(p, "Two.", dev=OMI))
+    p.during = during; answer(p).join(8); [t.join(5) for t in ts]; time.sleep(3.5); assert right(p, 48, [11]), p.hist
