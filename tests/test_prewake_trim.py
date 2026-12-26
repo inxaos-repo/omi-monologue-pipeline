@@ -87,7 +87,7 @@ def test_eou_beats_messy_text_after_stitch():
     cs = [{"name": "pre", "start": t - 20, "end": t + 1, "received_at": t + 2},
           {"name": "cmd", "start": t + 1, "end": t + 3, "received_at": t + 3.2, "eou": True,
            "wake_stitch_pending": True}]
-    w = _w(t)
+    w = _w(t, "so anyway the dog Hey Bob next track please")
     assert responder.endpoint_reason(w, cs, t + 4.8) is None  # stitch still pending: wait for it
     cs[1]["wake_stitch_pending"] = False
     assert responder.endpoint_reason(w, cs, t + 3.5) is None  # inside the eou grace
@@ -95,3 +95,4 @@ def test_eou_beats_messy_text_after_stitch():
     d = responder.endpoint_debug({**w, "endpoint_reason": "eou"}, cs, t + 4.8)
     assert d["eou_seen"] and not d["stitch_pending"] and d["since_eou_s"] == pytest.approx(1.6)
     assert d["shape"] == "unfinished" and d["newest"] == "cmd"
+    assert responder.endpoint_reason(_w(t), cs, t + 4.8) is None  # "... and the": he is in the middle of a sentence

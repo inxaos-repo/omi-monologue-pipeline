@@ -10,6 +10,7 @@ Endpoints (all POST bodies raw, `Authorization: Bearer $OMI_INGEST_TOKEN` if set
   GET  /v1/transcripts/recent?minutes=15[&device=D]  recent chunk transcripts + latest Hey Bob question (recent.py)
   POST /v1/speak, /v1/speak/test, /v1/speak/played; GET /v1/speak/next, /v1/speak/audio  (speak.py)
   POST /v1/voice/text-turn             room speaker (HA Voice PE) turn: text in, Bob's spoken line out (room.py)
+  POST /v1/voice/hearing               room speaker: he goes on after a pause (room.on_hearing)
   GET/POST /v1/mode, POST /v1/mode/command, POST /v1/surface  (mode.py / surfaces.py)
   POST /v1/bridge-health?device=D       body = JSON health line (rssi, ram_q, spool, posts_ok, wake_*, ...)
   POST /v1/bridge-log?device=D          body = UTF-8 app log lines, appended to <intake>/../bridge-logs/D.log
@@ -418,13 +419,12 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 if u.path == "/v1/speak/test":
                     item = speak.enqueue_test(device)
                 elif u.path == "/v1/speak":
-                    from . import ledger
-                    why = ledger.device_cancelled(device)
+                    from . import ledger, room
+                    why = ledger.device_cancelled(room.plain(device))
                     if why:  # agent reply to a voice turn that turned out to be Telegram dictation
                         ledger.log("cancel", "dictation-agent-speak", device=device, text=str(data.get("text", ""))[:200])
                         return self._reply(200, {"ok": True, "dropped": "dictation"})
-                    from . import room
-                    to = room.misdirected(device)
+                    to = room.misdirected(device) if room.plain(device) == device else None  # with a tag it is the phone's own
                     if to:
                         log(f"speak for {device} answers a room turn -> {to}")
                         device = to
@@ -490,6 +490,16 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             log(f"room turn {r['turn_id']} on {device}: kind={r['kind']} chars={len(r['text'])} late={r['late']}")
             return self._reply(200, r)
 
+        def _hearing(self, body: bytes):
+            """POST /v1/voice/hearing {satellite, speaking}: bob_voice says that he goes on after a pause in the middle of a sentence, or that it is over."""
+            from . import room
+            try:
+                data = json.loads(body or b"{}")
+                room.on_hearing(str(data["satellite"])[:120], bool(data.get("speaking")))
+            except (ValueError, KeyError, TypeError) as e:
+                return self._reply(400, {"error": type(e).__name__})
+            return self._reply(200, {"ok": True})
+
         def _mode_post(self, u, body: bytes):
             """POST /v1/mode {mode, until?, minutes?, source?} (phone app toggle, main Bob, scripts);
             POST /v1/mode/command {text, source?} (raw phrase or /mode, /surface slash command);
@@ -552,10 +562,10 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             except ValueError:
                 return self._reply(400, {"error": "bad content-length"})
             if u.path == "/v1/ledger/event":
-                from . import ledger
+                from . import ledger, room as _room
                 try:
                     b = json.loads(self.rfile.read(min(n, 16384)) or b"{}")
-                    ev = ledger.admit(str(b.get("source") or "other"), b.get("device"), str(b.get("text") or ""),
+                    ev = ledger.admit(str(b.get("source") or "other"), _room.plain(b.get("device")), str(b.get("text") or ""),
                                       key=b.get("key"), ts=b.get("ts"), intent=b.get("intent"))
                 except (ValueError, TypeError) as e:
                     return self._reply(400, {"error": str(e)})
@@ -573,6 +583,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(400, {"error": "unknown target", "targets": musicmove.target_names()})
                 if j.get("dry"):
                     return self._reply(200, {"dry": True, "cmd": cmd, "plan": musicmove.plan(cmd, dry=True)})
+                from . import room
+                j["device"] = room.plain(j.get("device"))
                 ot = turns.open_turn(j.get("device"))
                 r = musicmove.execute(cmd, device=j.get("device") or (ot or {}).get("device"),
                                       turn_id=j.get("turn_id") or (ot or {}).get("turn_id"),
@@ -594,7 +606,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 if agent != "main" and (j.get("device") or room.recent()):  # drop the turn tag; unnamed -> room turn?
                     j["device"] = room.split(j.get("device"))[0] or (
                         None if _turns.open_turn(None) else room.recent())
-                ot = _turns.open_turn(j.get("device"))
+                ot = _turns.open_turn(room.plain(j.get("device")))
                 if agent not in ("voice", "main"):
                     agent = "voice"  # main Bob says so; a call that names nobody gets no extra rights
                 tid = j.get("turn_id") or (ot or {}).get("turn_id") if agent == "voice" else j.get("turn_id")
@@ -605,6 +617,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                                transcript=j.get("transcript") or (ot or {}).get("transcript"),
                                session_key=j.get("session_key"))
                 return self._reply(200, r)
+            if u.path == "/v1/voice/hearing":
+                return self._hearing(body)
             if u.path == "/v1/voice/text-turn":
                 return self._text_turn(self.rfile.read(n) if 0 < n <= 4096 else b"")
             if u.path in ("/v1/mode", "/v1/mode/command", "/v1/surface"):

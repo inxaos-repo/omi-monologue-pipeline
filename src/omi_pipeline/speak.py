@@ -294,9 +294,13 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     if not text:
         raise ValueError("empty text")
     from . import mode, room
+    from . import goon, spoken
+    tag = None
+    if room.is_personal(device):
+        device, tag = room.split(device)  # which question of the phone this answers
     if not mode.speech_allowed():
+        goon.answered(tag)
         return _silenced(room.split(device)[0], text, source)
-    from . import spoken
     full, long = text, len(text) > max_chars()
     if long:
         text = shorten(text, max_chars(), MORE_TEST if room.is_test(device) else MORE)
@@ -306,6 +310,8 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text, "full": full,
             "voice": voice or os.environ.get("OMI_TTS_VOICE", "bob"),
             "queued_at": time.time(), "source": source}
+    if source in ("api", "voice-answer") and not goon.line(device, tag, item):
+        return {**item, "held": True}
     if long:
         item["whole_sent"] = True
         threading.Thread(target=_send_whole, args=(item, full), daemon=True, name="speak-whole").start()
@@ -313,12 +319,13 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     big = None if source in aloud.NOT_ANSWERS else aloud.for_worn(device, text)
     with _cv:
         _expire(item["queued_at"])
+        item["aloud"] = bool(big)
         _items[item["id"]] = item
         if not big:
             _queue(item)
     turns.on_speak(device, item)
     if big:
-        aloud.start(big, text, lambda res, began, ended: _was_aloud(item, res, began, ended))
+        aloud.start(big, text, lambda res, began, ended: _was_aloud(item, res, began, ended), may=lambda: _begins(item))
         return item
     _render(item)
     return item
@@ -327,6 +334,29 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
 def _queue(item: dict) -> None:  # under _cv
     _queues.setdefault(item["device"], deque()).append(item["id"])
     _cv.notify_all()
+
+
+def _begins(item: dict) -> bool:
+    """The clip goes out now, and nothing can call it back: from here on it counts as said."""
+    with _cv:
+        item["begun"] = not item.get("taken")
+        return item["begun"]
+
+
+def take_back(item_id: str) -> bool:
+    """A line the phone hasn't fetched yet, or one the big speakers haven't begun (it may be cancelled already, because he spoke again): it isn't said."""
+    with _cv:
+        it = _items.get(item_id)
+        if it and it.get("aloud"):
+            it["taken"] = not it.get("begun")
+            return it["taken"]
+        q = _queues.get((it or {}).get("device") or "")
+        if not q or item_id not in q:
+            return False
+        q.remove(item_id)
+        _items.pop(item_id)
+    drop_prerender(item_id)
+    return True
 
 
 def _render(item: dict) -> None:
@@ -338,12 +368,14 @@ def _render(item: dict) -> None:
 def _was_aloud(item: dict, res: str, began: float, ended: float) -> None:
     """The room's big speakers had it. Only when it certainly wasn't sent does the phone say it."""
     from . import aloud, mode, turns
+    if item.get("taken"):  # he went on: goon.py has it
+        return turns.on_played(item["id"], None, None)
     if res == "not sent" and not mode.speech_allowed():
         _instead(item, "silent mode since")
         turns.on_played(item["id"], None, None)
     elif res == "not sent":
         with _cv:
-            item["queued_at"] = time.time()
+            item["queued_at"], item["aloud"] = time.time(), False
             _queue(item)
         _render(item)
     elif res == "said":

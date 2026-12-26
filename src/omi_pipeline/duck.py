@@ -437,11 +437,11 @@ def _talking(device: str) -> bool:
     """Bob's answer is still being said there."""
     if device.startswith(VOICE):
         return True  # release_voice always comes; the limit is OMI_DUCK_TALK_S
-    from . import room, speak
-    if speak.playing(device):
+    from . import responder, room, speak
+    if speak.playing(device) or responder.hearing(device):
         return True
     sat = room.speakers().get(room.split(device)[0], {}).get("satellite")
-    return bool(sat) and (_get(sat) or {}).get("state") == "responding"
+    return bool(sat) and (_get(sat) or {}).get("state") in ("responding", "listening")  # listening: he paused, and it hears him out
 
 
 def _timeout(entity: str) -> None:

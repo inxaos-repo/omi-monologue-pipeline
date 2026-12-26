@@ -112,6 +112,8 @@ def on_satellite(data: dict) -> None:
         _woke[dev] = time.time()
         from . import where
         where.note(dev, "wake", t=_woke[dev])
+    if dev and new != "listening":
+        _speaking.pop(dev, None)
     if not dev or not player(dev):
         return
     from . import duck, ledger
@@ -132,6 +134,24 @@ def listening_elsewhere() -> str | None:
         return None
     on = {s.get("entity_id") for s in haact._states_cache["states"] or [] if s.get("state") in ("listening", "processing")}
     return next((d for d, c in speakers().items() if c.get("satellite") in on and not is_test(d)), None)
+
+
+_speaking: dict[str, float] = {}  # speaker -> when it said that he goes on after a pause
+
+
+def on_hearing(satellite: str, speaking: bool, now: float | None = None) -> None:
+    """bob_voice: he paused in the middle of a sentence and goes on, or it is over."""
+    dev = next((d for d, c in speakers().items() if c.get("satellite") and c["satellite"] == satellite), None)
+    if dev and speaking:
+        _speaking[dev] = now or time.time()
+    elif dev:
+        _speaking.pop(dev, None)
+
+
+def speaking(now: float | None = None) -> str | None:
+    """A room speaker that he is talking to right now, by its own word. At most 15 s: a message can get lost."""
+    now = now or time.time()
+    return next((d for d, t in _speaking.items() if 0 <= now - t <= 15), None)
 
 
 def from_satellite(device: str, satellite: str | None) -> str:
@@ -158,6 +178,11 @@ def split(device: str | None) -> tuple[str, str | None]:
     """'voice-pe-t1a2b3c4d' -> ('voice-pe', '1a2b3c4d')."""
     m = _TAG.match(device or "")
     return (m.group(1), m.group(2)) if m else (device or "", None)
+
+
+def plain(device: str | None) -> str | None:
+    """'omi-phone-t1a2b3c4d' -> 'omi-phone': the tag only matters for what is said. A room speaker keeps its own."""
+    return split(device)[0] if device and is_personal(device) else device
 
 
 def is_test(device: str | None) -> bool:
@@ -409,6 +434,15 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if not test and aloud.own_words(where.room_of(device), text, began, now):
         print(f"[omi-room] {device}: heard Bob himself: {text!r}", flush=True)
         return {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
+    _speaking.pop(device, None)
+    if not test and responder.half(text):
+        # half a sentence here: whoever hears more of it answers, and nobody talks over him
+        other = ledger.taken(device, began or now - 3) or responder.still_hearing()
+        if other:
+            print(f"[omi-room] {device}: {text!r} left to {other}", flush=True)
+            responder._log({"ts": now, "device": device, "question": text, "kind": "dropped", "reason": f"half a sentence, {other} hears the rest",
+                            **({} if is_private(device) else {"shared": True})})
+            return {"text": "", "continue": False, "kind": "left", "turn_id": None, "late": False}
     t = {"id": uuid.uuid4().hex[:8], "device": device, "at": now, "open": True, "lines": [], "rec": None, "done": False, "private": is_private(device)}
     out = {"text": "", "continue": False, "kind": None, "turn_id": t["id"], "late": False}
     who = agent(device)  # changes with guest mode: nothing said to Damon alone may reach the shared agent
@@ -512,3 +546,4 @@ def reset() -> None:  # tests
         _turns.clear()
         _asked.clear()
         _last.clear()
+        _speaking.clear()
