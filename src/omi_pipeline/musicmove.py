@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.request
 
-from . import volumes
+from . import maqueues, volumes
 
 SPOTIFY = os.environ.get("OMI_SPOTIFY_ENTITY", "media_player.spotify_damon")
 LOFT_RX = "media_player.tx_nr686"
@@ -45,6 +45,8 @@ TARGETS = [
     (r"(?:the )?master bedroom", "Master Bedroom speaker", None, "the master bedroom"),
     (r"(?:the )?(?:master )?bathroom", "Master Bathroom Mini", None, "the bathroom"),
     (r"(?:the )?media ?room mini", "Media Room Mini", None, "the media room mini"),
+    # the Music Assistant app on his phone, not the Omi app that Bob talks through; in the car it plays there
+    (r"(?:the |my )?(?:phone|car|truck|pixel)", maqueues.PHONE, None, "your phone"),
 ]
 SINGLE = {t[1] for t in TARGETS[TARGETS.index(next(t for t in TARGETS if t[1] == "Patio Speakers")):]}
 # Spotify's name -> Music Assistant's, where they differ: "Media Room" is a receiver, and a TV and a small speaker are called much the same
@@ -141,7 +143,7 @@ def _base(name) -> str:
 
 
 def _at(name: str) -> str:
-    return name if name in ("downstairs", "upstairs") else f"{'on' if name == 'the patio' else 'in'} {name}"
+    return name if name in ("downstairs", "upstairs") else f"{'on' if name in ('the patio', 'your phone') else 'in'} {name}"
 
 
 def _to(name: str) -> str:
@@ -323,6 +325,8 @@ class _Levels:
     def of(cls, cmd: dict, ma: dict | None, get, call):
         if cmd.get("volume"):
             return cls([cmd["volume"][0]], cmd["volume"][1], get, call)
+        if cmd["source"] == maqueues.PHONE:
+            return cls([], None, get, call)  # his phone's volume is his own business
         return cls((list(_attr(ma, "group_members") or []) or [ma["entity_id"]]) if ma else [], None, get, call)
 
     def unknown(self) -> bool:
@@ -609,9 +613,97 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
             return f"Playing {where}, but only {got['items']} of the {had['items']} queued songs came along."
         return None
 
+    def whole_queue(q: dict, dest: dict) -> dict:
+        """The queue `q`, by Music Assistant itself: same songs, same song, same place. "Moved" only after looking."""
+        eid = ma["entity_id"] if ma else "media_player." + re.sub(r"\W+", "_", maqueues.PHONE.lower())
+        here = q["queue_id"] == dest["queue_id"]
+        if here and q.get("state") == "playing":
+            return {"ok": True, "already": True, "spoken": f"Already playing {where}."}
+        if levels.unknown() and (no := wake_up()):
+            return no
+        if gone := overtaken():
+            return gone
+        now = lambda: maqueues.find(maqueues.read(), queue_id=dest["queue_id"])  # noqa: E731
+        waiting = 0 if here else int(dest.get("items") or 0)
+        lost = f" That replaced the {waiting} songs that were waiting there." if waiting > 1 else " That replaced the song that was waiting there." if waiting else ""
+        spotify = was_playing
+        if spotify:  # the same song in two places: this one has the whole queue
+            if c("media_pause", SPOTIFY).get("gated"):
+                return refused
+            until(lambda x: x.get("state") != "playing", waits[0])
+        had, t0 = {**q, "at": maqueues.position(q)}, time.time()
+        if here:
+            r = start("media_play", eid, {}, "media_player", maqueues.sender("player_queues/play", queue_id=q["queue_id"]))
+        else:
+            r = start("transfer_queue", eid, {"source_player": q.get("display_name"), "auto_play": True}, "music_assistant",
+                      maqueues.sender("player_queues/transfer", source_queue_id=q["queue_id"], target_queue_id=dest["queue_id"], auto_play=True))
+        if r.get("gated"):
+            return refused
+        there = None
+        for k in range(12):  # an error can come although it did arrive
+            there = now() or there
+            if there and int(there.get("items") or 0) >= had["items"]:
+                break
+            if not r.get("ok") and k > 3 or overtaken():
+                break
+            sleep(0.5)
+            levels.lower()
+        arrived = bool(there) and int(there.get("items") or 0) > 0 and (here or r.get("ok") or int(there["items"]) >= had["items"])
+        if arrived and ma:
+            media._played("ma", eid)
+        look = get_state if ma and not phone else lambda e: maqueues.as_state(now())
+        playing = False
+        if r.get("ok") or arrived:
+            count = 0
+            for _ in range(20):
+                for _ in range(2):
+                    sleep(0.5)
+                    levels.lower()
+                count = count + 1 if _state(look, eid).get("state") == "playing" else 0
+                if count == 2:
+                    playing = True
+                    break
+        if not playing:
+            if gone := given_up():
+                return gone
+            back = maqueues.find(maqueues.read(), queue_id=q["queue_id"]) or {}
+            more = (" The whole queue is there now, but it doesn't play. Say play, or start it in the app." if arrived and not here else " It's still playing where it was." if back.get("state") == "playing" else
+                    " Your queue is still where it was." if maqueues.held(back) else "") + (" Spotify is paused." if spotify else "")
+            return {"ok": False, "error": r.get("error") or "target not playing", "spoken": f"Music Assistant couldn't {'start' if here or arrived else 'move'} it {where if here or arrived else _to(cmd['name'])}.{more}{lost if arrived else ''}"}
+        levels.settle()
+        got = now()
+        print(f"[omi-music] queue by Music Assistant: {had['items']} songs at {had.get('current_index')} -> {(got or {}).get('items')} at {(got or {}).get('current_index')}, "
+              f"{had['at']:.0f} s -> {maqueues.position(got) if got else -1:.0f} s", flush=True)
+        if here:
+            return {**done, "spoken": f"Playing {where}.", "service": "media_player.media_play", "entities": [eid]}
+        short = maqueues.came_along(had, got, time.time() - t0)
+        text = f"Playing {where}{short or ''}.{lost}" if short or lost else done["spoken"]
+        return {**done, "spoken": text, **({"note": text} if short or lost else {}), "service": "music_assistant.transfer_queue", "entities": [eid], "queue": {
+            "songs": (got or {}).get("items"), "of": had["items"], "song": maqueues.song(got or {}), "checked": bool(got)}}
+
+    # 0. what Music Assistant itself says, also about players that Home Assistant doesn't show
+    qs, phone = maqueues.read(), cmd["source"] == maqueues.PHONE
+    dest = maqueues.of_player(qs, ma, MA_NAME.get(_base(cmd["source"]), cmd["source"])) if qs else None
+    if phone and not (dest["available"] if dest else ma):
+        return {"ok": False, "error": "phone not connected", "spoken": "Your phone isn't connected to Music Assistant, so I left the music where it is. Open the Music Assistant app on it, then ask me again."}
+    if qs is not None:
+        found, old = maqueues.pick(qs, s, was_playing, media.last_music(), pickup_s())
+        if len(found) > 1:
+            names = " and ".join(str(q.get("display_name")) for q in found[:3])
+            return {"ok": False, "error": "several queues", "spoken": f"Music is {'playing' if found[0].get('state') == 'playing' else 'waiting'} in more than one place: {names}. I moved nothing."}
+        if found and old:
+            return {"ok": False, "error": "queue too old", "spoken": (
+                f"Your last queue stopped more than {pickup_s() / 3600:g} hours ago, so I didn't start it. Tell me what to play, or start it in the app.")}
+        if found:
+            if not dest or not dest.get("available") or not ma and not phone:
+                return {"ok": False, "error": "no such Music Assistant player", "spoken": f"Music Assistant can't reach {cmd['name']} right now, so I left the music where it is."}
+            return whole_queue(found[0], dest)
+        if phone and s.get("state") not in ("playing", "paused"):
+            return {"ok": False, "error": "nothing to carry over", "spoken": "I can't find any music to move to your phone. Name a song or a playlist."}
+
     # 1. Music Assistant's own queue: the one that plays, else the one he listened to last, also long after a pause
-    queue = [] if was_playing else media.ma_queues(st, "playing")
-    if not queue and not was_playing:
+    queue = [] if was_playing or qs is not None else media.ma_queues(st, "playing")
+    if not queue and not was_playing and qs is None:
         queue, old = left_off(st)
         if queue and old:
             return {"ok": False, "error": "queue too old", "spoken": (
@@ -656,7 +748,7 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
     src = next((x for x in srcs if x == cmd["source"]), None) or next((x for x in srcs if _base(x) == _base(cmd["source"])), None)
     if src and _attr(s, "source") == src and s.get("state") == "playing":
         return {"ok": True, "already": True, "spoken": f"Already playing {where}."}
-    if (src or not srcs) and not media.is_feed(s):  # a feed is no playback of its own; what it was fetching goes the third way
+    if (src or not srcs) and not media.is_feed(s) and not phone:  # a feed is no playback of its own; what it was fetching goes the third way
         src, asleep = src or cmd["source"], bool(ma) and sleeping(st, cmd)
         if asleep and (no := wake_up()):
             return no
