@@ -214,10 +214,17 @@ def _lower(d: dict, turn: int, until: float) -> None:
 _sent: dict[str, dict] = {}          # entity -> {to: our last level there, bobs: what may still be reported of the answer or dip, end, his}
 
 
+_lately: dict[str, list] = {}       # entity -> [(level, when)]: everything we sent there in the last seconds, each step of a fade as well
+
+
+_spoke: dict[str, tuple] = {}       # entity -> (the levels of the last answer there, when it was over): the player sets those itself
+
+
 def _went_out(d: dict, to: float | None) -> None:  # under _lock
     """The dip or answer is over (or only its clip is, and he is talking again). Home Assistant reports in order, so until it reports `to`, everything else is from
     before: the player's own put-back, or his knob. to = None: nothing was sent, only the put-back is still to come."""
-    s = _sent[d["entity"]] = {"entity": d["entity"], "to": to, "bobs": _levels(d), "end": time.time() + WAIT_S, "his": None}
+    s = _sent[d["entity"]] = {"entity": d["entity"], "to": to, "bobs": _levels(d) + (last[0] if (last := _spoke.get(d["entity"])) and time.time() - last[1] < 2 * WAIT_S else []),
+                               "end": time.time() + WAIT_S, "his": None}
     _later(WAIT_S, _his_after_all, s)
 
 
@@ -231,7 +238,7 @@ def _late_report(e: str, v: float) -> bool:  # under _lock
         if s["his"] is not None:
             _later(0, _his_after_all, s)
         return False
-    if _bobs(v, s["bobs"]):
+    if _bobs(v, s["bobs"]) or any(abs(v - x) <= EXACT for x, _ in _lately.get(e, [])):
         return True
     s["his"] = v
     if (d := _dips.get(e)) and not d.get("sent") and not d.get("cmd"):
@@ -466,6 +473,7 @@ def _set(entity: str, lvl: float, device: str | None, why: str) -> bool:
         with _lock:
             if (s := _sent.get(entity)) and s["to"] != lvl:
                 _sent.pop(entity)  # something newer goes out
+            _lately[entity] = [(x, t) for x, t in _lately.get(entity, []) if time.time() - t < 2 * WAIT_S] + [(lvl, time.time())]
             if (f := _pending(entity)) and not f["on"]:  # comes after the steps still to be reported
                 f["sent"].append((lvl, time.time()))
         r = haact.call("media_player", "volume_set", {"volume_level": lvl}, entities=[entity], path="fast",
@@ -765,6 +773,7 @@ def release_voice(entity: str, key: str) -> None:
             d["holders"].discard(key)
             by_hand = d.pop("by_hand", None)
             turned = d.get("turned")
+            _spoke[entity] = (_levels(d), time.time())
             waits = d.get("raised") and not d.get("back")  # the player's put-back isn't reported yet
             for k in ("raised", "back", "sent", "turned"):
                 d.pop(k, None)
@@ -1060,6 +1069,8 @@ def reset() -> None:  # tests
     for s in _sent.values():
         s["his"] = None
     _sent.clear()
+    _lately.clear()
+    _spoke.clear()
     _after.clear()
     _hand.clear()
     for f in _fades.values():
