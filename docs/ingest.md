@@ -118,6 +118,8 @@ Three days of measuring which speech without a wake word is meant for Bob or abo
 - On: `OMI_THINK_ALOUD=1` (default off). It runs in its own process and starts counting at the first start; a restart doesn't make it longer. Off for good: remove the setting. Off at once: `off` below.
 - Every piece that isn't music, Bob's voice, a wake turn, another assistant or known junk goes to Claude once (`OMI_THINK_ALOUD_MODEL`), with Damon's latest chat messages, the latest voice requests and the name of the open board. No cost cap; the cost per day is in the report.
 - Speech for someone else, TV and work calls: counted, no text. Guest mode, silent mode and "not now": nothing at all.
-- Private: `/data/think-aloud` (700/600), not on the review page. Deleted 7 days after the trial, also when the setting has been removed.
+- Private, on its own volume: `OMI_THINK_ALOUD_DIR` must be a mount that isn't the `/data` volume, because the nightly backup and the storage host's snapshots keep copies for about three months. Missing or not mounted: the trial stays off, it never falls back to `/data`. The volume must be left out of both.
+- Deleted 7 days after the trial by the main process, also when the switch is off or the trial's process has died. Keep `OMI_THINK_ALOUD_DIR` and the volume until then. If `state.json` can't be read, the trial is over and the words go 7 days after the last day it wrote.
+- Off, guest mode and silent mode are looked at by when he spoke and again before anything is written; pieces still waiting are let go.
 
 In the pod: `python -m omi_pipeline.thinkaloud status | report [--day 2026-12-26] [--text] | off [2h] | on | mark <id> right|wrong | missed "2026-12-26 10:05"`. `report` only reads; `--text` shows his words.

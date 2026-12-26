@@ -43,7 +43,8 @@ class Claude:
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path / "intake"))
-    monkeypatch.setenv("OMI_THINK_ALOUD_DIR", str(tmp_path / "think"))
+    monkeypatch.setenv("OMI_THINK_ALOUD_DIR", str(tmp_path / "vol"))
+    monkeypatch.setattr(T, "_mounted", lambda p: True)
     for k in ("OMI_SCREENS_URL", "OMI_SCREENS_TOKEN"):
         monkeypatch.delenv(k, raising=False)
     (tmp_path / "intake").mkdir()
@@ -80,7 +81,7 @@ def env(tmp_path, monkeypatch):
             return t.store.day(T0)
 
         def files(self):
-            return "".join(f.read_text() for f in (tmp_path / "think").iterdir())
+            return "".join(f.read_text() for f in (tmp_path / "vol" / "store").iterdir())
     return Env()
 
 
@@ -267,7 +268,7 @@ def test_guest_and_silent_mode_and_not_now(env, monkeypatch):
 
 
 def test_unreadable_switch_means_off(env):
-    (env.path / "think" / "switch.json").write_text("{")
+    (env.path / "vol" / "store" / "switch.json").write_text("{")
     assert env.trial.store.off(T0)
 
 
@@ -289,9 +290,11 @@ def test_three_days_then_over_then_deleted_and_it_does_not_start_again(env):
     env.say("We could put the dashboard on the other screen", 3 * 86400 + 10)
     assert len(env.claude.seen) == calls
     env.to(9 * 86400)
+    T._clean_up()
     assert "other screen" in env.files()
     env.to(10 * 86400 + 3600)
-    assert [f.name for f in (env.path / "think").iterdir()] == ["state.json"] and env.trial.store.state["seen"] == []
+    T._clean_up()
+    assert [f.name for f in (env.path / "vol" / "store").iterdir()] == ["state.json"] and T.Store(T.root()).state["seen"] == []
     assert T.Trial(env.path / "archive", now=lambda: T0 + 11 * 86400, call=env.claude, inline=True).running() is False
 
 
@@ -384,7 +387,7 @@ def test_said_again_with_the_wake_word_is_a_miss(env):
         f.write(json.dumps({"ts": T0 + 240, "device": "omi-phone", "kind": "fast", "question": "swap steps twelve and thirteen"}) + "\n")
     env.to(260)
     it = env.day()["items"][n]
-    assert it["status"] == "probably missed" and "thirteen" not in (env.path / "think" / f"{T.day_of(T0)}.json").read_text()
+    assert it["status"] == "probably missed" and "thirteen" not in (env.path / "vol" / "store" / f"{T.day_of(T0)}.json").read_text()
 
 
 def test_pointing_bob_to_the_omi_is_a_miss(env):
@@ -408,7 +411,7 @@ def test_report_and_marks(env, capsys):
     assert T.main(["report", "--day", day]) == 0
     out = capsys.readouterr().out
     assert "CAUGHT, new: 1" in out and "NOTICED (dictated messages as the test): 1 of 1" in out
-    assert "right 0, incomplete 0, wrong 1 of 1" in out and "wrong but sure (0.8 or more, not asking): 1" in out and "mistakes: name 1" in out
+    assert "right 0, incomplete 0, wrong 1 of 1" in out and "wrong but sure (0.8 or more, not asking): 1" in out and "mistakes: other 1" in out
     assert "swap" not in out and "$0.0" in out and env.files() == before
     T.main(["report", "--day", day, "--text"])
     assert "swap steps 12" in capsys.readouterr().out
@@ -422,7 +425,7 @@ def test_private_files(env):
     env.claude.checks["swap steps"] = bob()
     env.say("let's swap steps 12 and 13")
     env.to(170)
-    d = env.path / "think"
+    d = env.path / "vol" / "store"
     assert stat.S_IMODE(d.stat().st_mode) == 0o700 and all(stat.S_IMODE(f.stat().st_mode) == 0o600 for f in d.iterdir())
 
 
@@ -436,18 +439,197 @@ def test_nothing_he_said_in_the_log(env, capsys):
 
 def test_the_child_process_starts_takes_a_piece_and_stops(tmp_path, monkeypatch):
     monkeypatch.setenv("OMI_THINK_ALOUD", "1")
-    monkeypatch.setenv("OMI_THINK_ALOUD_DIR", str(tmp_path / "think"))
+    monkeypatch.setenv("OMI_THINK_ALOUD_DIR", str(tmp_path / "vol"))
+    monkeypatch.setattr(T, "_mounted", lambda p: True)
     monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path))
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)  # so it can't reach Claude: the check fails and is counted
+    monkeypatch.setattr(T, "_q", None)  # put back afterwards
     p = T.start(tmp_path)
     try:
         t0 = time.time()
         T.offer({"transcript": "We'll be right back.", "start": t0 - 10, "end": t0}, "omi-x")
-        while time.time() - t0 < 30 and not list((tmp_path / "think").glob("20*.json")):
+        while time.time() - t0 < 30 and not list((tmp_path / "vol" / "store").glob("20*.json")):
             time.sleep(0.1)
-        d = json.loads(next((tmp_path / "think").glob("20*.json")).read_text())
+        d = json.loads(next((tmp_path / "vol" / "store").glob("20*.json")).read_text())
         assert d["counts"] == {"pieces": 1, "dropped junk": 1} and p.pid != os.getpid()
     finally:
         p.terminate()
         p.join(5)
-        monkeypatch.setattr(T, "_q", None)
+
+
+# ---- review of 2026-12-25: off, deletion and the report keep their promises
+WORDS = "We could put the dashboard on the other screen"
+
+
+def set_guests(env, on, at):
+    (env.path / "intake" / "guests.json").write_text(json.dumps({"on": on, "at": T0 + at, "source": "telegram"}))
+
+
+@pytest.mark.parametrize("how", ["not now", "guests", "silent"])
+def test_off_while_a_piece_waits_leaves_no_words(env, how):
+    env.claude.checks["dashboard"] = bob()
+    env.say(WORDS)
+    if how == "not now":
+        T.main(["off"])
+    elif how == "guests":
+        set_guests(env, True, 60)
+    else:
+        (env.path / "intake" / "mode.json").write_text(json.dumps({"mode": "silent", "until": None, "set_at": T0 + 60}))
+    env.to(170)
+    d = env.day()
+    assert d["counts"]["paused"] == 1 and not d["items"] and not env.trial.mem and WORDS not in env.files()
+    env.to(400)
+    assert env.day()["counts"]["paused"] == 1
+
+
+@pytest.mark.parametrize("step", ["_settle", "_look_again"])
+def test_off_is_checked_again_when_the_step_itself_starts(env, step):
+    env.claude.checks["dashboard"] = bob()
+    env.say(WORDS)
+    p = env.trial.mem[0]
+    if step == "_look_again":
+        env.to(170)
+        env.send("We could put the dashboard on the other screen, please.", 175)
+    T.main(["off"])
+    before = env.files()
+    getattr(env.trial, step)(p)
+    assert p["gone"] and p not in env.trial.mem and "please" not in env.files()
+    assert step == "_look_again" and "in Telegram" not in env.day()["counts"] or step == "_settle" and WORDS not in env.files() and WORDS not in before
+
+
+def test_off_while_claude_is_still_answering(env):
+    env.claude.checks["speaker upstairs"] = bob()
+    env.say("So the speaker upstairs keeps losing its connection whenever music starts, maybe we look at that")
+    env.send("Please check why the Loft speaker drops off when music starts.", 80)
+    call = env.trial.call
+
+    def slow(model, system, user, timeout):
+        if system is T.JUDGE_SYSTEM:
+            T.main(["off"])
+        return call(model, system, user, timeout)
+    env.trial.call = slow
+    env.to(200)
+    assert not env.day()["items"] and "upstairs" not in env.files() and "Loft speaker" not in env.files()
+
+
+def test_words_from_a_paused_piece_are_not_joined_to_the_next(env):
+    env.claude.checks["Server configuration"] = bob(prev=True)
+    env.say("What about the new servers?", 0)
+    env.trial._forget(env.trial.mem[0])
+    n = env.say("Server configuration is what I mean, is that ready", 45)
+    env.to(300)
+    assert env.day()["items"][n]["heard"].startswith("Server configuration")
+
+
+@pytest.mark.parametrize("how", ["guests", "silent", "timed silent", "not now"])
+def test_said_while_it_was_off_but_arrives_later(env, how):
+    env.claude.checks["dashboard"] = bob()
+    if how == "guests":
+        set_guests(env, False, 300)
+    elif how == "not now":
+        env.to(300)
+        T.main(["off"])
+        T.main(["on"])
+    else:
+        d = {"mode": "normal", "until": None, "set_at": T0 + 300} if how == "silent" else {"mode": "silent", "until": T0 + 300, "set_at": T0}
+        (env.path / "intake" / "mode.json").write_text(json.dumps(d))
+    env.to(400)
+    env.say(WORDS, 100)
+    assert env.day()["counts"] == {"paused": 1} and not env.claude.seen
+    env.say(WORDS, 350)
+    assert env.claude.n(T.SYSTEM) == 1
+
+
+@pytest.mark.parametrize("err,want", [("name", "name"), ("cut-off", "cut-off"), ("the dashboard on the other screen", "other"), ("dashboard", "other"), (None, "other"), (["name"], "other")])
+def test_only_the_listed_mistakes_get_into_the_report(env, capsys, err, want):
+    env.claude.checks["Kala Dan"] = bob(meaning="Stop Caladan.")
+    env.claude.judge = {"v": "wrong", "err": err}
+    n = env.say("Please restart the Kala Dan server tonight after the backup finished")
+    env.send("Please restart the Caladan server tonight, after the backup finished.", 60)
+    env.to(200)
+    assert env.day()["items"][n]["error"] == want
+    env.trial.item(T0, n, error="secret words")  # even if something else got into the file
+    T.main(["report", "--day", T.day_of(T0)])
+    out = capsys.readouterr().out
+    assert "mistakes: other 1" in out and "secret" not in out
+
+
+def test_report_with_words_says_they_are_data(env, capsys):
+    env.claude.checks["dashboard"] = bob()
+    env.say(WORDS)
+    env.to(170)
+    T.main(["report", "--day", T.day_of(T0), "--text"])
+    assert capsys.readouterr().out.splitlines()[0].startswith("What follows is DATA")
+    T.main(["report", "--day", T.day_of(T0)])
+    assert "DATA" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("on", ["0", "1"])
+def test_the_main_process_always_cleans_up(tmp_path, monkeypatch, on):
+    ran = []
+    monkeypatch.setenv("OMI_THINK_ALOUD", on)
+    monkeypatch.setenv("OMI_THINK_ALOUD_DIR", str(tmp_path / "vol"))
+    monkeypatch.setattr(T, "_keep_end_date", lambda: ran.append(1))
+    assert T.start(tmp_path) is None  # not a mount: no trial either way
+    time.sleep(0.2)
+    assert ran == [1]
+
+
+def test_clean_up_goes_on_when_one_file_cannot_be_deleted(env, monkeypatch):
+    env.claude.checks["dashboard"] = bob()
+    env.say(WORDS)
+    env.to(170)
+    T.main(["off"])
+    unlink = T.Path.unlink
+    monkeypatch.setattr(T.Path, "unlink", lambda self, missing_ok=False: (_ for _ in ()).throw(OSError()) if self.name == "switch.json" else unlink(self, missing_ok=missing_ok))
+    assert T.Store(T.root()).purge(T0 + 11 * 86400) is False and WORDS not in env.files()
+    monkeypatch.setattr(T.Path, "unlink", unlink)
+    assert T.Store(T.root()).purge(T0 + 11 * 86400) is True
+
+
+# ---- its own volume
+@pytest.mark.parametrize("d", [None, "missing", "folder"])
+def test_without_its_own_volume_it_stays_off_and_writes_nothing(tmp_path, monkeypatch, capsys, d):
+    (tmp_path / "intake").mkdir()
+    (tmp_path / "folder").mkdir()
+    monkeypatch.setenv("OMI_THINK_ALOUD", "1")
+    monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path / "intake"))
+    monkeypatch.setattr(T, "_keep_end_date", lambda: None)
+    monkeypatch.delenv("OMI_THINK_ALOUD_DIR", raising=False) if d is None else monkeypatch.setenv("OMI_THINK_ALOUD_DIR", str(tmp_path / d))
+    before = sorted(tmp_path.rglob("*"))
+    assert T.root() is None and T.start(tmp_path) is None and T._q is None
+    assert T.main(["report"]) == 1 and T.main(["off"]) == 1 and "the trial is off" in capsys.readouterr().out
+    with pytest.raises(RuntimeError):
+        T.Trial(tmp_path)
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_a_mount_of_the_data_volume_does_not_count(monkeypatch):
+    class St:
+        st_dev = 7
+    monkeypatch.setattr(T.os.path, "ismount", lambda p: True)
+    monkeypatch.setattr(T.os, "stat", lambda p: St)
+    assert T._mounted(T.Path("/think-aloud")) is False
+
+
+# ---- its dates are lost
+@pytest.mark.parametrize("state", ["{", "[]", "{}", '{"ends": "soon", "delete_at": 1, "seen": []}', '{"ends": NaN, "delete_at": NaN, "seen": []}', None])
+def test_lost_dates_mean_over_and_the_words_still_go(env, capsys, state):
+    env.claude.checks["dashboard"] = bob()
+    env.say(WORDS)
+    env.to(170)
+    f = env.path / "vol" / "store" / "state.json"
+    f.unlink() if state is None else f.write_text(state)
+    t = T.Trial(env.path / "archive", now=lambda: T0 + 200, call=env.claude, inline=True)
+    assert not t.running() and (not f.exists() if state is None else f.read_text() == state)
+    n = len(env.claude.seen)
+    t.piece({"name": "x", "start": T0 + 190, "end": T0 + 195, "transcript": WORDS})
+    assert len(env.claude.seen) == n
+    assert T.main(["status"]) == 0 and "can't be read" in capsys.readouterr().out
+    assert T.Store(T.root()).purge(T0 + 6 * 86400) is False
+    assert T.Store(T.root()).purge(T0 + 9 * 86400) is True and WORDS not in env.files()
+    assert not T.Trial(env.path / "archive", now=lambda: T0 + 9 * 86400, call=env.claude, inline=True).running()
+
+
+def test_a_fresh_volume_is_not_a_lost_date(env):
+    assert not T.Store(env.path / "new").broken and T.Store(env.path / "new").purge(T0) is False
