@@ -435,7 +435,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         from . import ownwords
         his = "" if aloud.own_words(where.room_of(device), text, began, now) else ownwords.heard(device, text, began or now - 15, now)
         if his != text and not ownwords.enough(his):
-            ownwords.note(device, text, "", began or now - 15, now, f"only {his!r} was left, and that asks for nothing" if his else "Bob was saying it")
+            ownwords.note(device, text, "", began or now - 15, now, "what was left asks for nothing" if his else "Bob was saying it")
             print(f"[omi-room] {device}: heard Bob himself: {text!r}" + (f", and only {his!r} of his" if his else ""), flush=True)
             return {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
         text = his
