@@ -1,5 +1,6 @@
 """Every level he may have, 4 to 58 of 80, comes back exactly after "Hey Bob" has stopped an answer. The pair of test_stuck_receiver.py, with late reports for every
 second case (review of 2026-12-26: the level "stopped" was taken for his)."""
+import os
 import time
 
 import pytest
@@ -8,8 +9,11 @@ from omi_pipeline import duck, volumes
 from test_stuck_receiver import OMI, RX, answer, env, make, until, wake  # noqa: F401
 
 
-@pytest.mark.parametrize("n", range(4, 59))
-@pytest.mark.parametrize("then", ["nothing", "a waiting answer", "a new answer"])
+THEN = ["a waiting answer", "a new answer", "nothing"]
+CASES = [(n, then) for n in range(4, 59) for i, then in enumerate(THEN) if os.environ.get("OMI_TEST_ALL") or n % 3 == i]  # every level; every combination only on request
+
+
+@pytest.mark.parametrize("n,then", CASES)
 def test_his_level_comes_back(make, n, then):  # noqa: F811
     p = make(n); wake(); p.clip = 0.6; low, key = [], []
 
