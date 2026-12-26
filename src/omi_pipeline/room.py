@@ -478,6 +478,10 @@ def reply_device(device: str) -> str:
         return f"{t['device']}-t{t['id']}" if t else device
 
 
+def is_nothing(text: str) -> bool:
+    return text.strip().lower().strip(".") == NOTHING
+
+
 def offer(item: dict) -> bool:
     """A line Bob wants said in the room. True if a waiting turn took it; False = too late, not played."""
     dev, tag = split(item["device"])
@@ -491,6 +495,12 @@ def offer(item: dict) -> bool:
         elif tag in _void:
             item["late_to"] = "not said: another version of the question was answered"
             return False
+    if not ok and is_nothing(item.get("full") or item["text"]):
+        item["late_to"] = "not said: nothing was asked"  # after "Still working on it": the turn is over, and there is nothing to tell
+        if not (t and t["open"]):  # never a newer turn
+            from . import turns
+            turns.end(dev, "nothing-asked")
+        return False
     if not ok and one_brain(dev) and not is_test(dev) and item.get("source") == "api":
         item["late_to"] = late(dev, item.get("full") or item["text"], say=item["text"])
     elif not ok and not is_test(dev) and item.get("source") not in ("api", "voice-ack"):
@@ -835,7 +845,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if replaced:
         return {**out, "kind": "superseded"}
     out["text"] = _text(t["lines"])
-    if out["text"].strip().lower().strip(".") == NOTHING or out["late"] and unsure:  # nothing was asked, and nothing runs
+    if is_nothing(out["text"]) or out["late"] and unsure:  # nothing was asked, and nothing runs
         print(f"[omi-room] {device}: nothing asked in {guests.words(text)}", flush=True)
         turns.end(device, "nothing-asked")  # if the agent says something after all, late() says it
         return {**out, "text": "", "kind": "nothing", "late": False}
@@ -844,7 +854,8 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if out["text"] and t.get("also"):
         out["text"] += " " + t["also"]
     if out["late"]:
-        out["text"] = (LATE_ONE if one_brain(device) else LATE) if mode.speech_allowed() else ""
+        # Not if he has asked something elsewhere meanwhile: it would talk over that. The answer itself still comes when it is there.
+        out["text"] = (LATE_ONE if one_brain(device) else LATE) if mode.speech_allowed() and not where.newer_elsewhere(device, t["at"]) else ""
     elif kind == "error" and not out["text"]:
         out["text"] = "Sorry, something went wrong." if mode.speech_allowed() else ""
     elif kind == "mode" and not out["text"] and mode.speech_allowed():

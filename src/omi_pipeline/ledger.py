@@ -175,9 +175,14 @@ _OPPOSITE = [({"on"}, {"off"}), ({"up", "louder", "increase", "raise"}, {"down",
 _NOISE = {"", "you", "thank you", "thanks for watching", "thank you for watching", "bye", "bye bye", "so", "uh", "um", "hmm", "mm", "oh", "ah", "the", "i", "a", "and"}
 
 
+# The end of a video, made up from near silence: 50 times in four weeks of background recordings, nearly always word for word. Only as the whole sentence.
+_INVENTED = re.compile(r"(?:and |so )?(?:we ?ll|i ?ll|we will|i will) see you (?:in the )?next (?:time|video|one)")
+
+
 def noise(text: str) -> bool:
     """What the transcriber makes of music or silence. "Stop", "yes" and the like are words he says."""
-    return norm(text) in _NOISE
+    n = norm(text)
+    return n in _NOISE or bool(_INVENTED.fullmatch(n))
 
 
 def difference(a: str, b: str) -> str | None:

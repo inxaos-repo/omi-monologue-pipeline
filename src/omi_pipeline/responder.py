@@ -180,7 +180,8 @@ class OpenClawAnswer:
                 + (f"\n{mc}\n" if (mc := media_context(device)) else "")
                 + (f"\n{log}\n" if (log := said.note(question, device)) else "")
                 + (f"\n{cal}\n" if cal else "")
-                + ("\nThis may be no request at all: noise, a scrap of talk, a line of a song. Then do nothing and speak exactly: (nothing)\n" if room.is_room(device) and room.doubtful(question) and not context.strip() else "")
+                + ("\nThis may be no request at all. Only if it is clearly noise, a scrap of talk with someone else or a line of a song: do nothing and speak exactly: (nothing)\nIf he could be asking or telling you something (\"It's too dark in here.\", \"I need a reminder ...\"), handle it as usual; if unsure, ask him in one short question.\nNever end without speaking: nobody would know that you are done, and the speaker would say you are still working on it.\n"
+                   if room.is_room(device) and (room.doubtful(question) or not versions.request(question)) and not context.strip() else "")
                 + f"\nThey said: {question}")
 
     def prompt(self, question: str, context: str, device: str) -> str:
