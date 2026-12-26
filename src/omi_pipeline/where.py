@@ -127,6 +127,13 @@ def newer(room: str | None, since: float) -> bool:
         return max(_went.get(WORN, 0), _went.get(key(room), 0)) > since
 
 
+def newer_elsewhere(device: str, since: float) -> bool:
+    """Has he asked something since then at another speaker, or at the one he wears?"""
+    own = key(room_of(device))
+    with _lock:
+        return any(t > since for k, t in _went.items() if k != own)
+
+
 def newer_anywhere(since: float) -> bool:
     with _lock:
         return max(_went.values(), default=0) > since
