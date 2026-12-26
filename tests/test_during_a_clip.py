@@ -51,6 +51,7 @@ class Real:
 def ma(monkeypatch, tmp_path):
     r = Real(); clips.reset(); monkeypatch.setenv("OMI_CLIP_AFTER_S", "0.02"); monkeypatch.setenv("OMI_HASS_URL", "http://ha"); monkeypatch.setenv("OMI_HASS_TOKEN", "t"); monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path)); monkeypatch.setenv("OMI_TELEMETRY_DIR", str(tmp_path))
     monkeypatch.setattr(haact, "_default_call", r.call); monkeypatch.setattr(haact, "states", r.states); monkeypatch.setitem(haact._states_cache, "states", r.states()); media._last = None
+    monkeypatch.setattr(haact, "_state_of", lambda e: next((s for s in r.states() if s["entity_id"] == e), None))
     yield r
     clips.reset()
 

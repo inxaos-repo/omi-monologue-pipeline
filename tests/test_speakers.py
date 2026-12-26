@@ -137,6 +137,8 @@ def loft(monkeypatch, tmp_path):
         calls.append((e, service, data.get("volume_level")))
         if service == "volume_set":
             st[e] = (st[e][0], data["volume_level"])
+        if service in ("media_pause", "media_stop") and e in st:  # "Paused." is only said once it has stopped
+            st[e] = ("paused" if service == "media_pause" else "idle", st[e][1])
         return {}
     one = lambda e: {"entity_id": e, "state": st[e][0], "attributes": {"volume_level": st[e][1]}}  # noqa: E731
     for k, v in {"OMI_DUCK": "1", "OMI_HASS_URL": "http://ha", "OMI_HASS_TOKEN": "t", "OMI_VOLUME_OF": json.dumps({MA: RX}),
@@ -144,6 +146,7 @@ def loft(monkeypatch, tmp_path):
         monkeypatch.setenv(k, v)
     from omi_pipeline import media
     monkeypatch.setenv("OMI_INTAKE_DIR", str(tmp_path)); media.remember(None)
+    monkeypatch.setenv("OMI_PAUSED_MARGIN_S", "0")  # these answer within 0.1 s; the margin is tested in test_paused_really.py
     duck.reset(); duck._getter, duck._caller = one, call
     monkeypatch.setattr(haact, "_default_call", call); monkeypatch.setattr(haact, "states", lambda **k: [one(e) for e in st]); monkeypatch.setattr(haact, "state_of", one)
     yield st, calls
@@ -341,7 +344,7 @@ def test_with_the_loft_paused_the_tv_is_meant(fed, sp):
     put, st, calls = fed
     go = lambda c: media.execute({"cmd": c}, device=PE)  # noqa: E731
     put(SP, sp); put(MA, "paused"); put(TV, "playing", app_id="youtube")
-    assert go("pause")["entity"] == TV and go("volume_up")["entity"] == TV and calls == [(TV, "media_pause", None), (TV, "volume_set", 0.6)]
+    assert go("pause")["entity"] == TV; st[TV] = ("playing", st[TV][1]); assert go("volume_up")["entity"] == TV and calls == [(TV, "media_pause", None), (TV, "volume_set", 0.6)]
     assert st[RX][1] == 0.6
     put(TV, "off")
     assert go("play")["entity"] == MA
