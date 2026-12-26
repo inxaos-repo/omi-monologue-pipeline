@@ -137,15 +137,21 @@ def test_the_old_way_without_a_stamp(v, monkeypatch):
 
 
 # --- the other way round: Bob asked something in the living room, its microphone opens by itself, and the phone talks (06:26:07: "What's that?")
-def reopens(v, m, phone=(65.1, 67.9), text="What's that?", wake=False):
+def reopens(v, m, phone=(65.1, 67.9), text="What's that?", wake=False, after=0.1):
     sat(m, v, 59.9, "responding"); room._asked[PE] = {"id": "x", "turn": "x", "text": BOB, "at": v.at(66), "until": v.at(156)}
     if phone:
         clocked(m, v, phone[0]); i = speak.enqueue(PHONE, "On it, one sec.", source="api"); assert speak.next_item(PHONE, 0)["id"] == i["id"]
     sat(m, v, 67.2, "idle")
     if wake: sat(m, v, 69.0, "listening")
-    else: sat(m, v, 67.3, "listening")
+    else: sat(m, v, 67.2 + after, "listening")
     if phone: clocked(m, v, phone[1]); speak.on_played(i["id"], {"played_ms": 2000, "bytes": 1})
     sat(m, v, 69.9, "processing"); clocked(m, v, 70.0); return room.run(PE, text, be=v.agent, wait=0.05)
+
+
+@pytest.mark.parametrize("after,his", [(0.07, False), (0.5, False), (0.7, True), (1.2, True)])
+def test_right_after_the_question(v, monkeypatch, after, his):
+    """By itself it opens at once (0.07 s in Home Assistant's history). Later than 0.6 s it was "Hey Bob", also when Bob had asked something."""
+    reopens(v, monkeypatch, text="The open items for the lights.", after=after); assert bool(asked(v)) is his
 
 
 def test_the_room_microphone_that_opened_by_itself(v, monkeypatch):
@@ -212,3 +218,7 @@ def test_hey_bob_over_a_question_of_his(v, monkeypatch):
     m = monkeypatch; sat(m, v, 59.9, "responding"); room._asked[PE] = {"id": "x", "turn": "x", "text": BOB, "at": v.at(59.9), "until": v.at(156)}; sat(m, v, 61.5, "listening")
     clocked(m, v, 62.0); i = speak.enqueue(PHONE, "On it, one sec.", source="api"); speak.next_item(PHONE, 0); clocked(m, v, 64); speak.on_played(i["id"], {"played_ms": 1900, "bytes": 1})
     sat(m, v, 64.2, "processing"); clocked(m, v, 64.3); room.run(PE, "The open items for the lights.", be=v.agent, wait=0.05); assert asked(v) == ["The open items for the lights."]
+
+
+@pytest.fixture(autouse=True)
+def no_wait_before_on_it(monkeypatch): monkeypatch.setenv("OMI_UNCLEAR_ACK_S", "0")

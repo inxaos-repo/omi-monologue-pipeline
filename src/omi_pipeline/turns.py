@@ -134,6 +134,12 @@ def wake_or_recording(device: str) -> tuple[float, float] | None:
         return t.get("chunk_recv", t["endpoint"]) - 14, t["endpoint"]
 
 
+def asked_at(device: str) -> float | None:
+    """When the open request was complete."""
+    with _lock:
+        return ((_open.get(device) or {}).get("_t") or {}).get("endpoint")
+
+
 def waiting() -> list[str]:
     """Devices whose request has no answer yet."""
     with _lock:

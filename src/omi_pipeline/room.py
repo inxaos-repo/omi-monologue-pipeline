@@ -122,9 +122,14 @@ def busy() -> str | None:
         return next((d for d, t in _turns.items() if t["open"] and not is_test(d)), None)
 
 
-def hearing() -> list[str]:
-    """Speakers that listen, or whose words are being worked out. 30 s at most: an event may be missed."""
-    return [d for d, (s, t) in list(_sat.items()) if s in ("listening", "processing") and time.time() - t < 30]
+def hearing(asked: float | None = None) -> list[str]:
+    """Speakers that listen, or whose words are being worked out. For no longer than they can: an event may be missed, or a speaker hangs.
+    asked = when his last request was complete: a speaker that woke before it and still listens 5 s later has nothing to add to it."""
+    now, out = time.time(), []
+    for d, (s, t) in list(_sat.items()):
+        if s == "processing" and now - t < 30 or s == "listening" and now - t < EAR_MAX and not (asked and t <= asked and now - asked >= _f("OMI_ROOM_TAKES_S", "5")):
+            out.append(d)
+    return out
 
 
 # --- one sentence, several microphones: the one he wears says WHAT, the room speaker he stands at answers
@@ -177,6 +182,7 @@ def taken_over(phone: str) -> bool:
 def answers_for(item: dict) -> bool:
     """The phone's answer is ready: is a room speaker there to say it? Decided now, not when he asked. True = that one says it, or the phone does after all when
     the speaker's turn doesn't end in time."""
+    from . import turns
     dev = beside(item["device"])
     if not dev:
         return False
@@ -184,16 +190,19 @@ def answers_for(item: dict) -> bool:
     with _cv:
         t = _turns.get(dev)
         there = bool(t and t["open"] and t.get("adopts") == item["device"])
-        if not there and (e.get("over") or not (now - e["end"] < 3 if e["end"] else now - e["t"] < EAR_MAX or dev in _speaking and speaking())):
+        listens, takes = not there and not e["end"], _f("OMI_ROOM_TAKES_S", "5")
+        until = now + takes  # it still listens, or its words are on their way
+        if listens and not (dev in _speaking and speaking()):
+            until = min(until, (turns.asked_at(item["device"]) or now) + takes)  # from the end of his request on: a slow answer has waited already
+        if not there and (e.get("over") or until <= now or not (now - e["end"] < 3 if e["end"] else now - e["t"] < EAR_MAX or dev in _speaking and speaking())):
             return False
         _offered[dev] = item
         _cv.notify_all()
-    until = time.monotonic() + _f("OMI_ROOM_TAKES_S", "5")  # it still listens, or its words are on their way
 
     def wait():
         from . import speak
         with _cv:
-            while _offered.get(dev) is item and time.monotonic() < until and not (e.get("over") and not there):
+            while _offered.get(dev) is item and time.time() < (max(until, e["end"] + 3) if listens and e["end"] else until) and not (e.get("over") and not there):
                 _cv.wait(0.2)
             left = _offered.get(dev) is item
             if left:
@@ -365,7 +374,7 @@ def on_satellite(data: dict) -> None:
             _answered[dev] = time.time()
         if new == "listening" and old != new:
             # Bob asked something: the microphone opened by itself, nobody said "Hey Bob". Straight from "responding" is a "Hey Bob" over his answer.
-            _reopened[dev] = old != "responding" and (dev in _asked or time.time() - _again.get(dev, 0) < 15) and time.time() - _answered.get(dev, 0) < 1.5
+            _reopened[dev] = old != "responding" and (dev in _asked or time.time() - _again.get(dev, 0) < 15) and time.time() - _answered.get(dev, 0) < 0.6
     if dev and new == "listening" and (data.get("old_state") or {}).get("state") != "listening":
         _woke[dev] = time.time()
         from . import where

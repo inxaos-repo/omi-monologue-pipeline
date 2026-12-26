@@ -210,6 +210,65 @@ def _lower(d: dict, turn: int, until: float) -> None:
     _log(f"{e}: he turned it to {his:.4g} during the fade; down to it ok={ok}")
 
 
+# --- his last turn, reported only after ours went out -------------------------------------------
+_sent: dict[str, dict] = {}          # entity -> {to: our last level there, bobs: what may still be reported of the answer or dip, end, his}
+
+
+_lately: dict[str, list] = {}       # entity -> [(level, when)]: everything we sent there in the last seconds, each step of a fade as well
+
+
+_spoke: dict[str, tuple] = {}       # entity -> (the levels of the last answer there, when it was over): the player sets those itself
+
+
+def _went_out(d: dict, to: float | None) -> None:  # under _lock
+    """The dip or answer is over (or only its clip is, and he is talking again). Home Assistant reports in order, so until it reports `to`, everything else is from
+    before: the player's own put-back, or his knob. to = None: nothing was sent, only the put-back is still to come."""
+    s = _sent[d["entity"]] = {"entity": d["entity"], "to": to, "bobs": _levels(d) + (last[0] if (last := _spoke.get(d["entity"])) and time.time() - last[1] < 2 * WAIT_S else []),
+                               "end": time.time() + WAIT_S, "his": None}
+    _later(WAIT_S, _his_after_all, s)
+
+
+def _late_report(e: str, v: float) -> bool:  # under _lock
+    """A report from before our last command there. If it is his knob, that command went over it: his level comes back as soon as ours is reported."""
+    s = _sent.get(e)
+    if not s or time.time() > s["end"]:
+        return False
+    if s["to"] is not None and abs(v - s["to"]) <= EXACT or s["to"] is None and _bobs(v, s["bobs"]):
+        _sent.pop(e)
+        if s["his"] is not None:
+            _later(0.3, _his_after_all, s)  # he may still be turning: his next clicks are reported right after ours
+        return False
+    if _bobs(v, s["bobs"]) or any(abs(v - x) <= EXACT for x, _ in _lately.get(e, [])):
+        return True
+    s["his"] = v
+    if (d := _dips.get(e)) and not d.get("sent") and not d.get("cmd"):
+        _turned(d, v, late=True)
+        return True
+    return False
+
+
+def _his_after_all(s: dict) -> None:
+    e = s["entity"]
+    with _io:
+        v = _reported(_get(e))
+        with _lock:
+            if _sent.get(e) is s:
+                _sent.pop(e)
+            d, x = _dips.get(e), s["his"]
+            if x is None or s["to"] is None or v is None or abs(v - s["to"]) > EXACT or e in _sent or e in _owed or d and (d.get("sent") or d.get("cmd")):
+                return  # nothing of his, or the player isn't at our level: he has turned it again, or something newer was sent
+            if d:
+                if d["orig"] != x or x >= v:
+                    return  # he is talking, and the music isn't louder than his level
+                d["level"] = x
+                _save()
+            else:  # he may have paused in the middle of his turn and go on now: then this one goes over his last clicks as well
+                n = _sent[e] = {"entity": e, "to": x, "bobs": s["bobs"], "end": time.time() + WAIT_S, "his": None}
+                _later(WAIT_S, _his_after_all, n)
+        ok = _set(e, x, None, "his knob")
+    _log(f"{e}: he had turned it to {x:.4g} just before {s['to']:.4g} went out; his level again ok={ok}")
+
+
 def _turned(d: dict, v: float, late: bool = False) -> None:  # under _lock
     """He turned the knob while Bob was listening or preparing the answer: that is his level from now on, and nothing goes up or down to another.
     late = our step before the clip has gone out already: it stays known as ours, and his level comes back after the clip."""
@@ -336,6 +395,7 @@ def on_volume_call(entities: list[str], service: str, data: dict, before: bool, 
             for e in entities:
                 if service in OWNS_VOLUME:
                     _after.pop(e, None)  # his own choice
+                    _sent.pop(e, None)
                     _hand[e] = time.time()
             for d in (_dips[e] for e in entities if e in _dips and _dips[e].get("ours") is not None):  # it counts from the end of the announcement on
                 d.pop("by_hand", None)
@@ -414,6 +474,9 @@ def _set(entity: str, lvl: float, device: str | None, why: str) -> bool:
     _own.on = True
     try:
         with _lock:
+            if (s := _sent.get(entity)) and s["to"] != lvl:
+                _sent.pop(entity)  # something newer goes out
+            _lately[entity] = [(x, t) for x, t in _lately.get(entity, []) if time.time() - t < 2 * WAIT_S] + [(lvl, time.time())]
             if (f := _pending(entity)) and not f["on"]:  # comes after the steps still to be reported
                 f["sent"].append((lvl, time.time()))
         r = haact.call("media_player", "volume_set", {"volume_level": lvl}, entities=[entity], path="fast",
@@ -474,6 +537,9 @@ def _still_speaking(d: dict, end: float) -> None:
     _later(AGAIN_S, _still_speaking, d, end)
 
 
+_watched: dict[str, dict] = {}  # entity -> what the last process left, while _still_speaking looks after it
+
+
 def recover() -> int:
     """At start: undo what the last process left low."""
     p = _file()
@@ -490,6 +556,7 @@ def recover() -> int:
             if d.get("ours"):
                 _watch[0] = _watch[0] or object()
                 d["watch"] = _watch[0]
+                _watched[e] = d
                 _later(AGAIN_S, _still_speaking, d, time.time() + max(AGAIN_MOST_S, d.get("until", 0) - time.time()))
     with _lock:
         _save()
@@ -579,7 +646,8 @@ def _talking(device: str) -> bool:
     if speak.playing(device) or responder.hearing(device):
         return True
     sat = room.speakers().get(room.split(device)[0], {}).get("satellite")
-    return bool(sat) and (_get(sat) or {}).get("state") in ("responding", "listening")  # listening: he paused, and it hears him out
+    state = (_get(sat) or {}).get("state") if sat else None
+    return state == "responding" or state == "listening" and room.still_hears(room.split(device)[0])  # he paused, and it hears him out; never longer than it can listen
 
 
 def _timeout(entity: str) -> None:
@@ -648,7 +716,7 @@ def hold_voice(entity: str, ours: float, most: float = 0.0, dip: bool = False) -
         now = his(entity, seen)
         with _lock:
             d = _dips.get(entity)
-            if d is not None and not d.get("cmd") and _foreign(d, seen):  # turned while he was talking
+            if d is not None and not d.get("sent") and not d.get("cmd") and _foreign(d, seen):  # turned while he was talking; during a clip on_level sees to it
                 _turned(d, seen)
             if d is None and now is not None:
                 owed = _owed.pop(entity, None)
@@ -709,12 +777,16 @@ def release_voice(entity: str, key: str) -> None:
             d["holders"].discard(key)
             by_hand = d.pop("by_hand", None)
             turned = d.get("turned")
+            _spoke[entity] = (_levels(d), time.time())
+            waits = d.get("raised") and not d.get("back")  # the player's put-back isn't reported yet
             for k in ("raised", "back", "sent", "turned"):
                 d.pop(k, None)
             if (own := d.pop("his", None)) is not None:  # changed after the player had put its level back: that is his, as it is
                 d.update(orig=own, cmd=True)
             elif by_hand is not None:  # he turned the knob while Bob spoke: the music moves by as much
                 d["orig"] = round(max(0.05, min(d["orig"] + by_hand - d["ours"], d["orig"] + 0.10)), 4)
+            if waits:
+                _went_out(d, None)
             if any(h.startswith(VOICE) for h in d["holders"]):
                 return _save()  # the next answer is waiting
             left, flat = set(d["holders"]), d.pop("flat", False)
@@ -723,6 +795,9 @@ def release_voice(entity: str, key: str) -> None:
             if flat or turned or d.get("before"):  # he spoke again during the answer: there was no dip yet, or the music had come up a little for the clip
                 with _lock:
                     d["level"] = _down_to(entity, d["orig"])
+                    if own is not None:
+                        d.pop("cmd", None)  # it is an ordinary dip again: he may turn on while he talks
+                    _went_out(d, d["level"])
                 _set(entity, d["level"], None, "down")
             return
         _finish(entity, None, "voice_end")
@@ -734,6 +809,8 @@ def on_level(data: dict) -> None:
     with _lock:
         if (x := _reported(data.get("new_state"))) is not None and _fading(e, x):
             return
+        if (x := _reported(data.get("new_state"))) is not None and _late_report(e, x):
+            return
         if (a := _after.get(e)) and e not in _dips and e not in _owed and (x := _reported(data.get("new_state"))) is not None:
             if abs(x - a["orig"]) <= NEAR:
                 a["home"] = True
@@ -741,6 +818,12 @@ def on_level(data: dict) -> None:
                 if not _bobs(x, a["levels"]):
                     _hand[e] = time.time()
                 _after.pop(e)  # he turned it: neither Bob's nor the one from before, or it had been back already. (A player that answers late puts its level back late.)
+        w = _watched.get(e)  # after a restart, also when the net has closed: a turn that ends on one of Bob's levels began at one that isn't
+        if w and w.get("watch") is _watch[0] and e not in _dips and e not in _owed and x is not None and abs(x - w["orig"]) > NEAR:
+            near = next((b for b in _levels(w) if abs(x - b) <= TOL), None)
+            if near is None or abs(w.setdefault("put", {}).setdefault(near, x) - x) > 0.001:
+                _hand[e] = time.time()  # the player puts back one value; a second one next to it (50, then 48) is his hand as well
+                _after.pop(e, None)
         d = _dips.get(e)
         if d and x is not None and d.get("turned") == "fade" and not d.get("sent") and not d.get("cmd") and _foreign(d, x):
             return _turned(d, x)  # nothing of ours is still to come: where the knob is now, the music is
@@ -810,13 +893,19 @@ def _settled(d: dict, device: str | None, why: str) -> None:
     _finish(d["entity"], device, why)
 
 
+def _in_steps(e: str, d: dict, start: float) -> bool:
+    from . import aloud
+    how = aloud.rise(e)
+    return bool(how) and d["orig"] - start > how[0]
+
+
 def _raise(e: str, d: dict, start: float) -> bool | None:  # under _io
     """Back to his level in small steps, if the room's settings ask for it ("rise"). None = ended early: by his knob (f["his"]), or because he talks again."""
     from . import aloud
-    how, to = aloud.rise(e), d["orig"]
-    if not how or to - start <= how[0]:
+    to = d["orig"]
+    if not _in_steps(e, d, start):
         return _set(e, to, None, "restore")
-    step, gap = how
+    step, gap = aloud.rise(e)
     n = math.ceil((to - start) / step - 0.001)
     path = [round(start + step * i, 4) for i in range(1, n)] + [to]
     with _lock:
@@ -888,6 +977,9 @@ def _undo(d: dict, device: str | None, why: str, n: int = 0) -> bool:
         if moved and (_on_its_way(e, now) or any(abs(now - x) <= EXACT for x in d.get("steps", []))):
             moved = False
         up = not moved and not gone and not n and why in ("turn_end", "voice_end") and now is not None
+        if not moved and not gone and not (up and _in_steps(e, d, now)):  # in one step: he may have turned it just before. A rise in steps looks after that itself
+            with _lock:
+                _went_out(d, d["orig"])
         ok = _raise(e, d, now) if up else not moved and not gone and _set(e, d["orig"], device, "restore")  # volume only: never resumes a paused player
         if ok is None:
             with _lock:
@@ -899,6 +991,9 @@ def _undo(d: dict, device: str | None, why: str, n: int = 0) -> bool:
                     _save()
                     return False
         with _lock:
+            if moved:  # he turned it while he was talking: the net of the answer before must not bring the old level back
+                _after.pop(e, None)
+                _hand[e] = time.time()
             if moved or ok or time.time() - d["t"] > KEEP_S:
                 _owed.pop(e, None)
             else:
@@ -976,6 +1071,12 @@ def reset() -> None:  # tests
             t.clear()
     _caller = _getter = _watch[0] = None
     _held.clear()
+    _watched.clear()
+    for s in _sent.values():
+        s["his"] = None
+    _sent.clear()
+    _lately.clear()
+    _spoke.clear()
     _after.clear()
     _hand.clear()
     for f in _fades.values():

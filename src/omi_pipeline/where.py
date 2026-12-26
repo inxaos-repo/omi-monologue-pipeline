@@ -141,10 +141,17 @@ def newer_anywhere(since: float) -> bool:
         return max(_went.values(), default=0) > since
 
 
-def listening(room: str | None) -> bool:
-    """A speaker in this room hears something right now. What, or whether it was only noise or Bob himself, shows when it is done."""
+def last_asked(room: str | None) -> float:
+    """When he last asked something there, or at the one he wears. 0 = never."""
+    with _lock:
+        return max(_went.get(WORN, 0), _went.get(key(room), 0))
+
+
+def listening(room: str | None, asked: float | None = None) -> bool:
+    """A speaker in this room hears something right now. What, or whether it was only noise or Bob himself, shows when it is done.
+    asked = when his request was complete (room.hearing)."""
     from . import room as rooms
-    return any(key(room_of(d)) == key(room) for d in rooms.hearing())
+    return any(key(room_of(d)) == key(room) for d in rooms.hearing(asked))
 
 
 def asked(device: str, text: str) -> None:
