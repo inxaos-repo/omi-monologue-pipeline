@@ -362,18 +362,21 @@ def query(archive: Path, q: dict, now: float | None = None) -> dict:
 
 
 def pending(archive: Path, device: str, now: float | None = None) -> bool:
-    """True while a chunk from `device` has arrived but is still being transcribed (cli writes a
-    <stem>.pending marker for the duration of the ASR); stale markers (> 30 s) are ignored."""
-    import json as _j
-    now = now or time.time()
+    """True while a chunk from `device` has arrived but can't be seen yet (cli keeps a <stem>.pending marker until chunk.json is there)."""
+    return device in pending_devices(archive, now)
+
+
+def pending_devices(archive: Path, now: float | None = None) -> set[str]:
+    """Who has a chunk on the way; markers older than 30 s are ignored. Ask before load(): a piece that comes between the two is then known either way."""
+    now, out = now or time.time(), set()
     try:
         for f in (Path(archive) / n for n in _chunk_index(Path(archive))[2]):
             try:
-                d = _j.loads(f.read_text())
+                d = json.loads(f.read_text())
             except (OSError, ValueError):
                 continue
-            if d.get("device") == device and now - float(d.get("received_at") or 0) < 30:
-                return True
+            if now - float(d.get("received_at") or 0) < 30:
+                out.add(d.get("device"))
     except OSError:
         pass
-    return False
+    return out
