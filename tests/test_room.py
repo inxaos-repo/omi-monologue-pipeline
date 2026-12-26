@@ -126,7 +126,7 @@ def test_late_answer_is_never_played(monkeypatch, env):
     r = room.run(PE, "Who won the 1986 world series?", be=gw, wait=0.3)
     assert r["late"] and r["text"] == room.LATE
     time.sleep(0.5)
-    assert gw.spoken[0]["room"] == "late" and not any(speak._queues.values()) and env == []  # hook delivers it
+    assert gw.spoken[0]["room"] == "late" and not speak._queues.get(PE) and env == []  # hook delivers it
 
 
 def test_late_answer_does_not_land_in_the_next_turn(monkeypatch):

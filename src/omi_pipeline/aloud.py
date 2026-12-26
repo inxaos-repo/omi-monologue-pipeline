@@ -105,8 +105,9 @@ def for_worn(device: str, text: str | None = None, kind: str | None = None) -> d
 OVERTAKEN = "not said, because you spoke again before it was ready"
 
 
-def start(t: dict, text: str, done) -> threading.Thread:
-    """Beside the turn. done(result, began, ended): said | unknown (sent, no answer) | not sent | overtaken (he spoke again before it could begin)."""
+def start(t: dict, text: str, done, may=None) -> threading.Thread:
+    """Beside the turn. done(result, began, ended): said | unknown (sent, no answer) | not sent | overtaken (he spoke again before it could begin).
+    may() is asked at the last moment before the clip goes out; False = the answer has been taken back."""
     from . import duck
     key = duck.hold_voice(t["volume"], t["level"], most=90 + len(text) / 5)  # before the turn ends: the music must not come up in between
 
@@ -119,7 +120,7 @@ def start(t: dict, text: str, done) -> threading.Thread:
                 one = _one.setdefault(t["player"], threading.Lock())
             with one:
                 began = time.time()
-                res = _say(t, text, asked)
+                res = _say(t, text, asked, may)
         except Exception as e:  # noqa: BLE001
             print(f"[omi-aloud] {type(e).__name__}: {e}", flush=True)
         finally:
@@ -147,7 +148,7 @@ def ready(text: str, tts: str) -> bool:
     return False
 
 
-def _say(t: dict, text: str, asked: float) -> str:
+def _say(t: dict, text: str, asked: float, may=None) -> str:
     from . import clips, duck, haact, where
     if where.newer(t["room"], asked):  # it waited behind another answer
         return "overtaken"
@@ -165,6 +166,8 @@ def _say(t: dict, text: str, asked: float) -> str:
         return "not sent"
     if (lvl := duck.before_clip(t["volume"], _step(t, "before"), lambda his: voice_level(t, his))) is not None:
         t["level"] = lvl  # he may have turned the knob since
+    if may is not None and not may():
+        return "overtaken"
     rec = {"room": t["room"], "text": text, "t0": time.time(), "end": None}
     with _lock:
         said.append(rec)
@@ -187,7 +190,7 @@ def own_words(room: str | None, text: str, since: float | None, now: float) -> b
         return False
     heard = ledger.norm(text)
     with _lock:
-        lines = [x for x in said if where.key(x["room"]) == where.key(room) and x["t0"] <= now and (x["end"] or now) >= (since or now - 8) - 1]
+        lines = [x for x in said if where.key(x["room"]) == where.key(room) and x["t0"] <= now and (x["end"] or now) >= (since or now - 9)]
     return any(heard == ledger.norm(x["text"]) or len(heard.split()) >= 3 and ledger.similarity(heard, ledger.norm(x["text"])) >= 0.8 for x in lines)
 
 

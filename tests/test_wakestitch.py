@@ -93,3 +93,18 @@ def test_find_wake_ignores_foreign_stitch():
         c["wake"] = R.has_wake(c["text"])
     w = R.find_wake(cs)
     assert w["question"] == "my Spotify" and not w["stitched"]
+
+
+def _run(tmp_path, *rows):
+    for n, start, end, text, extra in rows:
+        (tmp_path / f"omi-omi-phone-20261225-1722{n}.chunk.json").write_text(json.dumps({"device": "omi-phone", "start": start, "end": end, "transcript": text, **extra}))
+
+
+@pytest.mark.parametrize("tagged,half,want", [(False, "could you pull up the...", 4), (True, "could you pull up the...", 4), (False, "What's the time?", 0)])
+def test_the_rest_after_a_pause_is_one_piece_with_the_beginning(tmp_path, monkeypatch, tagged, half, want):
+    """2026-12-25 17:22, times as recorded: the second piece starts 24 ms before the wake, and was taken for the beginning."""
+    T0 = 1798248000.0; wk = {"wake_ms": (T0 + 121.024) * 1000}; monkeypatch.setattr(W, "_audio", lambda a, n, d: Path(n))
+    _run(tmp_path, ("00", T0 + 118, T0 + 120.5, "Hey Bob, could you", wk), ("01", T0 + 121, T0 + 123.02, "I'm going to pull up the", {**wk, "wake_stitch": {"from": "x", "text": half}}), ("03", T0 + 123, T0 + 123.2, "", {**wk, "eou": True}))
+    monkeypatch.setattr(W, "_prior", lambda *a: sorted(({**json.loads(f.read_text()), "name": f.name[:-11]} for f in tmp_path.glob("*.chunk.json")), key=lambda d: d["start"]))
+    got = W.plan(tmp_path, "omi-omi-phone-20261225-172203-2", {"device": "omi-phone", "start": T0 + 123.2, "end": T0 + 133.02, "transcript": "Bob Voice Research Plan.", **(wk if tagged else {})})
+    assert len(got or []) == want and (not got or got[0][0].endswith("172200"))
