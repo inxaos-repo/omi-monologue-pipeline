@@ -279,3 +279,31 @@ def test_after_a_restart_the_end_of_the_clip_is_still_mended(make, monkeypatch, 
     """More than 10 s later: Bob was still speaking, and Music Assistant puts the dip back."""
     monkeypatch.setattr(duck, "AGAIN_S", 0.05); p = make(); wake(); duck.hold_voice(RX, 0.75, 1); p.set(0.75, "ma"); duck.reset(); monkeypatch.setattr(duck, "_getter", p.get)
     p.lag = lag; duck.recover(); time.sleep(lag + 0.4); duck._after[RX]["end"] -= 30; ma_set(p, 30); assert until(lambda: p.n == 57)
+
+
+# --- the second review: a level near Bob's own is his too
+@pytest.mark.parametrize("lag", LAGS)
+@pytest.mark.parametrize("his", [46, 48, 50, 60, 62])
+def test_the_knob_near_a_level_of_the_answer_before(make, lag, his):
+    """More than 10 s after the last answer its levels mean nothing. Was: back to 57."""
+    p = make(); wake(); answer(p).join(5); assert until(lambda: p.n == 57); time.sleep(0.2); duck._after[RX]["end"] -= 11
+    p.lag = lag; wake(); time.sleep(lag + 0.05); p.set(his / 80, "knob"); time.sleep(lag + 0.05)
+    answer(p, "Two.").join(5); time.sleep(1.2 + 2 * lag); assert p.n == his
+
+
+@pytest.mark.parametrize("lag", LAGS)
+@pytest.mark.parametrize("steps", [[38, 39, 40], [44, 46, 48], [36, 35, 34], [50, 56, 57], [40, 41, 40]])
+def test_every_further_step_counts(make, lag, steps):
+    """Was: 40 became 39, a step within reach of the level before was taken for it."""
+    p = make(); p.lag = lag; wake(); time.sleep(lag + 0.05); [p.set(n / 80, "knob") or time.sleep(0.02) for n in steps]; time.sleep(lag + 0.05); answer(p).join(5); time.sleep(1.2 + 2 * lag)
+    assert p.n == steps[-1] and volumes.last(RX) == pytest.approx(steps[-1] / 80)
+
+
+@pytest.mark.parametrize("steps", [[38, 39, 40], [35, 33, 31, 30], [44, 46, 48], [55, 58, 60, 62]])
+def test_every_step_counts_while_the_answer_is_prepared(make, monkeypatch, steps):
+    """Each step is seen then, so he may end on a level of Bob's. (While he is still talking only the last one is: ending on exactly 30 there stays a known limit.)"""
+    p = make(); wake(); monkeypatch.setattr(aloud, "ready", lambda *a: [p.set(n / 80, "knob") for n in steps] and True); answer(p).join(5); time.sleep(1.2); assert p.n == steps[-1]
+
+
+def test_within_ten_seconds_the_answer_before_still_counts(make):
+    p = make(); wake(); answer(p).join(5); assert until(lambda: p.n == 57); wake(); p.set(47 / 80, "ma"); assert duck._dips[RX]["orig"] == 0.7125; answer(p, "Two.").join(5); time.sleep(1.2); assert p.n == 57
