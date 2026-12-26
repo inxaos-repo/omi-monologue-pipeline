@@ -241,7 +241,7 @@ def test_started_in_the_app_before_the_clip(h):
 
 @pytest.mark.parametrize("dev", [PINE, PE, "phone"])
 def test_any_new_question_cancels_it(h, dev):
-    h.render = 0.6; say(h, "Pause my music."); q = "What's playing?"
+    h.render = 0.6; say(h, "Pause my music.", ago=3); q = "What's playing?"
     phone(h, q) if dev == "phone" else say(h, q, dev=dev, ago=0); assert until(done) and "Paused." not in h.said + [x for _, x in h.ann] + queued() and not any("Paused. " in x + " " and "🔇" in x for x in h.tg)
 
 
