@@ -275,3 +275,11 @@ def test_showing_something_on_the_screen_is_allowed(monkeypatch):
     m = gw.bodies[0]["message"]
     assert "omi__wallach_show" in m and "print sensors" in m
     assert m.index("Wallach") < m.index("Needs Damon's OK in Telegram first")  # under "do right away"
+
+
+@pytest.mark.parametrize("text,took,least", [("", 0.0, 0.95), ("", 1.2, 1.15), ("Lima.", 0.0, 0.0)])
+def test_the_end_without_an_answer_is_never_too_fast(srv, monkeypatch, text, took, least):
+    """2026-12-26 11:31:15: the phone had it already, the empty answer came after 17 ms, and the living room speaker blinked cyan until it was restarted."""
+    monkeypatch.setattr(room, "run", lambda *a, **k: time.sleep(took) or {"text": text, "continue": False, "kind": "duplicate", "turn_id": None, "late": False})
+    t = time.monotonic(); code, r = post(f"{srv}/v1/voice/text-turn", {"device": PE, "text": "Turn off the media request."})
+    d = time.monotonic() - t; assert code == 200 and r["text"] == text and least <= d < least + 0.6, d

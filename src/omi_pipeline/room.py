@@ -38,6 +38,11 @@ LATE_ONE = "Still working on it. I'll tell you when it's done."  # said here or 
 HA_DOMAINS = {"light", "switch", "climate", "fan", "humidifier", "media_player", "scene", "cover", "vacuum", "timer"}
 
 
+# The Voice PE ignores the end of a run while its microphone is still stopping, and then waits for an answer for ever, blinking cyan (2026-12-26 11:31:15: an empty
+# answer after 17 ms). Its other runs without an answer, after 120 ms and more, ended well. An answer with words isn't affected and never waits.
+QUIET_END_S = 1.0
+
+
 def _f(name: str, default: str) -> float:
     try:
         return float(os.environ.get(name, default))
