@@ -127,12 +127,18 @@ def test_the_late_answer_after_a_real_request_at_the_phone(q, when):
     tell(q, A, r); assert until(lambda: q.ann); time.sleep(0.2); assert q.ann == [("assist_satellite.l", A)] and told(q) == [] and A not in str(queued())  # once, where he asked
 
 
-@pytest.mark.parametrize("why", ["at night", "silent", "the speaker is busy"])
+@pytest.mark.parametrize("why", ["at night", "the speaker is busy"])
 def test_or_in_telegram_when_it_cannot_be_said_there(q, monkeypatch, why):
     """Never nowhere."""
-    from omi_pipeline import mode, outreach
+    from omi_pipeline import outreach
     r = ask(q, SLOW); at_the_phone(q)
     if why == "at night": monkeypatch.setattr(outreach, "quiet_hours", lambda *a: True)
-    elif why == "silent": monkeypatch.setattr(mode, "speech_allowed", lambda *a: False)
     else: room._turns[PE] = {**room._turns[PE], "id": "next", "open": True}
     tell(q, A, r); assert until(lambda: told(q)); time.sleep(0.2); assert len(told(q)) == 1 and q.ann == []
+
+
+def test_or_as_text_when_silent_mode_came_on(q, monkeypatch):
+    """The agent gets it back and writes it as its reply, which the gateway takes to Telegram: as with every answer in silent mode."""
+    from omi_pipeline import mode
+    r = ask(q, SLOW); at_the_phone(q); monkeypatch.setattr(mode, "speech_allowed", lambda *a: False)
+    code, x = tell(q, A, r); assert code == 200 and x["suppressed"] and "Write the answer in your final reply (not NO_REPLY)" in x["message"] and q.ann == []
