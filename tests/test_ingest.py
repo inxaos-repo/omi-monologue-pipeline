@@ -112,3 +112,18 @@ def test_broken_pipe_is_quiet(capsys):
     finally:
         http.server.BaseHTTPRequestHandler.handle = orig
     assert "disconnected (BrokenPipeError)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("body,code", [(b'{"satellite": "assist_satellite.p", "speaking": true}', 200), (b'{"satellite": "assist_satellite.unknown", "speaking": true}', 200), (b'{"speaking": true}', 400), (b"", 400), (b"no json", 400), (b"[]", 400)])
+def test_the_hint_that_he_goes_on_through_the_route(server, monkeypatch, body, code):
+    """The whole way in, as bob_voice sends it. Calling room.on_hearing alone hid that the route never read the body."""
+    from omi_pipeline import room
+    room.reset()
+    monkeypatch.setattr(room, "speakers", lambda: {"pinevoice": {"satellite": "assist_satellite.p"}})
+    base = server[1]
+    status, _ = post(base + "/v1/voice/hearing", body)
+    assert status == code and room.speaking() == ("pinevoice" if b"satellite.p" in body else None)
+    if room.speaking():
+        post(base + "/v1/voice/hearing", json.dumps({"satellite": "assist_satellite.p", "speaking": False}).encode())
+        assert room.speaking() is None
+    room.reset()

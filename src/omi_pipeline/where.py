@@ -106,13 +106,36 @@ def note(device: str, kind: str, room: str | None = None, t: float | None = None
         _log("check", {"guess": g["id"], "guessed": g["room"], "room": where, "right": key(g["room"]) == key(where) if g["room"] else None, "after_s": round(c["t"] - g["at"], 1), "by": device})
 
 
-_worn_asked = [0.0]  # when a phone or pendant last had a request: it says nothing about the room, but that he went on
+_went: dict[str, float] = {}  # room, or WORN for a phone or pendant -> when he last asked something new there
+WORN = "*worn"
+
+
+def went_on(device: str) -> None:
+    """A new request, with words that ask for something: not "yep", not something he dictated, not the second half of one sentence, not a test device."""
+    from . import room as rooms
+    if rooms.is_test(device):
+        return
+    k = key(room_of(device)) if rooms.is_room(device) else WORN if rooms.is_personal(device) else None
+    if k:
+        with _lock:
+            _went[k] = time.time()
 
 
 def newer(room: str | None, since: float) -> bool:
-    """Has he spoken to Bob again since then: at this room's speaker, or to the one he wears?"""
+    """Has he asked Bob something else since then: at this room's speaker, or at the one he wears?"""
     with _lock:
-        return _worn_asked[0] > since or any(c["t"] > since and key(c["room"]) == key(room) and c["kind"] in ("wake", "request") for c in _clues)
+        return max(_went.get(WORN, 0), _went.get(key(room), 0)) > since
+
+
+def newer_anywhere(since: float) -> bool:
+    with _lock:
+        return max(_went.values(), default=0) > since
+
+
+def listening(room: str | None) -> bool:
+    """A speaker in this room hears something right now. What, or whether it was only noise or Bob himself, shows when it is done."""
+    from . import room as rooms
+    return any(key(room_of(d)) == key(room) for d in rooms.hearing())
 
 
 def asked(device: str, text: str) -> None:
@@ -122,8 +145,6 @@ def asked(device: str, text: str) -> None:
     mine = room_of(device)
     if rooms.is_room(device):
         note(device, "request")
-    elif rooms.is_personal(device):
-        _worn_asked[0] = time.time()
     if time.time() - haact._meta_cache["t"] > 600:
         threading.Thread(target=haact.meta, daemon=True, name="areas").start()  # for the next time: this never waits
     areas = {m.get("area") for m in list(haact._meta_cache["meta"].values()) if m.get("area")}
@@ -173,5 +194,5 @@ def reset() -> None:  # tests
     with _lock:
         _clues.clear()
         _open.clear()
-    _worn_asked[0] = 0.0
+    _went.clear()
     _cleaned[0] = 0.0

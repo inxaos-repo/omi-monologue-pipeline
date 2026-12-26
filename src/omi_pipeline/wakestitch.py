@@ -34,10 +34,8 @@ def enabled() -> bool:
 
 
 def _f(name: str, default: str) -> float:
-    try:
-        return float(os.environ.get(name, default))
-    except ValueError:
-        return float(default)
+    from . import env
+    return env.num(name, default)
 
 
 def decode(path: Path, skip: float = 0.0) -> bytes:
@@ -137,7 +135,7 @@ def plan(archive: Path, name: str, meta: dict) -> list[tuple[str, Path | None, f
         return None  # a chunk that holds the wake phrase itself is already one piece
     cap = _f("OMI_WAKE_MAX_S", "10") + _f("OMI_WAKE_STITCH_SLACK_S", "4")
     first_gap = max(_f("OMI_WAKE_PAUSE_S", "3"), _f("OMI_WAKE_FIRST_GAP_S", "12"))
-    prior = _prior(archive, device, meta["start"] - cap - 12, meta["start"])
+    prior = _prior(archive, device, meta["start"] - max(cap, 35) - 12, meta["start"])
     wi = None
     for i in range(len(prior) - 1, -1, -1):
         p = prior[i]
@@ -148,6 +146,11 @@ def plan(archive: Path, name: str, meta: dict) -> list[tuple[str, Path | None, f
             break
     if wi is None:
         return None
+    while wi and prior[wi].get("wake_ms") and prior[wi - 1].get("wake_ms") == prior[wi]["wake_ms"] and not prior[wi - 1].get("music") and not prior[wi - 1].get("bob_playback"):
+        wi -= 1  # the piece after "Hey Bob" starts at the wake as well; the sentence begins in the one before ("could you" was lost, 2026-12-25 17:22)
+    half = next((t for p in reversed(prior[wi:]) if (t := (p.get("wake_stitch") or {}).get("text") or p.get("transcript"))), "")
+    if meta.get("wake_ms") or recent.cut_off(half):
+        cap = max(cap, _f("OMI_WAKE_STITCH_ON_S", "35"))  # the app listens on for up to 20 s after a pause, or the rest comes with the ordinary recording: all of it is transcribed as one piece
     w = prior[wi]
     dur = max(0.0, w.get("end", w["start"]) - w["start"])
     # long pre-roll chunks (21 s, mostly chatter before the wake, 2026-12-15 14:27 'Next Track')

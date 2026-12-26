@@ -378,6 +378,7 @@ def test_a_secret_is_not_spoken_by_the_side_door(pha, monkeypatch):
 
 
 def test_a_refused_guest_command_does_not_say_okay(monkeypatch, env):  # noqa: F811
+    monkeypatch.setenv("OMI_ROOM_WAIT_S", "10")  # the answer itself, not "Still working on it" after 0.1 s on a busy machine
     guests.set_on(True, "telegram")
     assert room.run(PE, "Guest mode off.", be=Gateway(monkeypatch, "x"))["text"] == "That only works from Telegram." and guests.on()
     guests.set_on(False, "telegram")

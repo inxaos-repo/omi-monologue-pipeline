@@ -297,3 +297,8 @@ def test_a_receiver_that_was_off_gets_his_own_last_level_there(home, his, on_at,
 def test_the_level_of_the_other_room_never_comes_along(home):
     home.s[DOWN]["attributes"]["volume_level"] = 0.9; home.s[LOFT]["attributes"]["volume_level"] = 0.55; before = home.s[RX]["attributes"].get("volume_level")
     assert home.go("Move my music to the loft.")["ok"] and home.s[LOFT]["attributes"]["volume_level"] == 0.55 and home.s[RX]["attributes"].get("volume_level") == before
+
+
+def test_a_player_of_the_same_group_replaces_nothing(home, monkeypatch):
+    """The target shows the group's own queue: the 76 songs are not replaced by themselves."""
+    monkeypatch.setattr(musicmove, "queue_of", lambda e: {"items": 76, "queue_id": "q1"}); r = home.go(); assert r["ok"] and "replaced" not in r["spoken"]

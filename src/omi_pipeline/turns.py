@@ -35,6 +35,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import env
+
 STAGES = ("wake_phone", "speech_end_est", "chunk_sent", "chunk_recv", "asr_start", "asr_end", "endpoint",
           "dispatch", "agent_return", "action_done", "ack_queued", "speak_queued", "tts_first_byte",
           "playback_start", "playback_end")
@@ -113,8 +115,29 @@ def asked_between(device: str) -> tuple[float, float | None] | None:
         if not t:
             return None
         if t.get("wake_phone"):
-            return t["wake_phone"] - 3, t["wake_phone"] + 3
+            from . import clock
+            at = clock.ours(device, t["wake_phone"])
+            return at - 3, at + 3
         return t.get("chunk_recv", t["endpoint"]) - 14, None
+
+
+def wake_or_recording(device: str) -> tuple[float, float] | None:
+    """Between when and when he said "Hey Bob" for the open request, by our clock."""
+    from . import clock, room
+    with _lock:
+        t = (_open.get(device) or {}).get("_t")
+        if not t:
+            return None
+        if t.get("wake_phone"):
+            at = clock.ours(device, t["wake_phone"])
+            return at - room.SAME_S, at + room.SAME_S
+        return t.get("chunk_recv", t["endpoint"]) - 14, t["endpoint"]
+
+
+def waiting() -> list[str]:
+    """Devices whose request has no answer yet."""
+    with _lock:
+        return [d for d, tr in _open.items() if not tr["_t"].get("speak_queued")]
 
 
 def awaits_voice(device: str) -> bool:
@@ -147,7 +170,7 @@ def start(device: str, wake: dict, t0: float) -> dict:
         eous = [c for c in mine if c.get("eou") and c.get("chunk_sent")]
         tr = {"turn_id": uuid.uuid4().hex[:16], "device": device, "chunk": wake.get("chunk"),
               "transcript": wake.get("question"), "chunks": len(mine), "errors": [], "_t": {"endpoint": t0},
-              "timers": {k.removeprefix("OMI_").lower(): float(os.environ.get(k, d)) for k, d in TIMER_ENV}}
+              "timers": {k.removeprefix("OMI_").lower(): env.num(k, d) for k, d in TIMER_ENV}}
         for k in ("chunk_sent", "chunk_recv", "asr_start", "asr_end"):
             if k in last:
                 tr["_t"][k] = last[k]
@@ -244,7 +267,7 @@ def on_speak(device: str, item: dict) -> None:
 def on_tts(item_id: str) -> None:
     with _lock:
         tr = _by_item.get(str(item_id))
-        if tr is not None:
+        if tr is not None and "_t" in tr:
             tr["_t"].setdefault("tts_first_byte", time.time())
 
 
@@ -274,7 +297,7 @@ def on_expired(item: dict, age: float) -> None:
 def _played(item_id: str, start: float | None, end: float | None) -> dict | None:
     with _lock:
         tr = _by_item.pop(str(item_id), None)
-        if tr is None:
+        if tr is None or "_t" not in tr:  # closed meanwhile: he went on, and the whole question is a turn of its own
             return None
         if start:
             tr["_t"]["playback_start"] = start
@@ -316,7 +339,7 @@ def flush(now: float | None = None) -> None:
 def prune(now: float | None = None) -> list[str]:
     """Delete turns-*.jsonl older than OMI_TELEMETRY_RETENTION_DAYS (30)."""
     now = time.time() if now is None else now
-    keep = float(os.environ.get("OMI_TELEMETRY_RETENTION_DAYS", "30")) * 86400
+    keep = env.num("OMI_TELEMETRY_RETENTION_DAYS", "30") * 86400
     out = []
     if keep <= 0 or not _dir().is_dir():
         return out

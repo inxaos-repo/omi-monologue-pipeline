@@ -28,7 +28,7 @@ import urllib.error
 from collections import OrderedDict
 from pathlib import Path
 
-from . import hagate, hawire
+from . import env, hagate, hawire
 
 _lock = threading.Lock()
 _bob_ctx: "OrderedDict[str, dict]" = OrderedDict()   # context_id -> meta (also feeds halisten dedupe)
@@ -225,6 +225,12 @@ def _live_max() -> float:
 
 
 def states(max_age: float = 20.0) -> list[dict]:
+    from . import clips
+    st = _states(max_age)
+    return [clips.view(s) for s in st] if clips._over_pause else st
+
+
+def _states(max_age: float) -> list[dict]:
     """All HA states. While the halisten websocket mirror is live (Tier C #5) the cache is kept current
     from state_changed events, so this returns instantly (full resync every OMI_HA_STATES_LIVE_S);
     otherwise it is a plain max_age cache over GET /api/states (max_age=0 -> always fresh)."""
@@ -269,6 +275,11 @@ def apply_state_event(data: dict) -> None:
 
 
 def state_of(entity_id: str) -> dict | None:
+    from . import clips
+    return clips.view(_state_of(entity_id))
+
+
+def _state_of(entity_id: str) -> dict | None:
     """One entity's state: from the live mirror when available, else GET /api/states/<id>."""
     if _states_cache["live"] and _states_cache["states"] and time.time() - _states_cache["t"] < _live_max():
         i = _states_idx.get(entity_id)
@@ -345,14 +356,14 @@ _BLOCKING = {("music_assistant", "play_announcement"), ("music_assistant", "play
 
 def _patience(domain: str, service: str, data: dict | None = None) -> float:
     if (domain, service) == ("music_assistant", "play_announcement"):  # answers when it has been said; the clip itself is ready by then
-        return float(os.environ.get("OMI_HASS_SLOW_S", "42")) + len(str((data or {}).get("message") or "")) / 9
+        return env.num("OMI_HASS_SLOW_S", "42") + len(str((data or {}).get("message") or "")) / 9
     if (domain, service) in _BLOCKING or domain in ("tts", "script"):
-        return float(os.environ.get("OMI_HASS_SLOW_S", "42"))  # the tool itself waits 50 s, the gateway 60 s
-    return float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+        return env.num("OMI_HASS_SLOW_S", "42")  # the tool itself waits 50 s, the gateway 60 s
+    return env.num("OMI_HASS_TIMEOUT_S", "5")
 
 
 def _ws_call(domain: str, service: str, data: dict, target: dict | None) -> dict:
-    t = float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+    t = env.num("OMI_HASS_TIMEOUT_S", "5")
     wait = _patience(domain, service, data)
     msg = {"type": "call_service", "domain": domain, "service": service, "service_data": data or {}}
     if target:
@@ -381,7 +392,7 @@ def _rest_call(domain: str, service: str, data: dict, target: dict | None) -> di
     if isinstance(t.get("entity_id"), list) and len(t["entity_id"]) == 1:
         t["entity_id"] = t["entity_id"][0]
     wait = _patience(domain, service, data)
-    slow = {"timeout": wait} if wait > float(os.environ.get("OMI_HASS_TIMEOUT_S", "5")) else {}
+    slow = {"timeout": wait} if wait > env.num("OMI_HASS_TIMEOUT_S", "5") else {}
     try:
         out = media._ha("POST", f"/api/services/{domain}/{service}", {**data, **t}, **slow) or []
     except urllib.error.URLError:  # HA's own no (HTTPError), or it was never reached
@@ -411,7 +422,7 @@ def _strings(v) -> list[str]:
 
 def call(domain: str, service: str, data: dict | None = None, *, entities: list[str] | None = None,
          path: str = "agent", agent: str = "voice", device: str | None = None, turn_id: str | None = None,
-         transcript: str | None = None, session_key: str | None = None, caller=None) -> dict:
+         transcript: str | None = None, session_key: str | None = None, caller=None, after: tuple[int, list[str]] | None = None) -> dict:
     """Bob's single HA entry point. -> {ok, gated?, approval?, context_id?, result, error?}. Never raises."""
     data = dict(data or {})
     # normalise exactly like HA does, so the gate judges the ids HA will act on
@@ -460,12 +471,16 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         from . import musicmove
         musicmove.heard(service)
 
+    number = 0
+
     def send():
         if domain != "media_player":
             return _send(base, domain, service, data, ents, caller, src)
         from . import duck, media
         duck.on_volume_call(ents, service, data, before=True, device=device)
         r = _send(base, domain, service, data, ents, caller, src)
+        if r.get("ok") and service in ("media_pause", "media_stop"):
+            clips.stopped(ents, number)
         if r.get("ok") or r.get("unknown"):
             duck.on_volume_call(ents, service, data, before=False)
             media.on_call(ents, service)
@@ -478,15 +493,20 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
     from . import clips
     if domain in ("media_player", "music_assistant"):
         if clips.is_clip(domain, service, data):
-            mine = clips.begin(ents, data)
+            mine = clips.begin(ents, data, after)
+            if mine is None:
+                write({**base, "result": "not sent: another command came after the pause"})
+                return {"ok": False, "replaced": True, "error": "not sent: another command came after the pause"}
             r = {}
             try:
                 r = send()
             finally:
                 clips.end(mine, bool(r.get("unknown")), str(data.get("message") or ""))
             return r
-        if held := clips.arrive(ents, service):
-            how = clips.wait(held, None if path == "fast" else float(os.environ.get("OMI_CLIP_TOOL_WAIT_S", "7")))  # a tool gives up after 10 s
+        held = clips.arrive(ents, service)
+        number = clips.number(ents)
+        if held:
+            how = clips.wait(held, None if path == "fast" else env.num("OMI_CLIP_TOOL_WAIT_S", "7"))  # a tool gives up after 10 s
             if how == "waiting":
                 def later():
                     try:
@@ -548,7 +568,7 @@ _meta_cache: dict = {"t": 0.0, "meta": {}}
 
 def _fetch_meta() -> dict:
     """Entity registry aliases + area name per entity (entity area, else its device's area)."""
-    t = float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+    t = env.num("OMI_HASS_TIMEOUT_S", "5")
     with hawire.HAWS(timeout=t) as ws:
         ents = ws.command({"type": "config/entity_registry/list"}, timeout=t) or []
         devs = {d["id"]: d for d in (ws.command({"type": "config/device_registry/list"}, timeout=t) or [])}

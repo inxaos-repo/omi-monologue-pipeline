@@ -37,7 +37,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import aloud, trivia, followup, haact, ledger, media, mode, recent, room, roomcal, said, speak, voiceguard, musicmove, where
+from . import aloud, clock, trivia, followup, goon, guests, haact, ledger, media, mode, recent, room, roomcal, said, speak, voiceguard, musicmove, where, versions, ownwords
 from . import status as qstatus
 from . import turns
 
@@ -69,7 +69,8 @@ def enabled() -> bool:
 
 
 def _f(name: str, default: str) -> float:
-    return float(os.environ.get(name, default))
+    from . import env
+    return env.num(name, default)
 
 
 # ---------------------------------------------------------------- backends
@@ -168,7 +169,7 @@ class OpenClawAnswer:
         screen = room.screen(device)
         return (f"[SPOKEN REQUEST]\n"
                 f"From: {where}. Heard by: {'everyone in the room' if shared else 'Damon'}. Speaker verified: no.\n"
-                f"Speak to: {'nobody, SILENT MODE is on: answer in text only' if not mode.speech_allowed() else 'device = ' + chr(34) + (room.reply_device(device) if room.is_room(device) else device) + chr(34)}\n"
+                f"Speak to: {'nobody, SILENT MODE is on: answer in text only' if not mode.speech_allowed() else 'device = ' + chr(34) + (room.reply_device(device) if room.is_room(device) else goon.address(device)) + chr(34)}\n"
                 + (f"{_long()}\n" if mode.speech_allowed() else "")
                 + (f"Music asked for without a room means {music['name']}: "
                    + (f"Music Assistant music plays on {room.player(device)}; " if room.player(device) else "")
@@ -179,6 +180,7 @@ class OpenClawAnswer:
                 + (f"\n{mc}\n" if (mc := media_context(device)) else "")
                 + (f"\n{log}\n" if (log := said.note(question, device)) else "")
                 + (f"\n{cal}\n" if cal else "")
+                + ("\nThis may be no request at all: noise, a scrap of talk, a line of a song. Then do nothing and speak exactly: (nothing)\n" if room.is_room(device) and room.doubtful(question) and not context.strip() else "")
                 + f"\nThey said: {question}")
 
     def prompt(self, question: str, context: str, device: str) -> str:
@@ -433,6 +435,9 @@ def handle(device: str, wake: dict, be=None) -> dict:
         rec = _handle(device, wake, be)
         return rec
     finally:
+        if ctl := wake.get("_grace"):
+            ctl["rec"] = rec
+            ctl["over"].set()
         try:
             if room.is_acknowledged(device):
                 pass  # the speaker was free long ago: a dip now belongs to his next question, and ends with that
@@ -441,6 +446,13 @@ def handle(device: str, wake: dict, be=None) -> dict:
                 duck.on_turn_end(device)
         except Exception as e:  # noqa: BLE001
             print(f"[duck] end of turn: {e}", flush=True)
+
+
+def _new_request(device: str, wake: dict) -> None:
+    """He asked something new: an answer that still waits is no longer wanted."""
+    if str(wake.get("_lkey") or "").endswith(":and"):
+        return  # the second half of one sentence
+    where.went_on(device)
 
 
 def _handle(device: str, wake: dict, be=None) -> dict:
@@ -467,9 +479,13 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         return rec
     rec["mode"] = mode.current()
     turns.annotate(device, {"mode": rec["mode"]})
-    mcmd = None if room.is_test(device) else mode.handle_command(
+    went = wake.get("went_on")
+    if went:
+        busy = not went["over"].wait(_f("OMI_FIRST_PART_S", "12"))  # the first part reaches the agent first, or has done what it does
+    mcmd = None if went or room.is_test(device) else mode.handle_command(
         q, source="room" if room.is_room(device) else "voice", device=device)
     if mcmd:  # "Bob, silent mode" / "no glasses" / "what mode are you in": confirmed in Telegram only
+        _new_request(device, wake)
         rec.update(kind="mode", mode_cmd=mcmd.get("action"), mode=mcmd.get("mode", rec["mode"]))
         if mcmd.get("refused"):  # not done, so never "Okay."
             rec["mode_refused"] = "That only works from Telegram." if "Telegram" in mcmd["refused"] else "Guest mode isn't in use yet."
@@ -478,13 +494,15 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         _stats["mode"] = _stats.get("mode", 0) + 1
         _log(rec)
         return rec
-    if not wake.get("expects_reply") and suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
+    if not went and not wake.get("expects_reply") and suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
         rec.update(kind="suppressed", reason="short-ack")
         _stats["suppressed"] = _stats.get("suppressed", 0) + 1
         _log(rec)
         return rec
-    mm = musicmove.classify(q) if musicmove.enabled() and haact.enabled() else None
-    here = musicmove.target(room.music(device) or "") if musicmove.enabled() and haact.enabled() else None
+    if not went:  # else below, once the first answer is taken back
+        _new_request(device, wake)
+    mm = musicmove.classify(q) if not went and musicmove.enabled() and haact.enabled() else None
+    here = musicmove.target(room.music(device) or "") if not went and musicmove.enabled() and haact.enabled() else None
     own = room.player(device)
     if here and not mm and (media.classify(q) or {}).get("cmd") == "play" and (haact.state_of(own) or {} if own else {}).get("state") not in ("playing", "paused") and not media.to_resume(q):
         # "play some music" in a room with its own receiver, and nothing there or paused by voice to go on with
@@ -501,7 +519,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         _log(rec)
         _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
         return rec
-    mc = wake.get("media_cmd") or _media(q)
+    mc = None if went else wake.get("media_cmd") or _media(q)
     if mc:  # voice media transport control: act on HA directly, no LLM round-trip
         turns.mark(device, "dispatch")
         def _media_run():
@@ -523,7 +541,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         _log(rec)
         _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
         return rec
-    sc = qstatus.classify(q) if qstatus.enabled() and haact.enabled() else None
+    sc = qstatus.classify(q) if not went and qstatus.enabled() and haact.enabled() else None
     if sc:  # read-only quick status ("what's playing", "is the media room tv on"): no LLM round-trip
         spoken = qstatus.answer(sc, device=device)
         if spoken:
@@ -534,8 +552,8 @@ def _handle(device: str, wake: dict, be=None) -> dict:
             _log(rec)
             _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
             return rec
-    hc = haact.classify(q) if haact.enabled() else None
-    if (not hc and wake.get("endpoint_reason") in ("silence", "max", "eou") and fragment(q)
+    hc = haact.classify(q) if not went and haact.enabled() else None
+    if (not went and not hc and wake.get("endpoint_reason") in ("silence", "max", "eou") and fragment(q)
             and os.environ.get("OMI_DROP_FRAGMENTS", "1") not in ("0", "false", "no")):
         # truncated half-sentence ("turn off the", "can you") that never finished: a whole agent turn
         # on it is slow and useless; ask once to repeat instead
@@ -546,7 +564,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         turns.annotate(device, rec)
         _log(rec)
         return rec
-    triv = None if hc else trivia.answer(q)
+    triv = None if hc or went else trivia.answer(q)
     if triv:  # "what time is it?": answer locally, no agent round-trip
         turns.mark(device, "dispatch")
         _say(device, triv, "voice-fast")
@@ -589,7 +607,8 @@ def _handle(device: str, wake: dict, be=None) -> dict:
     be = be or backend()
     # The action-capable gateway agent handles ordinary actions itself; only the hard-gated ones
     # (other people, money, deletes, unlock/garage/alarm) and toolless backends get a confirmation.
-    if (not hc or room.is_room(device)) and (_needs_ok(device, q) if isinstance(be, OpenClawAnswer)
+    asked_ok = bool(went) and (went.get("rec") or {}).get("kind") == "confirmation"  # its card is in Telegram: no second one for the same thing
+    if not asked_ok and (not hc or room.is_room(device)) and (_needs_ok(device, q) if isinstance(be, OpenClawAnswer)
                    else voiceguard.classify(q) == "action" or _needs_ok(device, q)):
         turns.mark(device, "dispatch")
         c = voiceguard.request_confirmation(q, device, wake)
@@ -606,7 +625,22 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         ctx = ("[Follow-up in an ongoing voice conversation (no wake word). Bob just said: "
                f"\"{ctx[:600]}\"]")
 
+    tag = None
+    if room.is_personal(device) and room.one_brain(device):
+        if went:
+            r1 = went.get("rec") or {}
+            first = went.get("tag") or goon.ask(device, r1.get("question") or wake.get("went_q") or "")
+            did = "a card that asks for his OK is in his Telegram; nothing was done yet. Don't send another card, and don't do it yourself" if asked_ok else r1.get("spoken") if r1.get("kind") in ("media", "music_move", "ha", "ha_done") else f"a mode command ({r1.get('mode_cmd')}); the mode is now {r1.get('mode')}" if r1.get("kind") == "mode" else ""
+            tag, note = goon.went_on(first, q, did or "", busy and not went.get("tag"))
+            _new_request(device, wake)
+            ctx = f"{ctx}\n[{note}]"
+        else:
+            tag = goon.ask(device, q)
+        if wake.get("_grace"):
+            wake["_grace"]["tag"] = tag
+
     def run():
+        goon.using(tag)
         try:
             box["a"] = be.answer(q, ctx + ha_hint, device)
         except Exception as e:  # never raise into the watcher
@@ -630,7 +664,8 @@ def _handle(device: str, wake: dict, be=None) -> dict:
     if "err" in box or (th.is_alive()):
         rec.update(kind="error", error=box.get("err", "timeout"))
         _stats["errors"] += 1
-        _say(device, "Sorry, I couldn't get an answer just now.", "voice-answer")
+        if not goon.failed(tag):  # the answer to the first part is better than an apology
+            _say(device, "Sorry, I couldn't get an answer just now.", "voice-answer")
     elif _dictated(device, lk, rec, "before-speak"):
         return rec
     elif box.get("a"):
@@ -646,7 +681,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         tg = bool(details) and _tg(device, f"🎙️ {q}\n\n{spoken}\n\n{details}")
         if details:
             spoken += " Details in Telegram." if tg else "" if room.is_room(device) else " There's more on the Omi page."
-        _say(device, spoken, "voice-answer")
+        _say(f"{device}-t{tag}" if tag else device, spoken, "voice-answer")
         rec.update(kind="answer", spoken=spoken, details=details, telegram=tg)
         _stats["answered"] += 1
     else:
@@ -707,6 +742,13 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
             c.get("wake_stitch_pending") for c in chunks if c["end"] >= w["detected_at"]):
         return None  # stitched (boundary-safe) transcript still coming; fast_intent() is not gated
     eou_at = _eou_arrived(w, chunks)
+    if eou_at is not None and recent.cut_off(str(w.get("question") or "")):
+        # the phone calls 0.7 s without speech the end; in the middle of a sentence that is a breath (2026-12-25 17:22). Wait for the next
+        # piece: words are joined, a quiet one ends it (find_wake). The app before "listen on" sends that piece only after 10 s
+        if w.get("question_complete"):
+            return "silence"
+        came = max([eou_at] + [float(c.get("received_at") or c["end"]) for c in chunks if c["end"] >= w["detected_at"]])
+        return "silence" if not w.get("_pending") and now - came >= _f("OMI_WAKE_CUT_OFF_S", "12") or now - w["detected_at"] >= 60 else None
     if eou_at is not None and now - eou_at >= _f("OMI_WAKE_EOU_MAX_WAIT_S", "1.5"):
         return "eou"  # phone VAD ended the speech: messy/unfinished-looking text can't stall it
     if w.get("question_complete"):
@@ -805,6 +847,23 @@ def _grace_merge(device: str, k: str, w: dict, now: float) -> str | None:
     g["n"] = g.get("n", 0) + 1
     _stats["grace_merged"] = _stats.get("grace_merged", 0) + 1
     return f"{g['base']}:g{g['n']}"
+
+
+def _went_on(device: str, k: str, w: dict, cs: list[dict], now: float) -> dict | None:
+    """The turn has started, perhaps with the agent already, and he goes on with the same sentence: the whole of it becomes a turn of its own (goon.py)."""
+    g = _inflight.get(device)
+    if (not g or not g["ctl"]["committed"] or g["base"] != (w.get("_key") or _key(device, w)) or now - g["at"] > _f("OMI_WENT_ON_S", "40")
+            or w.get("followup") or not room.is_personal(device) or not room.one_brain(device)):
+        return None
+    q = str(w.get("question") or "")
+    if not goon.rest(g["q"], q, half(g["q"]) or question_shape({"question": g["q"]}) == "unfinished"):
+        return None
+    goon.hold(g["ctl"].get("tag"))
+    if endpoint_reason({**w, "_pending": w.get("_pending")}, cs, now) is None or half(q):
+        return None
+    g["n"] = g.get("n", 0) + 1
+    _stats["went_on"] = _stats.get("went_on", 0) + 1
+    return {**w, "went_on": g["ctl"], "went_q": g["q"], "early_ack": True, "_key": g["base"], "_wkey": f"{g['base']}:w{g['n']}"}
 
 
 def _graced(wake: dict, rec: dict) -> bool:
@@ -917,6 +976,7 @@ def fast_intent(w: dict) -> dict | None:
                 return None  # 'pause my spotify ... and then ...': a longer request, keep normal endpointing
             if not rest and w.get("_pending"):
                 return None  # a later chunk is still in ASR: it may extend the command; wait for it
+        rest = " ".join(parts[i:]).strip()
         try:
             mp = mode.parse(q)
         except Exception:
@@ -929,12 +989,28 @@ def fast_intent(w: dict) -> dict | None:
         mc = media.classify(q) if media.enabled() else None
         if mc and mc["cmd"] in ("volume_up", "volume_down") and media.AMOUNT.match(media._norm(" ".join(parts[i:]))):
             continue  # "turn it up" ... "by 10": the next piece says how much
+        more_of_it = rest and (versions.detail(rest) if mc and mc["cmd"] == "play" else versions.room_in(rest) if not mc and haact.enabled() and haact.classify(q) else None)
+        if more_of_it:
+            more = " ".join(parts).strip()  # "resume." ... "My music on the downstairs."
+            c = None if dangling(more) else versions.quick(more)
+            return {"question": more, "kind": c[0], "cmd": c[1]} if c else None
         if mc:
             return {"question": q, "kind": "media", "cmd": mc}
         hc = haact.classify(q) if haact.enabled() else None
         if hc:
             return {"question": q, "kind": "ha", "cmd": hc}
     return None
+
+
+def _first_piece(fi: dict, w: dict, cs: list[dict], now: float) -> bool:
+    """Only the recording up to the wake word is here, so his sentence most likely goes on: "resume." ... "my music on the downstairs." (2026-12-25 15:03, 0.9 s
+    after the wake). Three of 74 quick commands. The next piece is there about 2 s later; nothing that could follow "pause" or "skip" changes them."""
+    if fi["kind"] in ("mode", "music_move") or fi["kind"] == "media" and fi["cmd"]["cmd"] in versions.COMPLETE or not w.get("wake_ms"):
+        return False
+    run = [c for c in cs if c.get("wake_ms") == w["wake_ms"]]
+    if not run or any(c.get("preroll") is not True or c.get("eou") for c in run):
+        return False
+    return now - max(c.get("received_at") or c["transcribed_at"] for c in run) < _f("OMI_FIRST_PIECE_S", "3")
 
 
 def ack_due(w: dict, chunks: list[dict], now: float) -> bool:
@@ -951,6 +1027,25 @@ def ack_due(w: dict, chunks: list[dict], now: float) -> bool:
     return now - arrived >= _f("OMI_WAKE_ACK_QUIET_S", "1.5")
 
 
+_hearing: dict[str, float] = {}  # device -> when a check last found it in the middle of what he says
+
+
+def still_hearing(now: float | None = None) -> str | None:
+    """A phone or pendant that he is still talking to, or whose words are not here yet."""
+    now = now or time.time()
+    return next((d for d, t in _hearing.items() if 0 <= now - t <= 2.5), None)
+
+
+def hearing(device: str) -> bool:
+    """This phone or pendant: he is still talking to it, or has only paused."""
+    return 0 <= time.time() - _hearing.get(device, 0) <= 2.5
+
+
+def half(q: str) -> bool:
+    """Half a sentence, and no command that can run as it is."""
+    return (recent.cut_off(q) or fragment(q)) and not _media(q) and not (haact.enabled() and haact.classify(q))
+
+
 _empty: dict[str, float] = {}  # wakes without words, already reported
 DIDNT_CATCH = "Sorry, I didn't catch that."
 
@@ -958,7 +1053,7 @@ DIDNT_CATCH = "Sorry, I didn't catch that."
 def _drop(device: str, wake: dict, why: str, say: str | None = None) -> None:
     """A wake that gets no answer still leaves a turn with the reason, and gives the music its level back. say: what he hears instead."""
     now = time.time()
-    print(f"[heybob] {device}: no answer to {wake.get('question')!r}: {why}", flush=True)
+    print(f"[heybob] {device}: no answer to {guests.words(wake.get('question'))}: {why}", flush=True)
     rec = {"ts": now, "device": device, "question": wake.get("question"), "chunk": wake.get("chunk"), "detected_at": wake.get("detected_at"),
            "kind": "dropped", "reason": why, **({"spoken": say} if say else {}), **({} if room.is_private(device) else {"shared": True})}
     try:
@@ -999,6 +1094,39 @@ def _turn(device: str, wake: dict, be=None) -> None:
         _drop(device, wake, f"error: {type(e).__name__}", "Sorry, something went wrong.")
 
 
+def _two_versions(device: str, text: str, ev: dict) -> bool | None:
+    """The phone or pendant heard what a room speaker is already working on. Where they contradict each other, the one he wears is right.
+    True = this one has to act itself: the speaker had only a stray word, and has answered it already."""
+    first = ev.get("first") or {}
+    if not room.is_personal(device) or not first.get("device") or not room.is_room(first["device"]):
+        return
+    if full := versions.whole(text, first["text"]):  # this one has only a piece of it
+        if versions.quick(first["text"]) or room.correct(first["device"], first["event_id"], full) != "swapped":
+            room.agree(first["device"], first["event_id"])
+        return
+    if versions.quick(first["text"]) and not versions.quick(text) and not ledger._QUESTION.search(text):
+        return room.agree(first["device"], first["event_id"])  # "... to the meteor room": a command we know isn't given up for words that nobody understands
+    if not ledger.worn_wins() or ledger.noise(text) or room.doubtful(text) and not room.doubtful(first["text"]) and not ledger.noise(first["text"]):
+        return room.agree(first["device"], first["event_id"])
+    stray = versions.did_nothing(first["text"]) and versions.request(text)
+    better = stray or ev.get("differs") or ledger.noise(first["text"]) or ledger.fuller(text, first["text"])
+    if not better:
+        return room.agree(first["device"], first["event_id"])
+    if room.correct(first["device"], first["event_id"], text) == "swapped":
+        _stats["corrected"] = _stats.get("corrected", 0) + 1
+        print(f"[heybob] {first['device']} understood {guests.words(first['text'])}, {device} {guests.words(text)}: the second one counts", flush=True)
+    elif stray:
+        ledger.acts(ev)
+        return True
+    elif ev.get("differs") and not room._asks(first["text"]):
+        room.already(first["device"], first["event_id"], first["text"], text)
+
+
+def _began(w: dict, cs: list[dict]) -> float | None:
+    """Start of the recording that holds the wake; only needed when the phone itself didn't notice the wake."""
+    return None if w.get("wake_ms") else next((c["start"] for c in cs if c["name"] == w.get("chunk")), None)
+
+
 def check(archive: Path, device: str | None = None, now: float | None = None, be=None) -> list[dict]:
     """Find completed, unanswered wake questions and answer each in a thread."""
     if not enabled():
@@ -1011,6 +1139,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
     for d in devs:
         cs = [c for c in chunks if c["device"] == d]  # find_wake skips bob-playback text itself
         ledger.tag(cs)
+        other = followup.only_his(d, cs)
         w = recent.find_wake(cs)
         if w and any(c.get("dictation") for c in cs if c["name"] == w["chunk"]):
             w = None  # Omi overheard Gboard dictation already sent to Telegram: never a wake
@@ -1027,6 +1156,8 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             k = gk  # follow-on speech inside the grace window: re-run the turn with the merged question
         elif k in _done and (w2 := _second_part(d, k, w, now)):
             w, k = w2, w2["_key"]
+        elif k in _done and (w2 := _went_on(d, k, {**w, "_pending": recent.pending(archive, d, now)}, cs, now)):
+            w, k, gk = w2, w2["_wkey"], w2["_wkey"]
         from . import outreach
         if w.get("followup") and outreach.owns(w["followup"].get("parent_turn_id")):
             # Damon answering a question Bob raised (voice outreach): wait for the full answer (no
@@ -1042,6 +1173,10 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 _stats["outreach_answers"] = _stats.get("outreach_answers", 0) + 1
             continue
         w = {**w, "_pending": recent.pending(archive, d, now)}
+        if k not in _done and recent.near_empty(w.get("question") or "") and now - w["detected_at"] < 60 and ownwords.audible(now, 5):
+            continue  # nothing of his yet, and Bob is speaking from the big speakers: his words come next, and no "didn't catch that" over them
+        if other and not w.get("question") and followup.is_mark(d, w.get("wake_ms")):
+            continue  # only Bob at another speaker: nobody asked anything, so no "didn't catch that" either
         if _no_words(w, cs, now):
             if now - w["wake_ms"] / 1000 < 45 and k not in _empty and room.listening_elsewhere():
                 continue  # a long question that the other speaker is still hearing: no "didn't catch that" over it
@@ -1051,10 +1186,12 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 for old in [x for x, t in _empty.items() if now - t > 3600]:
                     _empty.pop(old)
             if first and ledger.claim(f"{k}:empty", now):
-                other = ledger.taken(d, w["wake_ms"] / 1000)
+                other = ledger.taken(d, w["wake_ms"] / 1000) or (next((c for c in cs if c.get("own") and c["end"] >= w["detected_at"] - 1), None) and "Bob's own voice")
                 _drop(d, w, f"no words after the wake{f'; {other} has the question' if other else ''}", None if other else DIDNT_CATCH)
             continue
-        fi = fast_intent(w)
+        fi = None if w.get("went_on") else fast_intent(w)  # the agent sees to the whole: a quick command would do the first part again
+        if fi and _first_piece(fi, w, cs, now):
+            continue
         if fi:  # complete fast-path command: endpoint now, drop trailing lyrics/noise chunks
             w = {**w, "question": fi["question"], "question_complete": True, "unfinished": False,
                  "endpoint_reason": "fast_intent", "early_intent": early_intent_enabled()}
@@ -1064,14 +1201,28 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             w = {**w, "endpoint_reason": endpoint_reason(w, cs, now)}
         if w.get("endpoint_reason"):
             w = {**w, "endpoint_debug": endpoint_debug(w, cs, now)}
-        mc = _media(w["question"])
+        half_ = half(w["question"])
+        _hearing.pop(d, None)
+        if k not in _done:
+            if recent.gave_up(w["question"]) or half_ and (w["endpoint_reason"] or _eou_arrived(w, cs)) and (other := ledger.taken(d, w["detected_at"])):
+                with _lock:
+                    _done[k] = now
+                if ledger.claim(f"{k}:left", now):
+                    _drop(d, w, "he gave up" if recent.gave_up(w["question"]) else f"{other} has the whole sentence")
+                continue
+            if not w["endpoint_reason"]:
+                if now - w["detected_at"] < 45:
+                    _hearing[d] = now
+            elif now - w["detected_at"] < 45 and (room.speaking() or half_ and room.listening_elsewhere()):
+                continue  # another speaker still hears him: its text will have the rest, and nobody talks over him
+        mc = None if w.get("went_on") else _media(w["question"])
         quick = bool(mc) or short_ack(w["question"])  # never a digging line for these
         if mc and not w.get("question_complete") and ack_due(w, cs, now):
             w = {**w, "media_cmd": mc}  # media command: act at the 1.5 s quiet gap, not the full endpoint
         elif short_ack(w["question"]) and suppressed(d, w, now) and ack_due(w, cs, now):
             pass  # handle() logs it as suppressed without waiting for the endpoint
         elif not ready(w, cs, now):
-            if not quick and ack_due(w, cs, now):
+            if not quick and question_shape(w) == "complete" and not w["_pending"] and ack_due(w, cs, now):  # never into half a sentence
                 with _lock:
                     first = k not in _acked and k not in _done
                     if first:
@@ -1079,6 +1230,16 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 if first and not aloud.for_worn(d):  # his answer comes from the room's speakers: nothing from the phone
                     _say(d, random.choice(DIGGING), "voice-ack")
                     _stats["acks"] += 1
+            continue
+        at, began = clock.ours(d, w["wake_ms"] / 1000 if w.get("wake_ms") else None), clock.ours(d, _began(w, cs))
+        kept = room.without_bob(d, str(w.get("question") or ""), at or began, now)  # the pendant hears the room's speakers too
+        if kept != w.get("question"):
+            w = {**w, "question": kept, "_bob": not kept}
+        if not w.get("followup") and k not in _done and (w.get("_bob") or w.get("question") and ledger.noise(str(w["question"]))):
+            with _lock:
+                _done[k] = now
+            if ledger.claim(k, now):
+                _drop(d, w, "noise")  # nothing was asked: nothing is said
             continue
         if k in _acked:
             w = {**w, "early_ack": True}
@@ -1090,14 +1251,18 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 _first[d] = {"base": w.get("_key") or _key(d, w), "q": fi["question"], "at": now, "used": False}
             elif k.endswith(":and") and d in _first:
                 _first[d]["used"] = True
-            ev = ledger.admit("omi-wake-followup" if w.get("followup") else "omi-wake", d, str(w.get("question") or ""), key=k, ts=now,
-                              heard=w["wake_ms"] / 1000 if w.get("wake_ms") else None)  # detected_at can be many seconds late
+            ev = ledger.admit("omi-wake-followup" if w.get("followup") else "omi-wake", d, str(w.get("question") or ""), key=k, ts=now, heard=at, began=began)  # detected_at can be many seconds late
             if not ev["act"]:
                 _stats["dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed"] = \
                     _stats.get("dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed", 0) + 1
                 if ev["reason"] != "duplicate-key":  # that one has its turn already
-                    dropped.append((d, w, f"{ev['reason']} of {ev.get('ref')}"))
-                continue
+                    if not _two_versions(d, str(w.get("question") or ""), ev):
+                        dropped.append((d, w, f"{ev['reason']} of {ev.get('ref')}"))
+                if not ev["act"]:
+                    continue
+            room.heard_again(d)
+            if ev.get("rest"):  # "Skip this" is done already, by the room speaker
+                w = {**w, "question": ev["rest"]}
             w = {**w, "ledger": {"event_id": ev["event_id"], "reason": ev["reason"]}}
         with _lock:
             wch = [c["name"] for c in cs if c["end"] >= w["detected_at"] - 1
@@ -1113,7 +1278,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 else:
                     dropped.append((d, w, why))
                 continue
-            w = {**w, "_lkey": k, "_grace": {"cancel": threading.Event(), "committed": False}}
+            w = {**w, "_lkey": k, "_grace": {"cancel": threading.Event(), "committed": False, "over": threading.Event()}}
             _inflight[d] = {"k": k, "base": w.get("_key") or _key(d, w), "q": str(w.get("question") or ""),
                             "at": now, "ctl": w["_grace"], "n": _inflight.get(d, {}).get("n", 0)
                             if gk else 0}

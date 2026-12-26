@@ -36,6 +36,8 @@ import uuid
 from collections import deque
 from pathlib import Path
 
+from . import voices
+
 SAMPLE_RATE = 24000
 TEST_LINES = [
     "Testing, testing. This is Bob, coming to you live from a GPU in the basement.",
@@ -184,6 +186,11 @@ def _instead(item: dict, why: str) -> None:
 def on_played(item_id: str, data: dict) -> None:
     """The phone's report. It also comes when playing failed, then without audio; and with part of it when the stream broke off."""
     item = _items.get(item_id)
+    if item:
+        try:
+            voices.ends(item["device"], item_id, time.time() - float(data.get("played_ms") or 0) / 1000)
+        except (TypeError, ValueError):
+            voices.ends(item["device"], item_id)
     if not item or not managed(item.get("device")):
         return
     try:
@@ -294,9 +301,13 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     if not text:
         raise ValueError("empty text")
     from . import mode, room
+    from . import goon, spoken
+    tag = None
+    if room.is_personal(device):
+        device, tag = room.split(device)  # which question of the phone this answers
     if not mode.speech_allowed():
+        goon.answered(tag)
         return _silenced(room.split(device)[0], text, source)
-    from . import spoken
     full, long = text, len(text) > max_chars()
     if long:
         text = shorten(text, max_chars(), MORE_TEST if room.is_test(device) else MORE)
@@ -306,27 +317,96 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     item = {"id": uuid.uuid4().hex[:16], "device": device, "text": text, "full": full,
             "voice": voice or os.environ.get("OMI_TTS_VOICE", "bob"),
             "queued_at": time.time(), "source": source}
+    if source in ("api", "voice-answer") and not goon.line(device, tag, item):
+        return {**item, "held": True}
     if long:
         item["whole_sent"] = True
         threading.Thread(target=_send_whole, args=(item, full), daemon=True, name="speak-whole").start()
     from . import aloud, turns
+    if room.hushed(device):  # a room speaker completes what this one only half heard
+        item["outcome"] = "not said: completed by the room speaker"
+        turns.end(device, "completed-elsewhere")
+        return item
     big = None if source in aloud.NOT_ANSWERS else aloud.for_worn(device, text)
+    if source == "voice-ack" and not big and (dev := room.beside(device)):
+        if room.still_hears(dev):  # nobody else says a short line, so the phone does; but not into the microphone that is still open
+            item["outcome"] = "waits: the room speaker still listens"
+            threading.Thread(target=_when_it_stopped, args=(item, dev, room.ear(dev), (turns.open_turn(device) or {}).get("turn_id")), daemon=True, name="ack-waits").start()
+            return item
+    asked = not big and source not in aloud.NOT_ANSWERS and turns.open_turn(device) is not None
+    if asked and room.beside(device):  # one of two speakers: which one shows when this one's turn ends
+        with _cv:
+            _expire(item["queued_at"])
+            _items[item["id"]] = item
+        if room.answers_for(item):
+            turns.on_speak(device, item)
+            return item
     with _cv:
         _expire(item["queued_at"])
+        item["aloud"] = bool(big)
         _items[item["id"]] = item
         if not big:
             _queue(item)
     turns.on_speak(device, item)
     if big:
-        aloud.start(big, text, lambda res, began, ended: _was_aloud(item, res, began, ended))
+        if aloud.slow(text):  # the music plays on until the clip is there
+            from . import duck
+            duck.on_turn_end(device)
+        aloud.start(big, text, lambda res, began, ended: _was_aloud(item, res, began, ended), told=bool(item.get("whole_sent")),
+                    may=lambda: _begins(item))
         return item
     _render(item)
     return item
 
 
+def _when_it_stopped(item: dict, dev: str, ear: dict | None, turn: str | None) -> None:
+    """The phone's "On it." beside a room speaker that still listens: said once that one has heard him out, so it is never part of his sentence and doesn't keep the
+    microphone open. Not said if there is an answer by then, he has said "Hey Bob" there again, or his request is no longer the phone's."""
+    from . import env, mode, room, turns
+    device, since = item["device"], item["queued_at"]
+    end = time.monotonic() + env.num("OMI_ACK_WAIT_S", "3")  # Home Assistant's word can be lost: silence would be worse
+    while room.ear(dev) is ear and room.still_hears(dev) and time.monotonic() < end:
+        time.sleep(0.05)
+    now = turns.open_turn(device)
+    if (room.ear(dev) is not ear or not now or now.get("turn_id") != turn or spoken_since(device, since) or room.taken_over(device) or not mode.speech_allowed()):
+        item["outcome"] = "not said: no longer needed"
+        return
+    item.pop("outcome", None)
+    item["queued_at"] = time.time()
+    with _cv:
+        _expire(item["queued_at"])
+        _items[item["id"]] = item
+        _queue(item)
+    turns.on_speak(device, item)
+    _render(item)
+
+
 def _queue(item: dict) -> None:  # under _cv
     _queues.setdefault(item["device"], deque()).append(item["id"])
     _cv.notify_all()
+
+
+def _begins(item: dict) -> bool:
+    """The clip goes out now, and nothing can call it back: from here on it counts as said."""
+    with _cv:
+        item["begun"] = not item.get("taken")
+        return item["begun"]
+
+
+def take_back(item_id: str) -> bool:
+    """A line the phone hasn't fetched yet, or one the big speakers haven't begun (it may be cancelled already, because he spoke again): it isn't said."""
+    with _cv:
+        it = _items.get(item_id)
+        if it and it.get("aloud"):
+            it["taken"] = not it.get("begun")
+            return it["taken"]
+        q = _queues.get((it or {}).get("device") or "")
+        if not q or item_id not in q:
+            return False
+        q.remove(item_id)
+        _items.pop(item_id)
+    drop_prerender(item_id)
+    return True
 
 
 def _render(item: dict) -> None:
@@ -335,23 +415,47 @@ def _render(item: dict) -> None:
         threading.Thread(target=_follow, args=(item,), daemon=True, name="speak-follow").start()
 
 
+def said_in_room(item: dict) -> None:
+    """A room speaker took the phone's answer: the phone's turn is over."""
+    from . import turns
+    item["outcome"], item["elsewhere"] = "said by the room speaker", True
+    turns.on_speak(item["device"], item)  # if it was taken before enqueue() came to it
+    turns.on_played(item["id"], time.time(), None)
+
+
+def back_to_phone(item: dict) -> None:
+    """The room speaker never came to it: the phone says it after all."""
+    with _cv:
+        item["queued_at"] = time.time()
+        _items[item["id"]] = item
+        _queue(item)
+    _render(item)
+
+
 def _was_aloud(item: dict, res: str, began: float, ended: float) -> None:
     """The room's big speakers had it. Only when it certainly wasn't sent does the phone say it."""
     from . import aloud, mode, turns
+    if item.get("taken"):  # he went on: goon.py has it
+        return turns.on_played(item["id"], None, None)
     if res == "not sent" and not mode.speech_allowed():
         _instead(item, "silent mode since")
         turns.on_played(item["id"], None, None)
     elif res == "not sent":
         with _cv:
-            item["queued_at"] = time.time()
+            item["queued_at"], item["aloud"] = time.time(), False
             _queue(item)
         _render(item)
     elif res == "said":
         with _cv:
             item["outcome"] = "said"
         turns.on_played(item["id"], began, ended)
+    elif res == "told":
+        item["outcome"] = aloud.LOST
     elif res == "overtaken":
-        _instead(item, aloud.OVERTAKEN)
+        if aloud.quick(str(item.get("source") or "").removeprefix("voice-").replace("-", "_"), item["text"]):
+            item["outcome"] = aloud.OVERTAKEN
+        else:
+            _instead(item, aloud.OVERTAKEN)
         turns.on_played(item["id"], None, None)
     else:
         _instead(item, "sent to the room's speakers, maybe not heard")
@@ -540,6 +644,7 @@ def next_item(device: str, wait: float) -> dict | None:
                     item = _items.get(q.popleft())
                     if item:
                         item["delivered_at"] = time.time()
+                        voices.starts(device, item["id"], most=3 + len(item["text"]) / 11)  # its report says when it was really over
                         _cv.notify_all()
                         return item
                     continue

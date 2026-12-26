@@ -10,6 +10,7 @@ Endpoints (all POST bodies raw, `Authorization: Bearer $OMI_INGEST_TOKEN` if set
   GET  /v1/transcripts/recent?minutes=15[&device=D]  recent chunk transcripts + latest Hey Bob question (recent.py)
   POST /v1/speak, /v1/speak/test, /v1/speak/played; GET /v1/speak/next, /v1/speak/audio  (speak.py)
   POST /v1/voice/text-turn             room speaker (HA Voice PE) turn: text in, Bob's spoken line out (room.py)
+  POST /v1/voice/hearing               room speaker: he goes on after a pause (room.on_hearing)
   GET/POST /v1/mode, POST /v1/mode/command, POST /v1/surface  (mode.py / surfaces.py)
   POST /v1/bridge-health?device=D       body = JSON health line (rssi, ram_q, spool, posts_ok, wake_*, ...)
   POST /v1/bridge-log?device=D          body = UTF-8 app log lines, appended to <intake>/../bridge-logs/D.log
@@ -44,6 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from . import env, guests
 from . import omi_protocol as O
 
 SEGMENT_EXT = {"ogg", "opus", "wav", "m4a", "mp3", "flac", "webm"}
@@ -183,7 +185,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
         timeout = 75  # idle keep-alive socket closes after this (> the 25 s /v1/speak/next long-poll)
 
         def log_message(self, fmt, *a):  # quieter default logging
-            log(f"{self.client_address[0]} {fmt % a}")
+            line = fmt % a
+            log(f"{self.client_address[0]} {re.sub(r"\?\S*", "?...", line) if "?" in line and guests.on() else line}")
 
         def _reply(self, code: int, obj) -> None:
             body = (json.dumps(obj) if not isinstance(obj, str) else obj).encode()
@@ -418,13 +421,12 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 if u.path == "/v1/speak/test":
                     item = speak.enqueue_test(device)
                 elif u.path == "/v1/speak":
-                    from . import ledger
-                    why = ledger.device_cancelled(device)
+                    from . import ledger, room
+                    why = ledger.device_cancelled(room.plain(device))
                     if why:  # agent reply to a voice turn that turned out to be Telegram dictation
                         ledger.log("cancel", "dictation-agent-speak", device=device, text=str(data.get("text", ""))[:200])
                         return self._reply(200, {"ok": True, "dropped": "dictation"})
-                    from . import room
-                    to = room.misdirected(device)
+                    to = room.misdirected(device) if room.plain(device) == device else None  # with a tag it is the phone's own
                     if to:
                         log(f"speak for {device} answers a room turn -> {to}")
                         device = to
@@ -490,6 +492,16 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             log(f"room turn {r['turn_id']} on {device}: kind={r['kind']} chars={len(r['text'])} late={r['late']}")
             return self._reply(200, r)
 
+        def _hearing(self, body: bytes):
+            """POST /v1/voice/hearing {satellite, speaking}: bob_voice says that he goes on after a pause in the middle of a sentence, or that it is over."""
+            from . import room
+            try:
+                data = json.loads(body or b"{}")
+                room.on_hearing(str(data["satellite"])[:120], bool(data.get("speaking")))
+            except (ValueError, KeyError, TypeError) as e:
+                return self._reply(400, {"error": type(e).__name__})
+            return self._reply(200, {"ok": True})
+
         def _mode_post(self, u, body: bytes):
             """POST /v1/mode {mode, until?, minutes?, source?} (phone app toggle, main Bob, scripts);
             POST /v1/mode/command {text, source?} (raw phrase or /mode, /surface slash command);
@@ -552,10 +564,10 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
             except ValueError:
                 return self._reply(400, {"error": "bad content-length"})
             if u.path == "/v1/ledger/event":
-                from . import ledger
+                from . import ledger, room as _room
                 try:
                     b = json.loads(self.rfile.read(min(n, 16384)) or b"{}")
-                    ev = ledger.admit(str(b.get("source") or "other"), b.get("device"), str(b.get("text") or ""),
+                    ev = ledger.admit(str(b.get("source") or "other"), _room.plain(b.get("device")), str(b.get("text") or ""),
                                       key=b.get("key"), ts=b.get("ts"), intent=b.get("intent"))
                 except (ValueError, TypeError) as e:
                     return self._reply(400, {"error": str(e)})
@@ -573,6 +585,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(400, {"error": "unknown target", "targets": musicmove.target_names()})
                 if j.get("dry"):
                     return self._reply(200, {"dry": True, "cmd": cmd, "plan": musicmove.plan(cmd, dry=True)})
+                from . import room
+                j["device"] = room.plain(j.get("device"))
                 ot = turns.open_turn(j.get("device"))
                 r = musicmove.execute(cmd, device=j.get("device") or (ot or {}).get("device"),
                                       turn_id=j.get("turn_id") or (ot or {}).get("turn_id"),
@@ -594,7 +608,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 if agent != "main" and (j.get("device") or room.recent()):  # drop the turn tag; unnamed -> room turn?
                     j["device"] = room.split(j.get("device"))[0] or (
                         None if _turns.open_turn(None) else room.recent())
-                ot = _turns.open_turn(j.get("device"))
+                ot = _turns.open_turn(room.plain(j.get("device")))
                 if agent not in ("voice", "main"):
                     agent = "voice"  # main Bob says so; a call that names nobody gets no extra rights
                 tid = j.get("turn_id") or (ot or {}).get("turn_id") if agent == "voice" else j.get("turn_id")
@@ -605,6 +619,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                                transcript=j.get("transcript") or (ot or {}).get("transcript"),
                                session_key=j.get("session_key"))
                 return self._reply(200, r)
+            if u.path == "/v1/voice/hearing":
+                return self._hearing(self.rfile.read(n) if 0 < n <= 4096 else b"")
             if u.path == "/v1/voice/text-turn":
                 return self._text_turn(self.rfile.read(n) if 0 < n <= 4096 else b"")
             if u.path in ("/v1/mode", "/v1/mode/command", "/v1/surface"):
@@ -643,7 +659,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 from . import ledger, recent
                 arch = Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive"))
                 try:
-                    cs = recent.load(arch, ts - float(os.environ.get("OMI_DICTATION_WINDOW_S", "60")) - 15, ts + 10)
+                    cs = recent.load(arch, ts - env.num("OMI_DICTATION_WINDOW_S", "60") - 15, ts + 10)
                 except Exception:  # noqa: BLE001
                     cs = []
                 out = ledger.telegram(text, ts, cs)
@@ -727,11 +743,15 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return v if 1_600_000_000 < v < time.time() + 86400 else None
                 except ValueError:
                     return None
+            from . import clock
+            clock.sent(device, _ms("sent_ms"), time.time())
             turns.chunk(f.stem, device=device, chunk_recv=time.time(), chunk_sent=_ms("sent_ms"),
                         wake_phone=_ms("wake_ms"), eou=_eou(q))
             if _turn(q):
                 try:  # fire-and-forget: lower the playing speaker while Bob listens
                     from . import duck
+                    from . import room
+                    room.worn_wake(device, _ms("wake_ms"))
                     duck.on_wake(device, _turn_meta(q).get("wake_ms"))
                 except Exception as e:
                     log(f"duck hook: {e}")
