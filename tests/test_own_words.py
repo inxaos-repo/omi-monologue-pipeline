@@ -192,3 +192,18 @@ def test_written_once_and_without_words_for_guests(n, monkeypatch):
     from omi_pipeline import guests, turns
     t = time.time(); [ownwords.note(PHONE, "Read by example, 35.", "", t, t + 2) for _ in range(5)]; monkeypatch.setattr(guests, "on", lambda: True); ownwords.note(PHONE, "Something private.", "", t, t + 2)
     f = next(turns._dir().glob("own-words-*.jsonl")).read_text(); assert f.count("\n") == 2 and "private" not in f and "Read by example" in f
+
+
+@pytest.mark.parametrize("state", ['{"on": true}', '{"on": tr', "[]", ""])
+@pytest.mark.parametrize("his", ["Read by example, 35. Umbrella.", "Read by example, 35.", "Lead by Example, 35.99. Pineapple umbrella."])
+def test_no_spoken_word_in_the_log_with_guests_on_or_unknown(n, his, state):
+    """The reason held what was left of his sentence (review, 2026-12-25). Through room.run, with the real switch on, or unreadable."""
+    from omi_pipeline import guests, turns
+    ownwords._noted.clear()  # each recording is written once
+    guests._path().parent.mkdir(parents=True, exist_ok=True); guests._path().write_text(state); assert guests.on()
+    try:
+        at_the_pinevoice(n, BOB, his)
+    finally:
+        guests._path().unlink()
+    log = "".join(f.read_text() for f in turns._dir().glob("own-words-*.jsonl")).lower(); assert '"reason"' in log
+    assert not [w for w in ("read by", "lead by", "example", "35", "umbrella", "pineapple") if any(w in str(v) for x in log.splitlines() for k, v in json.loads(x).items() if k not in ("ts", "from", "to"))]
