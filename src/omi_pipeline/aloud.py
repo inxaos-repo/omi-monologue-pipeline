@@ -80,18 +80,6 @@ def usable(room: str | None) -> dict | None:
     return c if c and not guests.on() and mode.speech_allowed() and _playing(c["player"]) else None
 
 
-def music(room: str | None) -> bool:
-    """Music is heard from this room's big speakers right now, also Spotify played straight on the receiver. Paused, off or not known = no. Reads only."""
-    from . import duck, media, where
-    c = rooms().get(where.key(room)) if room else None
-    if not c or not duck.awake(duck._get(c["volume"])):
-        return False
-    if (duck._get(c["player"]) or {}).get("state") == "playing":
-        return True
-    s = duck._get(media.PREFERRED) or {}
-    return s.get("state") == "playing" and duck.loud_of({**s, "entity_id": media.PREFERRED}) == c["volume"]
-
-
 def confirms(entity: str) -> bool:
     return any(c["player"] == entity and c.get("after_pause") for c in rooms().values())
 
