@@ -776,6 +776,9 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if asked:
         wake.update(context=asked["text"], expects_reply=True,
                     followup={"parent_turn_id": asked["turn"], "conversation_id": asked["turn"], "depth": 1})
+    from . import goon
+    doubt = bool(_reopened.get(device)) or bool(asked) and not began  # not when he said "Hey Bob" after all
+    goon.heard(device, t["id"], doubt, t["lines"])
     with _cv:
         old = _turns.get(device)
         if old:
@@ -823,6 +826,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
                 del _void[:-20]
                 text, t["open"] = t["swap"], False
                 t = _turns[device] = new
+                goon.heard(device, t["id"], doubt, t["lines"])
                 out["turn_id"], unsure = t["id"], False
                 end = time.monotonic() + limit
                 start(t, {**wake, "question": text})

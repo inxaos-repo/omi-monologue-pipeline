@@ -22,6 +22,7 @@ from . import guests
 
 _lock = threading.RLock()
 _asked: dict[str, dict] = {}  # tag -> {device, tag, q, at, lines, talking, next, held, held_at, released}
+_rooms: dict[str, dict] = {}  # turns at the room speakers: only for unsure()
 _local = threading.local()    # the tag of the turn whose prompt is being made
 
 # what follows belongs to the sentence before; anything else ("Did you feed the dog?") is another matter
@@ -69,6 +70,14 @@ def ask(device: str, q: str, unsure: bool = False) -> str:
     return tag
 
 
+def heard(device: str, tag: str, unsure: bool, lines: list) -> None:
+    """The same for a turn at a room speaker. `unsure`: its microphone opened by itself after a question of Bob's; nobody said "Hey Bob"."""
+    with _lock:
+        for t in [t for t, x in _rooms.items() if time.time() - x["at"] > 600]:
+            _rooms.pop(t)
+        _rooms[tag] = {"device": device, "at": time.time(), "lines": lines, "unsure": unsure}
+
+
 def address(device: str) -> str:
     tag = getattr(_local, "tag", None)
     return f"{device}-t{tag}" if tag else device
@@ -93,10 +102,13 @@ def unsure(device: str | None) -> bool:
     from . import room
     dev, tag = room.split(device)
     with _lock:
-        if tag in _asked:
-            return bool(_asked[tag].get("unsure"))
-        mine = [x for x in _asked.values() if x["device"] == dev and time.time() - x["at"] < 300]
-        return bool(mine) and (bool(mine[-1].get("unsure")) or any(x.get("unsure") and not x["lines"] and not x.get("nothing") and time.time() - x["at"] < 60 for x in mine))
+        every = {**_asked, **_rooms}
+        if tag:
+            return bool(every[tag].get("unsure")) if tag in every else True  # too old, or from before a restart: nobody knows any more
+        late = [x for x in every.values() if time.time() - x["at"] < 300]
+        mine = [x for x in late if x["device"] == dev] or late  # the agent may name another speaker than the one that heard it
+        return bool(mine) and bool(max(mine, key=lambda x: x["at"]).get("unsure")) or any(
+            x.get("unsure") and not x["lines"] and not x.get("nothing") and time.time() - x["at"] < 60 for x in every.values())
 
 
 def over(tag: str | None) -> bool:

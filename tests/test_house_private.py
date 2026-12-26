@@ -417,7 +417,7 @@ OPENS = {"domain": "cover", "service": "open_cover", "entity_id": DOOR, "agent":
 @pytest.fixture
 def phone_asked():
     from omi_pipeline import goon
-    goon._asked.clear(); yield lambda q, unsure: goon.ask("omi-phone", q, unsure); goon._asked.clear()
+    goon._asked.clear(), goon._rooms.clear(); yield lambda q, unsure: goon.ask("omi-phone", q, unsure); goon._asked.clear(), goon._rooms.clear()
 
 
 @pytest.mark.parametrize("tagged", [True, False])
@@ -458,3 +458,17 @@ def test_from_telegram_as_before(ha, srv, phone_asked):  # noqa: F811
 def test_what_he_adds_to_such_a_yes_is_no_better(phone_asked):
     from omi_pipeline import goon
     t = phone_asked("Yes.", True); new, _ = goon.went_on(t, "Yes, and open the garage."); assert goon.unsure(f"omi-phone-t{new}")
+
+
+@pytest.mark.parametrize("names", ["voice-pe", "pinevoice", "omi-phone", None])
+@pytest.mark.parametrize("heard", ["voice-pe", "omi-phone"])
+def test_a_yes_from_the_television_whatever_speaker_the_call_names(ha, srv, phone_asked, heard, names):  # noqa: F811
+    """At a room speaker nothing was marked at all; and the agent may name another one than the one that heard it."""
+    from omi_pipeline import goon
+    phone_asked("Yes.", True) if heard == "omi-phone" else goon.heard(heard, "0a0a0a0a", True, [])
+    r = post(f"{srv}/v1/ha/call", {**OPENS, **({"device": names} if names else {})})[1]; assert not r["ok"] and r["gated"] and "voice wasn't recognised" in r["approval"] and ha.calls == []
+
+
+def test_hey_bob_open_the_garage_at_a_room_speaker_stays_free(ha, srv, phone_asked):  # noqa: F811
+    from omi_pipeline import goon
+    ha.script += [("opening", 20), ("open", 100)]; goon.heard("voice-pe", "0b0b0b0b", False, []); assert post(f"{srv}/v1/ha/call", {**OPENS, "device": "voice-pe-t0b0b0b0b"})[1]["ok"]
