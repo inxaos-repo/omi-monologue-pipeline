@@ -148,3 +148,12 @@ def test_a_skip_never_switches_the_receiver_on_again(ma, monkeypatch, how):
 
 def test_a_command_for_the_receiver_itself_does_not_wait(ma, monkeypatch):
     monkeypatch.setenv("OMI_VOLUME_OF", '{"media_player.ma": "media_player.rx"}'); ma.talk(0.5); t = time.time(); haact.call("media_player", "turn_off", {}, entities=[RX], path="fast"); assert time.time() - t < 0.1
+
+
+@pytest.mark.parametrize("ent", [MA, GROUP])
+def test_stop_never_waits_for_a_clip(ma, monkeypatch, ent):
+    """"Stop" goes out at once, unlike a pause. (Music Assistant itself carries it out only after the clip; the stand-in does the same.)"""
+    waits, real = [], clips.wait; monkeypatch.setattr(clips, "wait", lambda *a, **k: waits.append(a) or real(*a, **k)); ma.talk(1.0)
+    t = threading.Thread(target=haact.call, args=("media_player", "media_stop", {}), kwargs={"entities": [ent], "path": "fast"}, daemon=True); t.start(); end = time.time() + 0.7
+    while "media_stop" not in ma.log and time.time() < end: time.sleep(0.01)
+    assert "media_stop" in ma.log and ma.saying and waits == []; t.join(3); assert ma.state == "idle"

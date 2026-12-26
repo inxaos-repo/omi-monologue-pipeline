@@ -120,7 +120,7 @@ def turns(p, at, his, every):
 @pytest.mark.parametrize("his", PAIRS)
 def test_two_turns_on_the_way_down(p, lag, at, every, his, end):
     """The last one counts, whatever we sent in between. Was: 52, then 20 ended at 52."""
-    p.lag = lag; th = turns(p, at, his, every); wake(); th.join(); time.sleep(0.4 + lag)
+    p.lag = lag; th = turns(p, at, his, every); wake(); th.join(); time.sleep(0.8 + 2 * lag); assert p.n <= max(his[-1], 30)  # already while he talks, not only at the end
     if end == "turn": duck.on_turn_end(PINE)
     else: answer(p).join(6)
     time.sleep(1.3 + 2 * lag); assert p.n == his[-1] and volumes.last(RX) == pytest.approx(his[-1] / 80) and not duck._dips and not duck._owed
@@ -193,3 +193,60 @@ def test_a_step_that_fails(p, monkeypatch):
     monkeypatch.setattr(duck, "RETRY_S", (0.1,) * 5); real, n = duck._set, [0]
     def flaky(*a): n[0] += 1; return False if n[0] in (3, 4) else real(*a)
     monkeypatch.setattr(duck, "_set", flaky); wake(); assert until(lambda: p.n == 58 and not duck._owed)
+
+
+def over_his(monkeypatch, p, his, call=4):
+    """His turn just before a step of ours reaches the receiver: ours goes over it."""
+    from omi_pipeline import haact
+    real, n = haact._default_call, [0]
+    def after_him(d, s, data, t):
+        n[0] += s == "volume_set"
+        if n[0] == call: p.steps(his)
+        return real(d, s, data, t)
+    monkeypatch.setattr(haact, "_default_call", after_him)
+
+
+@pytest.mark.parametrize("lag", LAGS)
+@pytest.mark.parametrize("his", [20, 33, 41])
+def test_turned_down_and_our_step_went_over_it(p, monkeypatch, lag, his):
+    """He sets 20 and 42 of ours comes after it. Was: 42 as long as he talks."""
+    p.lag = lag; over_his(monkeypatch, p, his); wake(); assert p.n == 42 or lag; time.sleep(0.6 + 2 * lag); assert p.n <= his; time.sleep(0.4); assert p.n <= his
+    duck.on_turn_end(PINE); time.sleep(1.2 + lag); assert p.n == his and volumes.last(RX) == pytest.approx(his / 80)
+
+
+@pytest.mark.parametrize("his", [45, 57, 70])
+def test_turned_up_it_stays_down_until_he_has_finished(p, his):
+    """Never up while he talks."""
+    th = turns(p, 0.13, [his], 0); wake(); th.join(); low = p.n; time.sleep(1); assert p.n in (low, his) and max(n for by, n in p.hist[-3:] if by == "bob") <= 58; duck.on_turn_end(PINE); time.sleep(1.2); assert p.n == his
+
+
+def test_he_turns_on_while_it_goes_down_to_his_level(p, monkeypatch):
+    over_his(monkeypatch, p, 20); real, n = duck._set, []
+    def slow(e, l, d, why):
+        if why == "his knob" and not n: n.append(1); p.steps(12)
+        return real(e, l, d, why)
+    monkeypatch.setattr(duck, "_set", slow); wake(); time.sleep(1.6); assert n and p.n == 12; duck.on_turn_end(PINE); time.sleep(1.2); assert p.n == 12
+
+
+@pytest.mark.parametrize("call", [1, 2, 4, 7])
+@pytest.mark.parametrize("his", [57, 20, 41])
+def test_a_turn_while_a_step_of_ours_is_under_way(p, monkeypatch, call, his):
+    """Reported before our call has come back: the 20 ms that made two tests fail now and then."""
+    from omi_pipeline import haact
+    real, n = haact._default_call, [0]
+    def inside(d, s, data, t):
+        r = real(d, s, data, t); n[0] += s == "volume_set"
+        if n[0] == call: n[0] += 100; p.steps(his); time.sleep(0.02)
+        return r
+    monkeypatch.setattr(haact, "_default_call", inside); wake(); time.sleep(1); duck.on_turn_end(PINE); time.sleep(1.2); assert p.n == his
+    wake(); time.sleep(0.5); duck.restore(PINE); time.sleep(1); assert p.n == his and volumes.last(RX) == pytest.approx(his / 80)
+
+
+@pytest.mark.parametrize("his", [(36, 34), (20,), (65, 41)])
+def test_turns_while_the_restore_is_under_way(p, monkeypatch, his):
+    from omi_pipeline import haact
+    real = haact._default_call; wake(); time.sleep(0.5)
+    def inside(*a):
+        r = real(*a); [p.steps(x) or time.sleep(0.01) for x in his]; return r
+    monkeypatch.setattr(haact, "_default_call", inside); duck.restore(PINE); monkeypatch.setattr(haact, "_default_call", real); time.sleep(1.2); assert p.n == his[-1]
+    wake(); time.sleep(0.5); duck.restore(PINE); time.sleep(1); assert p.n == his[-1]

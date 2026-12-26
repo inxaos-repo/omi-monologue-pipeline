@@ -85,6 +85,7 @@ def _foreign(d: dict, v: float | None) -> bool:  # under _lock
 
 
 # --- the way down as a short fade: one big step (58 -> 30) sounds like a dropout on the receiver (Damon, 2026-12-25) ----
+LOWER_S = 0.4                        # so long after his last turn the music goes down to his level, if a step of ours is over it
 WAIT_S = 3.0                         # so long after the last step Home Assistant may still report one
 EXACT = 0.0063                       # half a step of 80: a report is one of our steps, or it isn't
 _fades: dict[str, dict] = {}         # entity -> {on, stop, sent: [(level, when)], seen: the last one reported}
@@ -150,7 +151,7 @@ def _down(d: dict, device: str | None) -> bool | None:  # under _io
 
 def _fading(e: str, v: float) -> bool:  # under _lock
     """A report while steps are still to come. They come in the order they were sent, so one that doesn't fit is his knob: the first ends the fade for good, and the last
-    one is his level. If a step of ours went over it, the music is at that step until the dip ends, and then at his level."""
+    one is his level. If a step of ours went over it, the music goes down to his level a moment after his last turn (_lower), never up."""
     f = _pending(e)
     if not f:
         return False
@@ -174,8 +175,34 @@ def _fading(e: str, v: float) -> bool:  # under _lock
     for h in _held.values():
         if h["entity"] == e:
             h.update(orig=v, level=d["level"])
+    d["turn"] = d.get("turn", 0) + 1
+    _later(LOWER_S, _lower, d, d["turn"], time.time() + WAIT_S)
     _save()
     return True
+
+
+def _lower(d: dict, turn: int, until: float) -> None:
+    """He turned the music down during the fade, and a step of ours that was on its way went over it: he set 20 and it stayed at 42 while he talked. Down to his level then,
+    if the player is still at our step and he hasn't turned it since. A turn while this is under way is reported before it, so it is a turn after ours again."""
+    e = d["entity"]
+    with _io:
+        v = _reported(_get(e))
+        with _lock:
+            f, his = _fades.get(e), d["orig"]
+            if _dips.get(e) is not d or d.get("turn") != turn or d.get("turned") != "fade" or d.get("sent") or d.get("cmd") or not f or v is None or v <= his + EXACT:
+                return
+            if abs(v - d["level"]) > EXACT:  # not our last step (yet)
+                if any(abs(v - x) <= EXACT for x, _ in f["sent"]) and time.time() < until:
+                    _later(0.1, _lower, d, turn, until)
+                return
+            f["sent"].append((his, time.time()))
+            f["on"] = True  # else _set adds it once more
+        ok = _set(e, his, None, "his knob")
+        with _lock:
+            f["on"] = False
+            if ok and d["orig"] == his:
+                d["level"] = his
+    _log(f"{e}: he turned it to {his:.4g} during the fade; down to it ok={ok}")
 
 
 def _turned(d: dict, v: float, late: bool = False) -> None:  # under _lock
