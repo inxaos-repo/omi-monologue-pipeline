@@ -1,10 +1,12 @@
 """2026-12-25 13:16: the living room heard "What's the weather in the world?", the Omi "what's the weather tomorrow?". One sentence, two answers.
 Wake times as recorded: the room's from Home Assistant, the phone's its own, 0.7 to 0.9 s apart in all six shared requests."""
+import threading
 import time
 
 import pytest
 
 from omi_pipeline import ledger, room
+from test_room import env  # noqa: F401
 
 ROOM, OMI = "voice-pe", "omi-phone"
 SAT = "assist_satellite.pe"
@@ -94,3 +96,19 @@ def test_the_room_wake_time_comes_from_home_assistant(monkeypatch, player):
 def test_a_room_turn_passes_it_on(monkeypatch):
     got = {}; monkeypatch.setattr(ledger, "admit", lambda *a, **k: got.update(k) or {"act": False, "reason": "x", "ref": None}); monkeypatch.setattr("omi_pipeline.responder._log", lambda *a, **k: None)
     room._woke[ROOM] = time.time() - 4; room.run(ROOM, WORLD); assert abs(got["woke"] - time.time() + 4) < 1 and "heard" not in got
+
+
+@pytest.mark.parametrize("phone,room_text,runs", [("And then we went over there with the kids", "Turn on the office light.", "Turn on the office light."), ("Skip.", "Cheers.", "Skip."),
+                                                  ("Move my music to the media room.", "Move my music to the meteor room.", "Move my music to the media room.")])
+def test_the_phone_first_with_a_text_that_asks_for_nothing(monkeypatch, env, phone, room_text, runs):  # noqa: F811
+    """The review of #156: the phone garbled the sentence, the room speaker had the command, and it wasn't done."""
+    from omi_pipeline import haact, mode, responder, speak, turns
+    monkeypatch.setenv("OMI_PRIVATE_DEVICES", "omi-phone,voice-pe"); monkeypatch.setattr(mode, "speech_allowed", lambda *a, **k: True); monkeypatch.setattr(speak, "_render", lambda i: None)
+    monkeypatch.setattr(haact, "enabled", lambda: True); monkeypatch.setattr(haact, "classify", lambda q: {"q": q} if "light" in q else None)
+    ran = []; ledger.reset(); room.reset(); turns.reset()
+
+    def handle(d, w, be=None):
+        ran.append(w["question"]); time.sleep(0.4 if d == "omi-phone" else 0); speak.enqueue(room.here_tag(d) if room.is_room(d) else d, "x", source="ha"); return {"kind": "ha"}
+    monkeypatch.setattr(responder, "handle", handle); n = time.time(); room._worn["omi-phone"] = n - 3
+    ev = ledger.admit("omi-wake", "omi-phone", phone, key="p", ts=n, heard=n - 3, woke=n - 3); t = threading.Thread(target=handle, args=("omi-phone", {"question": phone})); t.start(); time.sleep(0.05)
+    room._woke["voice-pe"] = n - 3.2; room.run("voice-pe", room_text); t.join(5); assert ev["act"] and runs in ran and ran.count(runs) == 1 and (runs == phone) == (len(ran) == 1)

@@ -240,10 +240,11 @@ def acts(ev: dict) -> None:
 
 
 def _instead(device: str | None, ev: dict) -> bool:
-    """The one he wears was first, but with a scrap that nothing was done for; this room speaker has the request."""
+    """The one he wears was first, but with a scrap that nothing was done for, or with a text that asks for nothing; this room speaker has the request."""
     from . import room, versions
     first = ev["first"]
-    return room.is_personal(first["device"]) and room.is_private(device) and versions.did_nothing(first["text"]) and versions.request(ev["text"])
+    return room.is_personal(first["device"]) and room.is_private(device) and (versions.did_nothing(first["text"]) and versions.request(ev["text"])
+                                                                              or not versions.request(first["text"]) and versions.quick(ev["text"]) is not None)
 
 
 def admit(*a, **kw) -> dict:
