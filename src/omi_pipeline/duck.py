@@ -236,7 +236,7 @@ def _late_report(e: str, v: float) -> bool:  # under _lock
     if s["to"] is not None and abs(v - s["to"]) <= EXACT or s["to"] is None and _bobs(v, s["bobs"]):
         _sent.pop(e)
         if s["his"] is not None:
-            _later(0, _his_after_all, s)
+            _later(0.3, _his_after_all, s)  # he may still be turning: his next clicks are reported right after ours
         return False
     if _bobs(v, s["bobs"]) or any(abs(v - x) <= EXACT for x, _ in _lately.get(e, [])):
         return True
@@ -713,7 +713,7 @@ def hold_voice(entity: str, ours: float, most: float = 0.0, dip: bool = False) -
         now = his(entity, seen)
         with _lock:
             d = _dips.get(entity)
-            if d is not None and not d.get("cmd") and _foreign(d, seen):  # turned while he was talking
+            if d is not None and not d.get("sent") and not d.get("cmd") and _foreign(d, seen):  # turned while he was talking; during a clip on_level sees to it
                 _turned(d, seen)
             if d is None and now is not None:
                 owed = _owed.pop(entity, None)
