@@ -261,6 +261,9 @@ def _admit(source: str, device: str | None, text: str, *, key: str | None = None
     """When he said the wake word: heard = by the device's own clock, woke = a room speaker, by Home Assistant.
     began = start of the recording that holds the wake, for a phone that found it in the text only."""
     now = ts or time.time()
+    if heard:  # the phone's clock can be a second off: 0.73 s on 2026-12-26, and one call was nearly taken for two
+        from . import clock
+        heard = clock.ours(device, heard) or heard
     ev = {"event_id": uuid.uuid4().hex[:16], "ts": now, "source": source, "device": device,
           "text": (text or "")[:300], "intent": intent, "key": key, "turn_id": turn_id}
     woke = woke or heard

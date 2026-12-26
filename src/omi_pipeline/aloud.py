@@ -397,7 +397,15 @@ def own_words(room: str | None, text: str, since: float | None, now: float) -> b
     heard = ledger.norm(text)
     with _lock:
         lines = [x for x in said if where.key(x["room"]) == where.key(room) and x["t0"] <= now and (x["end"] or now) >= (since or now - 9)]
-    return any(heard == ledger.norm(x["text"]) or len(heard.split()) >= 3 and ledger.similarity(heard, ledger.norm(x["text"])) >= 0.8 for x in lines)
+    return any(heard == ledger.norm(x["text"]) or len(heard.split()) >= 3 and ledger.similarity(heard, ledger.norm(x["text"])) >= 0.8
+               or since and x["t0"] > since and _cut_short(heard, ledger.norm(x["text"])) for x in lines)
+
+
+def _cut_short(heard: str, line: str) -> bool:
+    """"Skip." for Bob's "Skipped.", "Pause" for "Paused.": the microphone was open already when he began, so nobody called it for this (2026-12-26 12:55, one
+    "next" skipped two songs). Called during or after his line, the same word is a request."""
+    h, w = heard.split(), line.split()
+    return 0 < len(h) <= len(w) <= 3 and all(len(a) >= 2 and b.startswith(a) for a, b in zip(h, w)) and 2 * len("".join(h)) >= len("".join(w[:len(h)]))
 
 
 def reset() -> None:  # tests
