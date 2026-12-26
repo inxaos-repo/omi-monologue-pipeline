@@ -65,18 +65,24 @@ def _over(d: dict) -> None:  # under _lock
     _later(_env("OMI_DUCK_NET_S", NET_S), _net, a)
 
 
+LATE_S = 10.0  # so long after an answer its player may still put a level back
 _hand: dict[str, float] = {}         # entity -> when he last changed the volume himself, outside a dip
 
 
 def _foreign(d: dict, v: float | None) -> bool:  # under _lock
-    """In this dip: a level that is neither one of Bob's (of this answer or the one before: a player can answer late) nor the one from before."""
-    return v is not None and abs(v - d["orig"]) > NEAR and not _bobs(v, _levels(d) + (_after.get(d["entity"]) or {}).get("levels", []))
+    """In this dip: a level that is neither one of Bob's (of this answer, or of the one before if that ended less than 10 s ago: a player can answer late) nor
+    the one from before. Once he has turned it in this dip, every further step is his, also one that passes a level of Bob's. Not once a clip has been sent:
+    then the receiver is at Bob's voice, and a second answer that is queued would take that for his (20 became 17, 70 became 75)."""
+    if v is None or d.get("turned") is True and not d.get("sent"):
+        return v is not None and abs(v - d["orig"]) > 0.001
+    a = _after.get(d["entity"]) or {}
+    return abs(v - d["orig"]) > NEAR and not _bobs(v, _levels(d) + (a["levels"] if a and time.time() - a["end"] <= LATE_S else []))
 
 
 def _turned(d: dict, v: float, late: bool = False) -> None:  # under _lock
     """He turned the knob while Bob was listening or preparing the answer: that is his level from now on, and nothing goes up or down to another.
     late = our step before the clip has gone out already: it stays known as ours, and his level comes back after the clip."""
-    d.update(orig=v, turned=True)
+    d.update(orig=v, turned="late" if late else True)  # late: reports of our step are still to come, so the levels keep counting as ours
     if not late:
         d["level"] = v
         d.pop("before", None)
@@ -584,7 +590,7 @@ def on_level(data: dict) -> None:
         if (a := _after.get(e)) and e not in _dips and e not in _owed and (x := _reported(data.get("new_state"))) is not None:
             if abs(x - a["orig"]) <= NEAR:
                 a["home"] = True
-            elif not _bobs(x, a["levels"]) or a.get("home") and (not a["clip"] or time.time() - a["end"] > 10):
+            elif not _bobs(x, a["levels"]) or a.get("home") and (not a["clip"] or time.time() - a["end"] > LATE_S):
                 if not _bobs(x, a["levels"]):
                     _hand[e] = time.time()
                 _after.pop(e)  # he turned it: neither Bob's nor the one from before, or it had been back already. (A player that answers late puts its level back late.)
