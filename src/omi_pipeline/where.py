@@ -127,6 +127,11 @@ def newer(room: str | None, since: float) -> bool:
         return max(_went.get(WORN, 0), _went.get(key(room), 0)) > since
 
 
+def newer_anywhere(since: float) -> bool:
+    with _lock:
+        return max(_went.values(), default=0) > since
+
+
 def listening(room: str | None) -> bool:
     """A speaker in this room hears something right now. What, or whether it was only noise or Bob himself, shows when it is done."""
     from . import room as rooms

@@ -17,6 +17,12 @@ Every answer there, "Done." as well (Damon, 2026-12-25), except: questions (the 
 "Muted.", because nothing plays then to mix into, and it would start or switch on a player; and anything about a move, which takes this very player along.
 Those come from the speaker he asked. The length doesn't matter (Damon, 2026-12-25): music plays there, so the answer comes from there.
 
+"after_pause": "NETWORK" = "Paused." and "Stopped." come from the player that was just paused, whichever device heard him (Damon, 2026-12-25). Unset = off. The value is
+the input the receiver must still be on: a clip switches a receiver on, or over to its own input. The pause itself never waits for this. Music Assistant plays the
+clip as a stream of its own on a paused player, keeps the queue and the position, and starts nothing afterwards (controllers/players/announcements.py). Not sent if
+he has said anything else or the player got another command since; and "resume" during the clip waits for its end (clips.py). In another room than the player's
+the speaker there says it. "Muted." stays where it was.
+
 Time until he hears it: 2.9 s for AirPlay, measured, plus rendering, because the clip must be complete first: 1.1 s for a few words, 0.6 of the length for more.
 Music Assistant plays what it has after 30 s, so a long clip would be cut: Home Assistant renders it first (ready()) and keeps it, and then it is sent.
 1209 characters took 50 s to render (2026-12-25). A fixed line such as "Skipped." is rendered once.
@@ -32,6 +38,8 @@ import uuid
 MOVES = {"music_move"}
 QUIET = {"paused.", "stopped.", "muted."}
 NOT_ANSWERS = ("voice-ack", "voice-music-move", "followup", "outreach", "automation")  # lines of the phone that aren't the answer to what he asked
+AFTER = {"paused.", "stopped."}
+AFTER_S = 15.0  # this long after the pause it is still about that pause
 SURE_S = 2.0  # refused this soon: nothing can have been heard yet
 _lock = threading.Lock()
 _one: dict[str, threading.Lock] = {}  # player -> one announcement at a time
@@ -60,6 +68,56 @@ def usable(room: str | None) -> dict | None:
     return c if c and not guests.on() and mode.speech_allowed() and _playing(c["player"]) else None
 
 
+def confirms(entity: str) -> bool:
+    return any(c["player"] == entity and c.get("after_pause") for c in rooms().values())
+
+
+def quick(kind: str | None, text: str) -> bool:
+    return kind in QUICK or text.strip().lower() in QUIET
+
+
+def _still_paused(t: dict) -> bool:
+    """The player he paused can say so itself: paused, its receiver on and on the same input, and nothing else plays through it. Reads only."""
+    from . import clips, duck, guests, media, mode
+    p, r = duck._get(t["player"]) or {}, duck._get(t["volume"]) or {}
+    if guests.on() or not mode.speech_allowed() or p.get("state") not in ("paused", "idle") or not media._ma(p):
+        return False
+    if r.get("state") not in ("on", "playing", "paused", "idle") or str((r.get("attributes") or {}).get("source") or "").lower() != str(t["after_pause"]).lower():
+        return False
+    s = duck._get(media.PREFERRED) or {}
+    if s.get("state") == "playing" and duck.loud_of({**s, "entity_id": media.PREFERRED}) == t["volume"]:
+        return False
+    return clips.just_stopped(t["player"], t["volume"], 60) == t["since"]
+
+
+def _after_pause(room: str | None) -> dict | None:
+    """The player that was just paused, for "Paused.". room = where he is, None = unknown."""
+    from . import clips, duck, where
+    for k, c in rooms().items():
+        if not c.get("after_pause") or room and where.key(room) != k or not room and where._away():
+            continue
+        if (n := clips.just_stopped(c["player"], c["volume"], AFTER_S)) is None:
+            continue
+        t = {**c, "room": room or k, "since": n}
+        base = duck.real_level(duck._get(c["volume"]))
+        if base is not None and _still_paused(t):
+            return {**t, "level": voice_level(c, base)}
+    return None
+
+
+def _fits(t: dict) -> bool:
+    return _still_paused(t) if "since" in t else bool(usable(t["room"]))
+
+
+def _gone_on(t: dict, asked: float) -> bool:
+    """He has asked for something else since. After a pause that is anything, in any room, and also the music playing again."""
+    from . import clips, duck, where
+    if "since" not in t:
+        return where.newer(t["room"], asked)
+    return (where.newer_anywhere(asked) or clips.number([t["player"], t["volume"]]) > t["since"]
+            or (duck._get(t["player"]) or {}).get("state") == "playing")
+
+
 def _step(c: dict, name: str) -> float | None:
     return float(c[name]) / float(c.get("of", 80)) if c.get(name) is not None else None
 
@@ -85,6 +143,8 @@ def voice_level(c: dict, his: float) -> float:
 
 def target(room: str | None, text: str, kind: str | None = None) -> dict | None:
     from . import duck, where
+    if text.strip().lower() in AFTER:
+        return _after_pause(room)
     c = rooms().get(where.key(room))
     if not c or text.rstrip().endswith("?") or kind in MOVES or text.strip().lower() in QUIET or not usable(room):
         return None
@@ -118,12 +178,12 @@ def start(t: dict, text: str, done, told: bool = False, may=None) -> threading.T
     """Beside the turn. done(result, began, ended): said | unknown (sent, no answer) | not sent | overtaken (he spoke again before it could begin) |
     told (this process was taken for gone, and the text is in Telegram).
     told = all of it is in Telegram already. may() -> False = he went on with his question, and this answer has been taken back."""
-    from . import duck, where
+    from . import duck
     asked, key = time.time(), None
     hold = lambda t, dip=False: duck.hold_voice(t["volume"], t["level"], most=90 + len(text) / 5, dip=dip)  # noqa: E731
     if not slow(text):
         key = hold(t)  # before the turn ends: for a short answer the music must not come up in between
-    mine = _wait(text, told)
+    mine = _wait(text, told or "since" in t)  # "Paused." after a restart is worth nothing
 
     def work():
         nonlocal t, key
@@ -141,7 +201,7 @@ def start(t: dict, text: str, done, told: bool = False, may=None) -> threading.T
                     else:
                         res = "not sent"
                 if not res:
-                    res = "overtaken" if where.newer(t["room"], asked) else "not sent" if not usable(t["room"]) else None
+                    res = "overtaken" if _gone_on(t, asked) else "not sent" if not _fits(t) else None
                 if not res:
                     if (lvl := duck.before_clip(t["volume"], _step(t, "before"), lambda his: voice_level(t, his))) is not None:
                         t["level"] = lvl  # he may have turned the knob since
@@ -150,6 +210,8 @@ def start(t: dict, text: str, done, told: bool = False, may=None) -> threading.T
             res = res or "not sent"
             print(f"[omi-aloud] {type(e).__name__}: {e}", flush=True)
         finally:
+            if res == "not sent" and "since" in t and _gone_on(t, asked):
+                res = "overtaken"  # it would not be true any more
             if key:
                 duck.release_voice(t["volume"], key)
             if not _take(mine):
@@ -164,19 +226,19 @@ def start(t: dict, text: str, done, told: bool = False, may=None) -> threading.T
 def _prepare(t: dict, text: str, asked: float) -> str | None:
     """Everything before the clip is sent. None = it may go."""
     from . import clips, where
-    if where.newer(t["room"], asked):  # it waited behind another answer
+    if _gone_on(t, asked):  # it waited behind another answer
         return "overtaken"
-    if not usable(t["room"]) :
+    if not _fits(t):
         return "not sent"
     clip = ready(text, t.get("tts", TTS))
     end = time.monotonic() + 25
-    while where.listening(t["room"]) and not where.newer(t["room"], asked) and time.monotonic() < end:
+    while where.listening(t["room"]) and not _gone_on(t, asked) and time.monotonic() < end:
         time.sleep(0.05)  # not over his words; and if it was only noise, or Bob himself, the answer is still wanted
-    if where.newer(t["room"], asked):  # "stop", or the next question: nobody wants the old answer now, on any speaker
+    if _gone_on(t, asked):  # "stop", or the next question: nobody wants the old answer now, on any speaker
         return "overtaken"
     if clip and clips.let_through(t["player"]):  # "pause" during the last answer goes before this one
         time.sleep(0.5)
-    return None if clip and usable(t["room"]) else "not sent"  # guests, silent mode or no music since then: the player would be switched on for this
+    return None if clip and _fits(t) else "not sent"  # guests, silent mode or no music since then: the player would be switched on for this
 
 
 # --- an answer that waits must not get lost in a restart, nor be said and written both
@@ -301,7 +363,12 @@ def _send(t: dict, text: str, mine: str | None) -> str:
         del said[:-20]
     try:
         r = haact.call("music_assistant", "play_announcement", {"message": text, "tts_entity_id": t.get("tts", TTS), "use_pre_announce": False,
-                                                                "announce_volume": round(t["level"] * 100)}, entities=[t["player"]], path="fast", transcript="[answer]")
+                                                                "announce_volume": round(t["level"] * 100)}, entities=[t["player"]], path="fast", transcript="[answer]",
+                       after=(t["since"], [t["player"], t["volume"]]) if "since" in t else None)
+        if r.get("replaced"):
+            with _lock:
+                said[:] = [x for x in said if x is not rec]
+            return "overtaken"
         took = time.time() - rec["t0"]
         if r.get("unknown"):  # it may be playing still
             time.sleep(max(0.0, float(os.environ.get("OMI_ALOUD_LEAD_S", "6")) + len(text) / 9 - took))

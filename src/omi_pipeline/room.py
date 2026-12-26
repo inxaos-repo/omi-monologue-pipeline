@@ -824,7 +824,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
             elif res == "unknown":
                 from . import voiceguard
                 voiceguard.telegram_send(f"🔇 (sent to the {where.room_of(device)} speakers, maybe not heard) {line}")
-            elif res == "overtaken" and kind not in aloud.QUICK:
+            elif res == "overtaken" and not aloud.quick(kind, line):
                 from . import voiceguard
                 voiceguard.telegram_send(f"🔇 ({aloud.OVERTAKEN}) {line}")
         aloud.start(big, line, after)

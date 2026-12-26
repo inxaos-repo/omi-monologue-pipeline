@@ -421,7 +421,7 @@ def _was_aloud(item: dict, res: str, began: float, ended: float) -> None:
     elif res == "told":
         item["outcome"] = aloud.LOST
     elif res == "overtaken":
-        if str(item.get("source") or "").removeprefix("voice-").replace("-", "_") in aloud.QUICK:
+        if aloud.quick(str(item.get("source") or "").removeprefix("voice-").replace("-", "_"), item["text"]):
             item["outcome"] = aloud.OVERTAKEN
         else:
             _instead(item, aloud.OVERTAKEN)

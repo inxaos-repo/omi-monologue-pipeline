@@ -670,6 +670,20 @@ def now_playing(entity: str) -> tuple[str | None, str | None]:
         return None, None
 
 
+def _settled(entity: str) -> bool:
+    """Where "Paused." comes from the player itself, it is said only once Home Assistant shows it. It took 0.3 s on the receiver (2026-12-25)."""
+    from . import aloud, haact
+    if not aloud.confirms(entity):
+        return True
+    end = time.monotonic() + float(os.environ.get("OMI_PAUSED_WAIT_S", "2"))
+    while True:
+        if (haact.state_of(entity) or {}).get("state") in ("paused", "idle"):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+
+
 def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, transcript: str | None = None,
             volume_player: str | None = None, room_player: str | None = None) -> dict:
     """Run cmd on the active player; a room's own `room_player` comes first while it plays, and its
@@ -724,6 +738,8 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
             return {"ok": False, "sent": True, "error": r["error"], "entity": data["entity_id"], "spoken": "I sent that, but the player hasn't answered yet."}
         if not r.get("ok"):
             raise RuntimeError(r.get("error") or "call failed")
+        if svc in ("media_pause", "media_stop") and not _settled(data["entity_id"]):
+            return {"ok": False, "sent": True, "error": "still shown as playing", "service": f"media_player.{svc}", "entity": data["entity_id"], "spoken": "I sent that, but it still shows as playing."}
         if svc == "volume_set":
             musicmove.new_level(data["entity_id"], data["volume_level"])
             if cmd["cmd"] != "volume_set":  # for "another 10"
