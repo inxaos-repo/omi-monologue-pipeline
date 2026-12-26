@@ -68,8 +68,14 @@ def test_play_during_an_answer(ma):
     ma.talk(); ma.state = "paused"; r = media.execute({"cmd": "play"}, room_player=MA); assert r["ok"] and ma.state == "playing" and ma.lost == []
 
 
-def test_without_an_answer_nothing_waits(ma):
-    t = time.time(); assert media.execute({"cmd": "pause"}, room_player=MA)["ok"] and time.time() - t < 0.1 and ma.state == "paused"
+def watch_waits(monkeypatch):
+    """What had to wait for a clip. Not told by the clock: a busy machine took 0.109 s for a command that waited for nothing."""
+    waits, real = [], clips.wait; monkeypatch.setattr(clips, "wait", lambda *a, **k: waits.append(a) or real(*a, **k)); return waits
+
+
+def test_without_an_answer_nothing_waits(ma, monkeypatch):
+    waits = watch_waits(monkeypatch)
+    assert media.execute({"cmd": "pause"}, room_player=MA)["ok"] and ma.state == "paused" and waits == []
 
 
 def test_stop_goes_out_at_once(ma):
@@ -93,9 +99,9 @@ def test_two_skips_are_two(ma):
     [t.start() for t in th]; [t.join(3) for t in th]; assert ma.track == 3
 
 
-def test_a_group_with_that_player_waits_and_another_player_does_not(ma):
-    ma.talk(0.4); t = time.time(); haact.call("media_player", "media_pause", {}, entities=[OTHER], path="fast"); assert time.time() - t < 0.1
-    haact.call("media_player", "media_pause", {}, entities=[GROUP], path="fast"); assert time.time() - t > 0.25
+def test_a_group_with_that_player_waits_and_another_player_does_not(ma, monkeypatch):
+    waits = watch_waits(monkeypatch); ma.talk(0.4); t = time.time(); haact.call("media_player", "media_pause", {}, entities=[OTHER], path="fast"); assert waits == []
+    haact.call("media_player", "media_pause", {}, entities=[GROUP], path="fast"); assert len(waits) == 1 and time.time() - t > 0.25
 
 
 def test_a_tool_gets_an_honest_answer_and_it_still_happens(ma, monkeypatch):
@@ -147,4 +153,4 @@ def test_a_skip_never_switches_the_receiver_on_again(ma, monkeypatch, how):
 
 
 def test_a_command_for_the_receiver_itself_does_not_wait(ma, monkeypatch):
-    monkeypatch.setenv("OMI_VOLUME_OF", '{"media_player.ma": "media_player.rx"}'); ma.talk(0.5); t = time.time(); haact.call("media_player", "turn_off", {}, entities=[RX], path="fast"); assert time.time() - t < 0.1
+    monkeypatch.setenv("OMI_VOLUME_OF", '{"media_player.ma": "media_player.rx"}'); ma.talk(0.5); waits = watch_waits(monkeypatch); haact.call("media_player", "turn_off", {}, entities=[RX], path="fast"); assert waits == []
