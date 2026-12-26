@@ -431,9 +431,13 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     now, test = time.time(), is_test(device)
     from . import aloud, where
     began = woke(device, now)
-    if not test and aloud.own_words(where.room_of(device), text, began, now):
-        print(f"[omi-room] {device}: heard Bob himself: {text!r}", flush=True)
-        return {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
+    if not test:
+        from . import ownwords
+        his = "" if aloud.own_words(where.room_of(device), text, began, now) else ownwords.heard(device, text, began or now - 15, now)
+        if his != text and not ownwords.enough(his):
+            print(f"[omi-room] {device}: heard Bob himself: {text!r}" + (f", and only {his!r} of his" if his else ""), flush=True)
+            return {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
+        text = his
     _speaking.pop(device, None)
     if not test and responder.half(text):
         # half a sentence here: whoever hears more of it answers, and nobody talks over him

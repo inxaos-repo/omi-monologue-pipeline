@@ -165,6 +165,18 @@ def load(archive: Path, since: float, until: float, device: str | None = None) -
     for c in out:
         c["wake"] = not c["music"] and not c.get("bob_playback") and has_wake(c["text"])
     phone_wake(out)
+    from . import ownwords  # after it: a piece of Bob's can still be the one in which he was called
+    for c in out:
+        if c["text"] and not c["bob_playback"] and not c["music"]:
+            kept = ownwords.heard(c["device"], c["text"], c["start"], c["end"])
+            if kept != c["text"]:
+                c["own"], c["text"] = True, kept
+                if not kept and not c["wake"]:
+                    c["bob_playback"] = True  # not a word of his, and no gap either
+        if ws := c.get("wake_stitch"):
+            kept = ownwords.heard(c["device"], ws.get("text") or "", c["start"] - 10, c["end"])
+            if kept != (ws.get("text") or ""):
+                c["wake_stitch"] = {**ws, "text": kept}
     return out
 
 

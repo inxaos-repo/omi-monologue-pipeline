@@ -37,7 +37,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import aloud, trivia, followup, goon, haact, ledger, media, mode, recent, room, roomcal, said, speak, voiceguard, musicmove, where
+from . import aloud, trivia, followup, goon, haact, ledger, media, mode, recent, room, roomcal, said, speak, voiceguard, musicmove, where, ownwords
 from . import status as qstatus
 from . import turns
 
@@ -1109,6 +1109,8 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 _stats["outreach_answers"] = _stats.get("outreach_answers", 0) + 1
             continue
         w = {**w, "_pending": recent.pending(archive, d, now)}
+        if k not in _done and recent.near_empty(w.get("question") or "") and now - w["detected_at"] < 60 and ownwords.audible(now, 5):
+            continue  # nothing of his yet, and Bob is speaking from the big speakers: his words come next, and no "didn't catch that" over them
         if _no_words(w, cs, now):
             if now - w["wake_ms"] / 1000 < 45 and k not in _empty and room.listening_elsewhere():
                 continue  # a long question that the other speaker is still hearing: no "didn't catch that" over it
@@ -1118,7 +1120,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 for old in [x for x, t in _empty.items() if now - t > 3600]:
                     _empty.pop(old)
             if first and ledger.claim(f"{k}:empty", now):
-                other = ledger.taken(d, w["wake_ms"] / 1000)
+                other = ledger.taken(d, w["wake_ms"] / 1000) or (next((c for c in cs if c.get("own") and c["end"] >= w["detected_at"] - 1), None) and "Bob's own voice")
                 _drop(d, w, f"no words after the wake{f'; {other} has the question' if other else ''}", None if other else DIDNT_CATCH)
             continue
         fi = None if w.get("went_on") else fast_intent(w)  # the agent sees to the whole: a quick command would do the first part again
