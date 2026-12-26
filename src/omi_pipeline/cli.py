@@ -203,7 +203,27 @@ def _finish_stitch_later(fut, ex, archive: Path, audio: Path, meta: dict, raw: s
 
 
 def transcribe_chunk(audio: Path, args) -> dict:
-    """Session mode stage 1: transcribe one chunk, keep it for the session closer."""
+    """Session mode stage 1: transcribe one chunk, keep it for the session closer.
+
+    Its marker says that this device is still streaming. It goes when the chunk can be seen, not before: in between nobody knew of the piece, and
+    "go ahead." was taken for all he said (2026-12-26 06:25; the piece with "and start on those 144" had been there for 0.6 s)."""
+    pending = Path(args.archive_dir).expanduser() / f"{audio.stem}.pending"
+    try:
+        return _transcribe_chunk(audio, args, pending)
+    finally:  # also when it failed
+        _seen(pending)
+
+
+def _seen(pending: Path) -> None:
+    try:
+        pending.unlink()
+    except OSError:
+        pass
+    from . import recent as _rc
+    _rc.note(pending.parent, pending.name, present=False)
+
+
+def _transcribe_chunk(audio: Path, args, pending: Path) -> dict:
     from .review import duration
     from .sessions import chunk_meta
     archive = Path(args.archive_dir).expanduser()
@@ -217,7 +237,6 @@ def transcribe_chunk(audio: Path, args) -> dict:
     except OSError:
         queued_s = -1.0
     meta = chunk_meta(audio, duration(audio))
-    pending = archive / f"{audio.stem}.pending"  # endpoint: this device is still streaming
     try:
         pending.write_text(json.dumps({"device": meta.get("device"), "received_at": received_at}))
         from . import recent as _rc
@@ -242,19 +261,11 @@ def transcribe_chunk(audio: Path, args) -> dict:
                            lambda p: _transcribe_inner(p, args))
     if parallel and not after:
         ex, fut = _submit()
-    try:
-        t_stt = _t.time()
-        raw = _transcribe(audio, args)
-        t_stt_end = _t.time()
-        if parallel and after:
-            ex, fut = _submit()
-    finally:
-        try:
-            pending.unlink()
-        except OSError:
-            pass
-        from . import recent as _rc
-        _rc.note(archive, pending.name, present=False)
+    t_stt = _t.time()
+    raw = _transcribe(audio, args)
+    t_stt_end = _t.time()
+    if parallel and after:
+        ex, fut = _submit()
     meta.update(audio=str(audio), transcript=raw, received_at=round(received_at, 3))
     if is_turn:
         meta["turn"] = True  # phone heard the wake word: recent.find_wake trusts it without text
@@ -287,6 +298,7 @@ def transcribe_chunk(audio: Path, args) -> dict:
             atomicio.write_json(archive / f"{audio.stem}.chunk.json", {**meta, "wake_stitch_pending": True})
             early = True
             recent.note(archive, f"{audio.stem}.chunk.json")
+            _seen(pending)
             _kick(archive, is_turn or meta.get("eou"))
             if os.environ.get("OMI_WAKE_STITCH_BACKGROUND", "1") not in ("0", "false", "no"):
                 # Don't hold the single worker on the stitch ASR (post=3-10 s while later turn
@@ -312,6 +324,7 @@ def transcribe_chunk(audio: Path, args) -> dict:
     if not deferred:  # else the wake-stitch thread writes the final chunk.json
         atomicio.write_json(archive / f"{audio.stem}.chunk.json", meta)
         recent.note(archive, f"{audio.stem}.chunk.json")
+    _seen(pending)
     t_done = _t.time()
     if is_turn:
         try:

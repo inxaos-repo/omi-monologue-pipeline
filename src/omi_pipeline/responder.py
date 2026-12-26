@@ -762,7 +762,7 @@ def endpoint_reason(w: dict, chunks: list[dict], now: float) -> str | None:
     if newest is None:
         return None
     shape_ = question_shape(w)
-    if newest.get("eou") and not w.get("unfinished") and not dangling(str(w.get("question") or "")):
+    if newest.get("eou") and not w.get("_pending") and not w.get("unfinished") and not dangling(str(w.get("question") or "")):  # he went on: see that piece first, 1.5 s at most (above)
         return "eou"  # phone VAD saw the speech end (omi-phone-bridge end_of_utterance)
     arrived = max(newest.get("transcribed_at") or newest["end"], newest["end"])
     lag = max(0.0, arrived - newest["end"])
@@ -1134,6 +1134,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
         return []
     now = now or time.time()
     win = _f("OMI_ANSWER_WINDOW_S", "180")
+    coming = recent.pending_devices(archive, now)  # before load()
     chunks = recent.load(archive, now - win, now + 60, device)
     devs = sorted({c["device"] for c in chunks})
     started, dropped = [], []
@@ -1157,7 +1158,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             k = gk  # follow-on speech inside the grace window: re-run the turn with the merged question
         elif k in _done and (w2 := _second_part(d, k, w, now)):
             w, k = w2, w2["_key"]
-        elif k in _done and (w2 := _went_on(d, k, {**w, "_pending": recent.pending(archive, d, now)}, cs, now)):
+        elif k in _done and (w2 := _went_on(d, k, {**w, "_pending": d in coming or recent.pending(archive, d, now)}, cs, now)):
             w, k, gk = w2, w2["_wkey"], w2["_wkey"]
         from . import outreach
         if w.get("followup") and outreach.owns(w["followup"].get("parent_turn_id")):
@@ -1173,7 +1174,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                                w["followup"].get("score")):
                 _stats["outreach_answers"] = _stats.get("outreach_answers", 0) + 1
             continue
-        w = {**w, "_pending": recent.pending(archive, d, now)}
+        w = {**w, "_pending": d in coming or recent.pending(archive, d, now)}
         if k not in _done and recent.near_empty(w.get("question") or "") and now - w["detected_at"] < 60 and ownwords.audible(now, 5):
             continue  # nothing of his yet, and Bob is speaking from the big speakers: his words come next, and no "didn't catch that" over them
         if other and not w.get("question") and followup.is_mark(d, w.get("wake_ms")):
