@@ -39,7 +39,7 @@ _SECRETLIKE = re.compile(rf"\b(?:{spoken._WHAT}|secrets?|(?:\w+)?codes?|combinat
                          r"|\b(?:numbers?|digits?|keys?|login)\b[^.!?\n]{0,30}\b(?:card|account|safe|gate|wi-?fi|bank|lock|alarm)\b", re.I)
 # A line that names one of these stays out, whatever else it says: a value can look like a word, a year or a time ("the safe is 12:34").
 _GUARDED = re.compile(r"\b(?:wi-?\s?fis?|gates?|safes?|vaults?|alarms?|(?:\w+)?cards?|accounts?|(?:pass|pin)[ -]?(?:words?|codes?|phrases?|numbers?)?|pins?|(?:\w+)?codes?|keypads?|lock ?box(?:es)?|routers?|ssid"
-                      r"|(?:log|sign)(?:s|ged|ging|ned|ning)?[ -]?(?:in|on)s?|dead ?bolts?|unlock(?:s|ed|ing)?|socials?|ssn)\b", re.I)
+                      r"|(?:log(?:s|ged|ging)?|sign(?:s|ed|ing)?)[ -]?(?:in|on)s?|dead ?bolts?|unlock(?:s|ed|ing)?|socials?|ssn)\b", re.I)
 # these only together with something that can be a value
 _DOORS = re.compile(r"\b(?:doors?|locks?|garage|network|hotspot|phone|bank|key)\b", re.I)
 _TEENS = r"(?:ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fourty|fifty|sixty|seventy|eighty|ninety)"

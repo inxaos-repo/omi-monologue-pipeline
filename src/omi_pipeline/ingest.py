@@ -741,11 +741,15 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return v if 1_600_000_000 < v < time.time() + 86400 else None
                 except ValueError:
                     return None
+            from . import clock
+            clock.sent(device, _ms("sent_ms"), time.time())
             turns.chunk(f.stem, device=device, chunk_recv=time.time(), chunk_sent=_ms("sent_ms"),
                         wake_phone=_ms("wake_ms"), eou=_eou(q))
             if _turn(q):
                 try:  # fire-and-forget: lower the playing speaker while Bob listens
                     from . import duck
+                    from . import room
+                    room.worn_wake(device, _ms("wake_ms"))
                     duck.on_wake(device, _turn_meta(q).get("wake_ms"))
                 except Exception as e:
                     log(f"duck hook: {e}")

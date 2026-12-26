@@ -282,7 +282,7 @@ def test_these_are_still_understood(log, q):
 
 
 # --- numbers in words, and more words that guard a line
-@pytest.mark.parametrize("q", ["log in with hunter2 as Damon", "Unlock it with forty eight twenty one", "it is double four seven seven", "the deadbolt is 4 8 2", "my social is one two three forty five", "login is bluebird", "I logged in with bluebird", "sign in as damon with sunflower",
+@pytest.mark.parametrize("q", ["log in with hunter2 as Damon", "Unlock it with forty eight twenty one", "it is double four seven seven", "the deadbolt is 4 8 2", "my social is one two three forty five", "login is bluebird", "I logged in with bluebird", "I signed in with bluebird", "I was signing in with bluebird", "sign in as damon with sunflower",
                                "it is forty eight twenty one", "it's nineteen eighty four", "remember triple seven one", "remember 4 8 2 1", "remember four 8 two 1", "the front door is forty eight", "the garage is seventeen", "remember eleven twelve", "remember four, eight, two, one", "remember double oh seven one", "remember forty eight 21"])
 def test_numbers_in_words_and_logins_stay_out(log, q):
     log([rec("2026-12-24 08:00:00", q, spoken="Okay.")]); p = prompt("What did I ask you yesterday?"); assert quoted(p) == [] and q not in p

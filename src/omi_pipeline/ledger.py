@@ -164,8 +164,54 @@ _FILLER = set("a an the some any this that my me i you your it its is are was be
               "where who which s re ll turn set put make play move show tell give get go up down off now".split())
 
 
+_QUESTION = re.compile(r"\?\s*$|^\W*(?:hey bob\W*)?(?:what|who|when|where|why|how|which|is|are|was|do|does|did|can|could|will|would|should)\b", re.I)
+
+
 def _content(text: str) -> set[str]:
     return set(norm(text).split()) - _FILLER
+
+
+_OPPOSITE = [({"on"}, {"off"}), ({"up", "louder", "increase", "raise"}, {"down", "quieter", "softer", "decrease", "lower"}), ({"open"}, {"close", "shut"}), ({"lock"}, {"unlock"}),
+             ({"start", "play", "resume", "continue", "unpause"}, {"stop", "pause"}), ({"next", "skip"}, {"previous", "back"}), ({"warmer", "hotter"}, {"cooler", "colder"}),
+             ({"arm"}, {"disarm"}), ({"mute"}, {"unmute"}), ({"add"}, {"remove", "delete"}), ({"enable"}, {"disable"}), ({"brighter"}, {"dimmer", "darker"})]
+_NOISE = {"", "you", "thank you", "thanks for watching", "thank you for watching", "bye", "bye bye", "so", "uh", "um", "hmm", "mm", "oh", "ah", "the", "i", "a", "and"}
+
+
+def noise(text: str) -> bool:
+    """What the transcriber makes of music or silence. "Stop", "yes" and the like are words he says."""
+    return norm(text) in _NOISE
+
+
+def difference(a: str, b: str) -> str | None:
+    """How two versions of one sentence contradict each other: opposite | number | words. None = the same, or one only heard less of it."""
+    x, y = norm(a).split(), norm(b).split()
+    sx, sy = set(x), set(y)
+    for left, right in _OPPOSITE:
+        if sx & left and sy & right and not sx & right and not sy & left or sx & right and sy & left and not sx & left and not sy & right:
+            return "opposite"
+    nx, ny = {w for w in sx if w.isdigit()}, {w for w in sy if w.isdigit()}
+    if nx - ny and ny - nx:
+        return "number"
+
+    def alone(p: set, q: set) -> set:
+        return {w for w in p - q if not w.isdigit() and not any(difflib.SequenceMatcher(None, w, v).ratio() >= 0.85 for v in q)}
+    return "words" if alone(_content(a), _content(b)) and alone(_content(b), _content(a)) else None
+
+
+def fuller(new: str, old: str) -> bool:
+    """The same sentence, and this one has more of it."""
+    return _content(new) > _content(old)
+
+
+def worn_wins() -> bool:
+    """Two devices understood something different: the one he wears is right (Damon, 2026-12-25). OMI_WORN_WINS=0: whoever was first."""
+    return os.environ.get("OMI_WORN_WINS", "1") not in ("0", "false", "no")
+
+
+def one_mouth(woke: float, other: float) -> bool:
+    """Two devices that woke at the same moment heard one "Hey Bob", whatever they made of the rest. With guests there may be two people."""
+    from . import guests
+    return abs(woke - other) <= _f("OMI_LEDGER_ONE_WAKE_S", "1.2") and _f("OMI_LEDGER_MOMENT_S", "2") >= 0 and not guests.on()
 
 
 def misheard(new: str, old: str) -> bool:
@@ -179,6 +225,27 @@ def misheard(new: str, old: str) -> bool:
     return similarity(short, long) >= 0.6
 
 
+def _second(new: str, old: str) -> bool:
+    """This one heard a second request that the other device cut off."""
+    return bool(re.search(r"\b(?:and|then)\b", new.lower()) and not re.search(r"\b(?:and|then)\b", old.lower()) and _content(old) and len(_content(new) - _content(old)) >= 1)
+
+
+def acts(ev: dict) -> None:
+    """This one is carried out after all; a third device compares itself with it."""
+    global _last_request
+    with _lock:
+        for r in [ev, *(x for x in _recent if x.get("event_id") == ev["event_id"])]:
+            r.update(act=True, reason="instead")
+        _last_request = ev["event_id"]
+
+
+def _instead(device: str | None, ev: dict) -> bool:
+    """The one he wears was first, but with a scrap that nothing was done for; this room speaker has the request."""
+    from . import room, versions
+    first = ev["first"]
+    return room.is_personal(first["device"]) and room.is_private(device) and versions.did_nothing(first["text"]) and versions.request(ev["text"])
+
+
 def admit(*a, **kw) -> dict:
     with _admitting:
         return _admit(*a, **kw)
@@ -186,14 +253,18 @@ def admit(*a, **kw) -> dict:
 
 def _admit(source: str, device: str | None, text: str, *, key: str | None = None, ts: float | None = None,
           intent: str | None = None, turn_id: str | None = None, heard: float | None = None,
-          woke: float | None = None) -> dict:
-    """heard: when he said the wake word, by the device's own clock. woke: the same for a room speaker, by Home Assistant; only for the moment rule."""
+          woke: float | None = None, began: float | None = None) -> dict:
+    """When he said the wake word: heard = by the device's own clock, woke = a room speaker, by Home Assistant.
+    began = start of the recording that holds the wake, for a phone that found it in the text only."""
     now = ts or time.time()
     ev = {"event_id": uuid.uuid4().hex[:16], "ts": now, "source": source, "device": device,
           "text": (text or "")[:300], "intent": intent, "key": key, "turn_id": turn_id}
     woke = woke or heard
     if woke:
         ev["woke"] = woke
+    said_at = woke or began  # said after the other request was complete: he really asks again
+    room = source == "omi-wake-pe"
+    window = _f("OMI_LEDGER_DUP_ROOM_S", "6") if room and not woke else _f("OMI_LEDGER_DUP_S", "20")
     try:
         act, reason, ref = True, "new", None
         if key and not claim(key, now):
@@ -211,14 +282,16 @@ def _admit(source: str, device: str | None, text: str, *, key: str | None = None
                         act, reason, ref = False, "duplicate", r["event_id"]  # two microphones under one name: "skip" runs once
                         break
                     if (r.get("act") and r.get("source", "").startswith("omi-wake")
-                            and now - r["ts"] <= (_f("OMI_LEDGER_DUP_S", "20") if source != "omi-wake-pe" else _f("OMI_LEDGER_DUP_ROOM_S", "6"))
-                            and not (heard and heard > r["ts"] + 1)  # 1 s: the phone has its own clock
+                            and now - r["ts"] <= window
+                            and not (said_at and said_at > r["ts"] + 1)  # 1 s: the phone has its own clock
                             and (r.get("device") != device) and similar(r.get("text", ""), text)):
                         act, reason, ref = False, "duplicate", r["event_id"]
                         break
-                    if (woke and r.get("woke") and r.get("act") and r.get("source", "").startswith("omi-wake") and r.get("device") != device
-                            and abs(woke - r["woke"]) <= _f("OMI_LEDGER_MOMENT_S", "2") and not str(key).endswith(":and") and misheard(text, r.get("text", ""))):
-                        act, reason, ref = False, "duplicate-moment", r["event_id"]
+                    twin = not r.get("act") and str(r.get("reason")).startswith("duplicate") and r.get("ref")  # dropped itself: its words count too
+                    if (woke and r.get("woke") and (r.get("act") or twin) and r.get("source", "").startswith("omi-wake") and r.get("device") != device
+                            and abs(woke - r["woke"]) <= _f("OMI_LEDGER_MOMENT_S", "2") and not str(key).endswith(":and")
+                            and (misheard(text, r.get("text", "")) or twin and similar(r.get("text", ""), text) or one_mouth(woke, r["woke"]) and not _second(text, r.get("text", "")))):
+                        act, reason, ref = False, "duplicate-moment", twin or r["event_id"]
                         break
             elif source == "omi-segment":
                 for r in prior:
@@ -241,6 +314,22 @@ def _admit(source: str, device: str | None, text: str, *, key: str | None = None
     except Exception as e:  # fail open
         act, reason, ref = True, f"error:{type(e).__name__}", None
     ev.update(act=act, reason=reason, ref=ref)
+    if act and woke and source.startswith("omi-wake") and not str(key).endswith(":and"):  # "Skip this" there, "Skip this and turn on the fan" here
+        from . import versions
+        for r in prior:
+            if (r.get("act") and r.get("woke") and r.get("device") != device and str(r.get("source")).startswith("omi-wake")
+                    and abs(woke - r["woke"]) <= _f("OMI_LEDGER_MOMENT_S", "2") and (rest := versions.after_first(ev["text"], r.get("text") or ""))):
+                ev["rest"] = rest
+                break
+    if ref and reason in ("duplicate", "duplicate-moment") and source.startswith("omi-wake"):
+        o = next((r for r in prior if r.get("event_id") == ref), {})
+        ev["first"] = {"event_id": ref, "device": o.get("device"), "text": o.get("text") or ""}
+        ev["differs"] = difference(ev["text"], o.get("text") or "")
+        if o and _same(ev["text"], o.get("text") or "") is False or _QUESTION.search(ev["text"]):  # both versions side by side: which device hears better?
+            ev["pair"] = {"answered": o.get("device"), "answered_text": o.get("text"), "dropped": device, "dropped_text": ev["text"]}
+        if room and _instead(device, ev):
+            act = ev["act"] = True
+            ev["reason"] = "instead"  # a third device compares itself with this one
     if act and source.startswith("omi-wake"):
         global _last_request
         _last_request = ev["event_id"]

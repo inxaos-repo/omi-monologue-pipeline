@@ -56,9 +56,12 @@ def test_the_same_device_is_never_its_own_duplicate():
 
 @pytest.mark.parametrize("a,b", [("Pause my music.", "What's the weather tomorrow?"), ("Turn on the kitchen lights.", "Turn on the TV."), ("What time is it?", "What day is it?"), ("What's next on my calendar?", "What's the weather today?"),
                                  ("Turn it up.", "Turn it down."), ("Set a timer for ten minutes.", "Is the garage door open?"), ("Play some jazz.", "Play some rock."), ("You", "Hey, Ball."), ("Next.", "Pause.")])
-def test_different_requests_in_the_same_moment_both_run(a, b):
-    assert pair(a, b)[1]["act"]
-    ledger.reset(); assert pair(b, a, "pinevoice", key="c")[1]["act"]
+def test_one_hey_bob_is_one_request_whatever_the_two_made_of_it(monkeypatch, a, b):
+    """Never both. Which one counts: test_two_versions.py."""
+    assert not pair(a, b)[1]["act"]; ledger.reset(); assert not pair(b, a, "pinevoice", key="c")[1]["act"]
+    ledger.reset(); assert pair(a, b, "kitchen", w2=1.6, key="d")[1]["act"]  # not quite the same moment, and nothing in common
+    from omi_pipeline import guests
+    monkeypatch.setattr(guests, "on", lambda: True); ledger.reset(); assert pair(a, b, "den", key="e")[1]["act"]  # two people
 
 
 @pytest.mark.parametrize("a,b", [("Turn on the kitchen lights.", "turn on the kitten lights"), ("Move my music to the media room.", "move my music to the meteor room"), ("Tell me a long story.", "tell me a wrong story."), ("Set a timer for fifteen minutes.", "set a timer for fifty minutes")])
@@ -85,7 +88,7 @@ def test_the_room_wake_time_comes_from_home_assistant(monkeypatch, player):
     room.on_satellite(ev("listening")); t = room._woke[ROOM]; time.sleep(0.02)
     room.on_satellite(ev("listening", "listening")); assert room._woke[ROOM] == t  # still the same one
     assert room.woke(ROOM, t + 4) == t and room.woke(ROOM, t + 4) is None
-    room._woke[ROOM] = t; assert room.woke(ROOM, t + 31) is None
+    room._woke[ROOM] = t; assert room.woke(ROOM, t + 41) is None
 
 
 def test_a_room_turn_passes_it_on(monkeypatch):

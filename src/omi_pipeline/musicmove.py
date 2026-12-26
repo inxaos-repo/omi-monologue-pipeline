@@ -630,7 +630,9 @@ def _move(cmd, device, turn_id, transcript, caller, get_state, states, sleep, wa
         if src_id == ma["entity_id"]:  # paused right there: nothing to move
             r = start("media_play", src_id)
         else:
-            lost = replaces(ma["entity_id"])
+            there = queue_of(ma["entity_id"]) or {}
+            same = bool(had and had.get("queue_id")) and there.get("queue_id") == had["queue_id"]  # a player of the group shows the group's own queue
+            lost = "" if same else replaces(ma["entity_id"])
             r = start("transfer_queue", ma["entity_id"], {"source_player": src_id, "auto_play": True}, "music_assistant", _slow_call)
             there = queue_of(ma["entity_id"]) if not r.get("ok") and not r.get("gated") else None
             if r.get("ok") or there and had and there["items"] >= had["items"] and not (queue_of(src_id) or had)["items"]:  # an error, but it did arrive
