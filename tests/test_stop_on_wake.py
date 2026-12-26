@@ -136,6 +136,19 @@ def test_a_restart_meanwhile(s):
     assert d and d[RX]["orig"] == pytest.approx(HIS) and d[RX]["hush"] <= 0.375; sat(s, "idle"); assert until(done)
 
 
+@pytest.mark.parametrize("asks", [False, True])
+def test_a_stopped_answer_survives_a_restart(s, asks):
+    """While it isn't clear whether he asks something, the answer is in the file from which the next process sends what was left."""
+    kept = lambda: aloud._file().exists() and A in aloud._file().read_text()  # noqa: E731
+    answer(s); assert until(lambda: not kept()); sat(s, "listening"); assert until(kept) and aloud._beat[0].is_alive(); time.sleep(0.1)
+    if asks: s.agent("Four o'clock.", 0.05); sat(s, "processing"); say(s, "When does the concert in Portland start?", wake=False)
+    sat(s, "idle"); assert until(lambda: not kept(), 8) and until(done); time.sleep(0.3); assert sum(aloud.STOPPED in m for m in s.tg) == (not asks)
+
+
+def test_the_next_process_has_sent_it(s):
+    answer(s); sat(s, "listening"); assert until(lambda: aloud._file().exists()); aloud._file().unlink(); sat(s, "idle"); assert until(done); time.sleep(1); assert s.tg == []
+
+
 def test_paused_is_not_worth_a_message(s, monkeypatch):
     c = json.loads(os.environ["OMI_ROOM_VOICE"]); c["Loft"]["after_pause"] = "NETWORK"; monkeypatch.setenv("OMI_ROOM_VOICE", json.dumps(c))
     say(s, "Pause my music."); assert until(lambda: s.saying); time.sleep(0.05); sat(s, "listening"); time.sleep(0.2); sat(s, "idle"); assert until(done); time.sleep(0.8); assert s.tg == [] and s.v == pytest.approx(HIS) and s.music in ("paused", "idle")

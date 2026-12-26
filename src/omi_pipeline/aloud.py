@@ -426,6 +426,8 @@ def stop(room: str | None, heard: float, dip: threading.Thread | None = None) ->
             return False
         rec["stopped"] = time.time()
 
+    kept = _wait(rec["text"], False)  # until it is clear whether he asks something: a restart meanwhile would lose it
+
     def work():
         if dip:
             dip.join(1)
@@ -435,7 +437,8 @@ def stop(room: str | None, heard: float, dip: threading.Thread | None = None) ->
         time.sleep(env.num("OMI_STOPPED_WAIT_S", "8"))
         while where.listening(rec["room"]) and time.monotonic() < end:
             time.sleep(0.2)
-        if not where.newer(rec["room"], heard) and not quick(None, rec["text"]):  # it woke for nothing, perhaps for Bob himself
+        mine = _take(kept)  # False: the next process has sent it already
+        if mine and not where.newer(rec["room"], heard) and not quick(None, rec["text"]):  # it woke for nothing, perhaps for Bob himself
             from . import voiceguard
             voiceguard.telegram_send(f"🔇 ({STOPPED}) {rec['text']}")
     threading.Thread(target=work, daemon=True, name="stopped").start()
