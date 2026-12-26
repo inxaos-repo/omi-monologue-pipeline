@@ -24,4 +24,12 @@ Test (bare in-process HA core, no server, no devices), from this folder, in a Py
 `listening.py` changes two of Home Assistant's own classes at start, for every speaker: the speech detector is warmed up, and listening ends after 8 s
 without speech. Without it a short question right after the wake word is missed and the speaker listens for 15 s. If Home Assistant looks different after an
 update, nothing is changed and the log says "Listening is left as it is". Needs a Home Assistant restart. Undo: put 1.1.0 back and restart; reloading is not enough.
-Before every Home Assistant update: `check_listening.py <new version>`.
+
+## Hearing him out (1.3.0)
+
+`hear_out.py`: a pause in the middle of a sentence ("Could you pull up the...") no longer ends the listening. The sound so far is transcribed with the microphone still
+open; a whole sentence is answered at once, half a one is listened to further and transcribed again as one piece. It ends after 3 s of silence, at "never mind" or "stop",
+or after 30 s. Only for speakers whose agent is Bob. If omi-ingest knows `POST /v1/voice/hearing`, it is told that he goes on, so the phone stays quiet; an older one is fine too.
+If Home Assistant looks different, nothing is changed and the log says "A pause ends the listening, as Home Assistant does it". Undo: put 1.2.0 back and restart.
+
+Before every Home Assistant update (and ask one short question on the PineVoice after it): `check_listening.py <new version>`.
