@@ -452,7 +452,10 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
     if not configured():
         return {"ok": False, "error": "no HA config"}
     if path != "fast" and agent != "main":
-        from . import media
+        from . import goon, media
+        if path == "agent" and (why := goon.again(device, domain, service, ents)):
+            write({**base, "result": "refused: done already for the first part"})
+            return {"ok": False, "already": True, "error": why}
         if why := media.agent_volume(domain, service, ents, data, device):
             write({**base, "result": "refused: volume"})
             return {"ok": False, "error": why}
@@ -461,6 +464,13 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         musicmove.heard(service)
 
     def send():
+        r = _run()
+        from . import duck, goon
+        if (r.get("ok") or r.get("unknown")) and not r.get("by_hand") and not getattr(duck._own, "on", False) and service != "play_announcement":
+            goon.did(device, domain, service, ents, data)
+        return r
+
+    def _run():
         if domain != "media_player":
             return _send(base, domain, service, data, ents, caller, src)
         from . import duck, media

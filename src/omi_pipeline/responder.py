@@ -630,7 +630,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
             r1 = went.get("rec") or {}
             first = went.get("tag") or goon.ask(device, r1.get("question") or wake.get("went_q") or "")
             did = "a card that asks for his OK is in his Telegram; nothing was done yet. Don't send another card, and don't do it yourself" if asked_ok else r1.get("spoken") if r1.get("kind") in ("media", "music_move", "ha", "ha_done") else f"a mode command ({r1.get('mode_cmd')}); the mode is now {r1.get('mode')}" if r1.get("kind") == "mode" else ""
-            tag, note = goon.went_on(first, q, did or "", busy and not went.get("tag"))
+            tag, note = goon.went_on(first, q, did or "", busy and not went.get("tag"), wake.get("went_at"))
             _new_request(device, wake)
             ctx = f"{ctx}\n[{note}]"
         else:
@@ -862,7 +862,7 @@ def _went_on(device: str, k: str, w: dict, cs: list[dict], now: float) -> dict |
         return None
     g["n"] = g.get("n", 0) + 1
     _stats["went_on"] = _stats.get("went_on", 0) + 1
-    return {**w, "went_on": g["ctl"], "went_q": g["q"], "early_ack": True, "_key": g["base"], "_wkey": f"{g['base']}:w{g['n']}"}
+    return {**w, "went_on": g["ctl"], "went_q": g["q"], "went_at": g["at"], "early_ack": True, "_key": g["base"], "_wkey": f"{g['base']}:w{g['n']}"}
 
 
 def _graced(wake: dict, rec: dict) -> bool:

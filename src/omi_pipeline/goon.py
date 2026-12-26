@@ -76,12 +76,63 @@ def using(tag: str | None):
     _local.tag = tag
 
 
-def went_on(tag: str, q: str, did: str = "", busy: bool = False) -> tuple[str, str]:
+# --- what was done since: told to the agent, and a step isn't done twice for one sentence ----------
+_done: list[dict] = []  # the last actions of Bob's: {t, device, what, ents, level}
+_STEPS = {"media_player.media_next_track", "media_player.media_previous_track", "media_player.volume_up", "media_player.volume_down", "media_player.media_play_pause"}
+_MORE = re.compile(r"\b(?:again|twice|another|once more|one more|two|three|four|five|times|both|the next|further|more|too)\b", re.I)
+_LOUD = re.compile(r"\b(?:loud\w*|quiet\w*|soft\w*|volume|up|down|higher|lower|more|less|percent|bit|\d+)\b", re.I)
+
+
+def did(device: str | None, domain: str, service: str, ents: list[str], data: dict) -> None:
+    """haact.call has carried this out, or sent it and got no answer."""
+    v = data.get("volume_level")
+    with _lock:
+        _done.append({"t": time.time(), "device": device, "what": f"{domain}.{service}", "ents": sorted(ents), "level": v if isinstance(v, (int, float)) else None})
+        del _done[:-60]
+
+
+def _since(device: str | None, t: float) -> list[dict]:  # under _lock
+    return [a for a in _done if a["t"] >= t and a["device"] in (device, None)]
+
+
+def _told(acts: list[dict]) -> str:
+    out = dict.fromkeys(f"{a['what']} on {', '.join(a['ents'][:4]) or 'the house'}" + (f" (volume {round(a['level'] * 100)}%)" if a["level"] is not None else "") for a in acts)
+    return "; ".join(list(out)[:8])
+
+
+def again(device: str | None, domain: str, service: str, ents: list[str]) -> str | None:
+    """The voice agent wants a step that was done already for an earlier part of the same sentence: why not. Told once: if it calls again, he did ask for more.
+    A new question with a wake word is never affected."""
+    what = f"{domain}.{service}"
+    if what not in _STEPS and service != "toggle" and what != "media_player.volume_set":
+        return None
+    now = time.time()
+    with _lock:
+        x = next((x for x in reversed(_asked.values()) if x.get("next") and x["device"] == (device or x["device"]) and x["next"] in _asked
+                  and 0 <= now - _asked[x["next"]]["at"] <= _f("OMI_SAME_S", "20")), None)
+        if not x:
+            return None
+        new = _asked[x["next"]]
+        tail = rest(x["q"], new["q"], True) or ""
+        if (_LOUD if what == "media_player.volume_set" else _MORE).search(tail) or any(y["device"] == new["device"] and y["at"] > new["at"] for y in _asked.values()):
+            return None
+        old = next((a for a in reversed(_since(x["device"], x["began"])) if a["t"] <= new["at"] and a["what"] == what and a["ents"] == sorted(ents)), None)
+        key = (what, *sorted(ents))
+        if not old or key in new.setdefault("refused", []):
+            return None
+        new["refused"].append(key)
+    return (f"NOT SENT: {what} was done {max(1, round(now - old['t']))} s ago for the first part of what he said. Don't do it again; say that it is done. "
+            "Only if he really asked for it once more, call it again.")
+
+
+def went_on(tag: str, q: str, did: str = "", busy: bool = False, began: float | None = None) -> tuple[str, str]:
     """The whole question replaces this one. -> (its tag, what the agent has to know about the first part)"""
     from . import speak
     with _lock:
         old = _asked[tag]
+        old["began"] = min(began or old["at"], old["at"])
         new = ask(old["device"], q)
+        acts = _told(_since(old["device"], old["began"]))
         old["next"] = new
         for x in _asked.values():  # a third part: what the first was to say belongs to the second now
             if x.get("next") == tag and not x.get("released"):
@@ -109,6 +160,8 @@ def went_on(tag: str, q: str, did: str = "", busy: bool = False) -> tuple[str, s
         note += " The system is still busy doing the first part: it is being done, so don't do it, and say that it is still under way."
     if did:
         note += f" The system has already done this for the first part: {did}"
+    if acts:
+        note += f" Carried out in Home Assistant since they began: {acts}."
     return new, note + " Anything you or the system already did for the first part is done: never do it a second time, change it only if the whole request asks for something else, and say what was done."
 
 
@@ -253,4 +306,5 @@ def recover() -> int:
 def reset() -> None:
     with _lock:
         _asked.clear()
+        _done.clear()
     using(None)
