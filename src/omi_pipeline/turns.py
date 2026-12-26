@@ -200,6 +200,7 @@ def start(device: str, wake: dict, t0: float) -> dict:
             tr["parent_turn_id"] = fu.get("parent_turn_id")
             tr["conversation_id"] = fu.get("conversation_id") or fu.get("parent_turn_id")
             tr["followup_depth"] = fu.get("depth", 1)
+            tr["followup_unsure"] = fu.get("unsure", 0)
             tr["followup"] = {k: fu[k] for k in ("score", "start_delta_s", "features") if k in fu}
             if fu.get("playback_end"):
                 tr["followup"]["accept_after_playback_ms"] = int((t0 - fu["playback_end"]) * 1000)

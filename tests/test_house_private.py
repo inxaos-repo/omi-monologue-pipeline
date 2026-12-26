@@ -408,3 +408,67 @@ def test_the_voice_server_and_omi_ingest_agree(srv, pha, tmp_path):  # noqa: F81
             assert mcp(*c, "omi-phone") and mcp(*c, "kitchen-pi"), c
     finally:
         h._default_call = h_call
+
+
+# --- words in an open window, without "Hey Bob", in a voice nobody recognised: his, or the television's (review of #185)
+OPENS = {"domain": "cover", "service": "open_cover", "entity_id": DOOR, "agent": "voice"}
+
+
+@pytest.fixture
+def phone_asked():
+    from omi_pipeline import goon
+    goon._asked.clear(), goon._rooms.clear(); yield lambda q, unsure: goon.ask("omi-phone", q, unsure); goon._asked.clear(), goon._rooms.clear()
+
+
+@pytest.mark.parametrize("tagged", [True, False])
+@pytest.mark.parametrize("service", ["open_cover", "close_cover"])
+def test_a_yes_from_the_television_does_not_move_the_garage(ha, srv, phone_asked, tagged, service):  # noqa: F811
+    ha.st[DOOR] = ("closed" if service == "open_cover" else "open", 0 if service == "open_cover" else 100, ha.st[DOOR][2]); t = phone_asked("Yes.", True)
+    r = post(f"{srv}/v1/ha/call", {**OPENS, "service": service, "device": f"omi-phone-t{t}" if tagged else "omi-phone"})[1]
+    assert not r["ok"] and r["gated"] and "voice wasn't recognised" in r["approval"] and "Hey Bob, open the garage" in r["approval"] and "in Telegram" in r["approval"] and ha.calls == []
+
+
+@pytest.mark.parametrize("tagged", [True, False])
+def test_hey_bob_open_the_garage_stays_free(ha, srv, phone_asked, tagged):  # noqa: F811
+    ha.script += [("opening", 20), ("open", 100)]; t = phone_asked("Open the garage.", False); r = post(f"{srv}/v1/ha/call", {**OPENS, "device": f"omi-phone-t{t}" if tagged else "omi-phone"})[1]
+    assert r["ok"] and r["message"] == "The garage door is open."
+
+
+def test_hey_bob_after_such_a_yes(ha, srv, phone_asked):  # noqa: F811
+    """The way out that he is told."""
+    from omi_pipeline import goon
+    old = phone_asked("Yes.", True); goon._asked[old]["lines"].append({"id": "1", "text": "Say Hey Bob for that."}); t = phone_asked("Open the garage.", False); ha.script += [("open", 100)]
+    assert post(f"{srv}/v1/ha/call", {**OPENS, "device": f"omi-phone-t{old}"})[1]["gated"] and ha.calls == []  # the old one still not
+    assert post(f"{srv}/v1/ha/call", {**OPENS, "device": f"omi-phone-t{t}"})[1]["ok"] and len(ha.calls) == 1
+
+
+def test_a_yes_that_is_still_being_worked_on_and_a_call_without_a_tag(ha, srv, phone_asked):  # noqa: F811
+    phone_asked("Yes.", True); phone_asked("What time is it?", False); assert post(f"{srv}/v1/ha/call", {**OPENS, "device": "omi-phone"})[1]["gated"] and ha.calls == []
+
+
+def test_the_door_can_always_be_stopped_and_other_things_work(ha, srv, phone_asked):  # noqa: F811
+    t = phone_asked("Yes.", True); assert "gated" not in post(f"{srv}/v1/ha/call", {**OPENS, "service": "stop_cover", "device": f"omi-phone-t{t}"})[1]
+    assert post(f"{srv}/v1/ha/call", {"domain": "light", "service": "turn_on", "entity_id": "light.office", "agent": "voice", "device": f"omi-phone-t{t}"})[1]["ok"]
+
+
+def test_from_telegram_as_before(ha, srv, phone_asked):  # noqa: F811
+    phone_asked("Yes.", True); ha.script += [("open", 100)]; assert post(f"{srv}/v1/ha/call", {**OPENS, "agent": "main"})[1]["ok"]
+
+
+def test_what_he_adds_to_such_a_yes_is_no_better(phone_asked):
+    from omi_pipeline import goon
+    t = phone_asked("Yes.", True); new, _ = goon.went_on(t, "Yes, and open the garage."); assert goon.unsure(f"omi-phone-t{new}")
+
+
+@pytest.mark.parametrize("names", ["voice-pe", "pinevoice", "omi-phone", None])
+@pytest.mark.parametrize("heard", ["voice-pe", "omi-phone"])
+def test_a_yes_from_the_television_whatever_speaker_the_call_names(ha, srv, phone_asked, heard, names):  # noqa: F811
+    """At a room speaker nothing was marked at all; and the agent may name another one than the one that heard it."""
+    from omi_pipeline import goon
+    phone_asked("Yes.", True) if heard == "omi-phone" else goon.heard(heard, "0a0a0a0a", True, [])
+    r = post(f"{srv}/v1/ha/call", {**OPENS, **({"device": names} if names else {})})[1]; assert not r["ok"] and r["gated"] and "voice wasn't recognised" in r["approval"] and ha.calls == []
+
+
+def test_hey_bob_open_the_garage_at_a_room_speaker_stays_free(ha, srv, phone_asked):  # noqa: F811
+    from omi_pipeline import goon
+    ha.script += [("opening", 20), ("open", 100)]; goon.heard("voice-pe", "0b0b0b0b", False, []); assert post(f"{srv}/v1/ha/call", {**OPENS, "device": "voice-pe-t0b0b0b0b"})[1]["ok"]

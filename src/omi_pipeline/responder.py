@@ -495,7 +495,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         _stats["mode"] = _stats.get("mode", 0) + 1
         _log(rec)
         return rec
-    if not went and not wake.get("expects_reply") and suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
+    if not went and not wake.get("expects_reply") and not short_reply(wake) and suppressed(device, wake, t0):  # 'Yep.' right after Bob spoke / a media action: not a question
         rec.update(kind="suppressed", reason="short-ack")
         _stats["suppressed"] = _stats.get("suppressed", 0) + 1
         _log(rec)
@@ -554,7 +554,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
             _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
             return rec
     hc = haact.classify(q) if not went and haact.enabled() else None
-    if (not went and not hc and wake.get("endpoint_reason") in ("silence", "max", "eou") and fragment(q)
+    if (not went and not hc and wake.get("endpoint_reason") in ("silence", "max", "eou") and fragment(q) and not short_reply(wake)
             and os.environ.get("OMI_DROP_FRAGMENTS", "1") not in ("0", "false", "no")):
         # truncated half-sentence ("turn off the", "can you") that never finished: a whole agent turn
         # on it is slow and useless; ask once to repeat instead
@@ -621,22 +621,29 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         return rec
     be = be or backend()
     box: dict = {}
-    ctx = wake.get("context", "")
+    ctx, unsure = wake.get("context", ""), False
     if wake.get("followup"):
         ctx = ("[Follow-up in an ongoing voice conversation (no wake word). Bob just said: "
                f"\"{ctx[:600]}\"]")
+        if unsure := unclear_reply(wake):
+            ctx += ("\n[He was heard after your question without saying your name, so these may not be his words to you. Only if they clearly are a line of a song, "
+                    "the television or talk with someone else, and no answer to your question: do nothing and speak exactly: (nothing)\n"
+                    "If they could be his answer or a request, handle them as usual; if unsure, ask him in one short question. Never end without speaking.]")
 
+        if heard_only(wake):
+            ctx += ("\n[His voice wasn't recognised here. For ordinary things that is fine. Don't open or close the garage door for it, and don't take it as his OK for anything that needs one: "
+                    "for that he says \"Hey Bob\" and what he wants, or answers in Telegram.]")
     tag = None
     if room.is_personal(device) and room.one_brain(device):
         if went:
             r1 = went.get("rec") or {}
-            first = went.get("tag") or goon.ask(device, r1.get("question") or wake.get("went_q") or "")
+            first = went.get("tag") or goon.ask(device, r1.get("question") or wake.get("went_q") or "", heard_only(wake))
             did = "a card that asks for his OK is in his Telegram; nothing was done yet. Don't send another card, and don't do it yourself" if asked_ok else r1.get("spoken") if r1.get("kind") in ("media", "music_move", "ha", "ha_done") else f"a mode command ({r1.get('mode_cmd')}); the mode is now {r1.get('mode')}" if r1.get("kind") == "mode" else ""
             tag, note = goon.went_on(first, q, did or "", busy and not went.get("tag"))
             _new_request(device, wake)
             ctx = f"{ctx}\n[{note}]"
         else:
-            tag = goon.ask(device, q)
+            tag = goon.ask(device, q, heard_only(wake))
         if wake.get("_grace"):
             wake["_grace"]["tag"] = tag
 
@@ -653,7 +660,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
     if wake.get("early_ack"):
         rec["ack"] = rec["early_ack"] = True  # digging line already spoken during endpointing
     th.join(_f("OMI_ANSWER_ACK_S", "1.5"))
-    if th.is_alive() and not rec.get("ack"):
+    if th.is_alive() and not rec.get("ack") and not unsure:
         _say(device, random.choice(DIGGING), "voice-ack")
         rec["ack"] = True
         _stats["acks"] += 1
@@ -694,13 +701,32 @@ def _handle(device: str, wake: dict, be=None) -> dict:
             left = _f("OMI_DELEGATED_ACK_S", "0") - (time.time() - t0)
             if left > 0:
                 time.sleep(left)
-            if not speak.spoken_since(device, t0):
+            wait = time.monotonic() + _f("OMI_UNCLEAR_ACK_S", "5")  # a song shouldn't get an "on it"; he shouldn't wait in silence for long either
+            while unsure and time.monotonic() < wait and not goon.over(tag) and not speak.spoken_since(device, t0):
+                time.sleep(0.05)
+            if not speak.spoken_since(device, t0) and not (unsure and goon.over(tag)):
                 _say(device, random.choice(ACCEPTED), "voice-ack")
                 rec["ack"] = True
                 _stats["acks"] += 1
     _log(rec)
     _stats["last"] = {k: rec.get(k) for k in ("ts", "kind", "answer_latency_s", "ack")}
     return rec
+
+
+def short_reply(wake: dict) -> bool:
+    """"Yes, please." or "No." to a question of Bob's: a whole answer, no "okay, thanks" and no half a sentence."""
+    return bool(wake.get("followup")) and bool((wake.get("reply") or {}).get("asked", True)) and bool(followup.ANSWER.fullmatch(str(wake.get("question") or "")))
+
+
+def heard_only(wake: dict) -> bool:
+    """Words in an open window without "Hey Bob", in a voice that wasn't recognised: his, or the television's."""
+    return bool(wake.get("followup")) and not followup.known(wake["followup"].get("features"))
+
+
+def unclear_reply(wake: dict) -> bool:
+    """Heard in the window, but neither a plain answer nor a request: a song or someone else would look the same. The agent knows its question and decides."""
+    q = str(wake.get("question") or "")
+    return bool(wake.get("followup")) and not followup.ANSWER.fullmatch(q) and not versions.request(q)
 
 
 def suppressed(device: str, wake: dict, now: float | None = None) -> bool:
@@ -854,7 +880,7 @@ def _went_on(device: str, k: str, w: dict, cs: list[dict], now: float) -> dict |
     """The turn has started, perhaps with the agent already, and he goes on with the same sentence: the whole of it becomes a turn of its own (goon.py)."""
     g = _inflight.get(device)
     if (not g or not g["ctl"]["committed"] or g["base"] != (w.get("_key") or _key(device, w)) or now - g["at"] > _f("OMI_WENT_ON_S", "40")
-            or w.get("followup") or not room.is_personal(device) or not room.one_brain(device)):
+            or w.get("followup") and not w.get("reply") or not room.is_personal(device) or not room.one_brain(device)):
         return None
     q = str(w.get("question") or "")
     if not goon.rest(g["q"], q, half(g["q"]) or question_shape({"question": g["q"]}) == "unfinished"):
@@ -963,7 +989,7 @@ def fast_intent(w: dict) -> dict | None:
     waiting for silence (music playing keeps silence from ever arriving). Guards: the parser must succeed
     and the text must not end on a dangling word ("turn off the", "set the volume to"). Returns
     {"question", "kind", "cmd"} or None; agent-path questions keep silence endpointing."""
-    if not w or w.get("followup") or os.environ.get("OMI_FAST_ENDPOINT", "1") in ("0", "false", "no"):
+    if not w or w.get("followup") and not w.get("reply") or os.environ.get("OMI_FAST_ENDPOINT", "1") in ("0", "false", "no"):
         return None
     parts = w.get("parts") or ([w["question"]] if w.get("question") else [])
     early = early_intent_enabled()
@@ -1152,6 +1178,15 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             w = fw
         if not w:
             continue
+        rp = None if fw or not followup.enabled() else followup.reply(d, cs, w)
+        if rp == {}:
+            continue
+        if rp:
+            w = rp
+            if not (_media(w["question"]) or haact.enabled() and haact.classify(w["question"])) and (w["reply"]["end"] or not w["reply"]["ok"]):
+                if ready({**w, "_pending": d in coming or recent.pending(archive, d, now)}, cs, now):
+                    followup.not_for_bob(d, w)
+                continue
         k = w.get("_key") or _key(d, w)
         gk = _grace_merge(d, k, w, now)
         if gk:
@@ -1170,7 +1205,13 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 if k in _done:
                     continue
                 _done[k] = now
-            if outreach.answer(w["followup"]["parent_turn_id"], str(w.get("question") or ""), d,
+            said = str(w.get("question") or "")
+            f = w["followup"]
+            if not followup.ANSWER.fullmatch(said) and (f.get("features") or {}).get("speaker", 0) < 0.25:
+                said += " [heard in the open window, voice not recognised: may be the television or someone else. Check with him in Telegram before acting on it.]"
+            elif not followup.known(f.get("features")):  # main Bob may open the garage: a "yes" from the television must not do it
+                said += " [voice not recognised: fine for ordinary things. For the garage door, or anything that needs his OK, ask him in Telegram.]"
+            if outreach.answer(w["followup"]["parent_turn_id"], said, d,
                                w["followup"].get("score")):
                 _stats["outreach_answers"] = _stats.get("outreach_answers", 0) + 1
             continue
@@ -1203,7 +1244,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             w = {**w, "endpoint_reason": endpoint_reason(w, cs, now)}
         if w.get("endpoint_reason"):
             w = {**w, "endpoint_debug": endpoint_debug(w, cs, now)}
-        half_ = half(w["question"])
+        half_ = half(w["question"]) and not short_reply(w)
         _hearing.pop(d, None)
         if k not in _done:
             if recent.gave_up(w["question"]) or half_ and (w["endpoint_reason"] or _eou_arrived(w, cs)) and (other := ledger.taken(d, w["detected_at"])):
@@ -1224,7 +1265,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
         elif short_ack(w["question"]) and suppressed(d, w, now) and ack_due(w, cs, now):
             pass  # handle() logs it as suppressed without waiting for the endpoint
         elif not ready(w, cs, now):
-            if not quick and question_shape(w) == "complete" and not w["_pending"] and ack_due(w, cs, now):  # never into half a sentence
+            if not quick and question_shape(w) == "complete" and not w["_pending"] and not unclear_reply(w) and ack_due(w, cs, now):  # never into half a sentence
                 with _lock:
                     first = k not in _acked and k not in _done
                     if first:
@@ -1237,7 +1278,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
         kept = room.without_bob(d, str(w.get("question") or ""), at or began, now)  # the pendant hears the room's speakers too
         if kept != w.get("question"):
             w = {**w, "question": kept, "_bob": not kept}
-        if not w.get("followup") and k not in _done and (w.get("_bob") or w.get("question") and ledger.noise(str(w["question"]))):
+        if (not w.get("followup") or w.get("reply")) and k not in _done and (w.get("_bob") or w.get("question") and ledger.noise(str(w["question"]))):
             with _lock:
                 _done[k] = now
             if ledger.claim(k, now):
@@ -1253,7 +1294,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 _first[d] = {"base": w.get("_key") or _key(d, w), "q": fi["question"], "at": now, "used": False}
             elif k.endswith(":and") and d in _first:
                 _first[d]["used"] = True
-            ev = ledger.admit("omi-wake-followup" if w.get("followup") else "omi-wake", d, str(w.get("question") or ""), key=k, ts=now, heard=at, began=began)  # detected_at can be many seconds late
+            ev = ledger.admit("omi-wake-followup" if w.get("followup") and not w.get("reply") else "omi-wake", d, str(w.get("question") or ""), key=k, ts=now, heard=at, began=began)  # detected_at can be many seconds late
             if not ev["act"]:
                 _stats["dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed"] = \
                     _stats.get("dup_claims" if ev["reason"] == "duplicate-key" else "ledger_suppressed", 0) + 1
@@ -1271,7 +1312,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                    and c["start"] <= w.get("question_end", w["detected_at"]) + 0.5]
             # dictation gate: Omi overheard Gboard dictation sent (or about to be sent) to Telegram
             ok, why = ledger.voice_gate(k, d, w["question"], w["detected_at"], wch,
-                                        kind="followup" if w.get("followup") else "wake",
+                                        kind="followup" if w.get("followup") and not w.get("reply") else "wake",
                                         event_id=ev["event_id"])
             if not ok:
                 _stats["ledger_" + why] = _stats.get("ledger_" + why, 0) + 1

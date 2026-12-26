@@ -422,7 +422,7 @@ def _strings(v) -> list[str]:
 
 def call(domain: str, service: str, data: dict | None = None, *, entities: list[str] | None = None,
          path: str = "agent", agent: str = "voice", device: str | None = None, turn_id: str | None = None,
-         transcript: str | None = None, session_key: str | None = None, caller=None, after: tuple[int, list[str]] | None = None) -> dict:
+         transcript: str | None = None, session_key: str | None = None, caller=None, after: tuple[int, list[str]] | None = None, unsure: bool = False) -> dict:
     """Bob's single HA entry point. -> {ok, gated?, approval?, context_id?, result, error?}. Never raises."""
     data = dict(data or {})
     # normalise exactly like HA does, so the gate judges the ids HA will act on
@@ -443,9 +443,11 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
             write({**base, "result": "refused: off by voice", "off_voice": hits})
             return {"ok": False, "off_voice": True, "error": offvoice.refusal(hits)}
     from . import garage
-    door = garage.allowed(domain, service, ents, data, agent, device)
+    door = garage.allowed(domain, service, ents, data, agent, device, unsure)
     g = None if door else gate(domain, service, ents, st, agent=agent if path != "fast" else "voice", data=data,
                                 private=_private(device))
+    if not g and unsure and agent != "main" and domain == "cover" and service != "stop_cover" and garage.doors() & set(ents):
+        g = "garage door, voice not recognised"  # closing it passes the gate otherwise
     mine = room.one_brain(device) and room.is_private(device)
     if not g and not door and agent != "main" and (device == "shared" or room.is_room(device) and not mine):
         g = room.ha_gate(domain, service, ents, data)
@@ -463,7 +465,9 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
             return {"ok": False, "error": why}
     if g:
         msg = f"APPROVAL NEEDED: {g} for {', '.join(ents) or 'no entity'}. Bob does not run this without Damon's explicit OK."
-        write({**base, "result": "refused: approval needed", "gated": g})
+        if unsure and garage.doors() & set(ents):
+            msg = garage.NOT_HIS + msg
+        write({**base, "result": "refused: approval needed", "gated": g, **({"unsure_voice": True} if unsure else {})})
         return {"ok": False, "gated": True, "approval": msg}
     if not configured():
         return {"ok": False, "error": "no HA config"}
