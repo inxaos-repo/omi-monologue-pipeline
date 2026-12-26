@@ -154,14 +154,27 @@ def worn_wake(device: str, wake_s: float | None) -> None:
         _worn[device] = clock.ours(device, wake_s)
 
 
-def beside(device: str) -> str | None:
-    """The one private room speaker that woke for the phone's open request. None = none, or several and nothing that tells which."""
+def near(device: str) -> list[str]:
+    """The private room speakers that woke for the phone's open request."""
     from . import turns
     at = turns.wake_or_recording(device)
     if not at or is_room(device):
-        return None
-    near = [d for d, e in list(_ear.items()) if d != device and at[0] <= e["t"] <= at[1] and not is_test(d) and is_private(d)]
-    return near[0] if len(near) == 1 else None
+        return []
+    return [d for d, e in list(_ear.items()) if d != device and at[0] <= e["t"] <= at[1] and not is_test(d) and is_private(d)]
+
+
+def beside(device: str) -> str | None:
+    """The one of them. None = none, or several and nothing that tells which."""
+    ds = near(device)
+    return ds[0] if len(ds) == 1 else None
+
+
+def heard_too(device: str, wake: dict) -> bool:
+    """The same before the phone's turn is open: did a private room speaker wake at the same moment? Its early "Hmm, let me see." went out here, beside the room's
+    turn, and the phone heard no "Hey Bob" while it played (2026-12-25 21:10:02)."""
+    from . import clock
+    at = clock.ours(device, float(wake["wake_ms"]) / 1000) if wake.get("wake_ms") else float(wake.get("detected_at") or 0)
+    return any(abs(e["t"] - at) <= 3 for d, e in list(_ear.items()) if not is_test(d) and is_private(d))
 
 
 def ear(dev: str) -> dict | None:
@@ -554,10 +567,11 @@ def _announce(sat: str, text: str) -> bool | None:
         return None
 
 
-def late(device: str, text: str, wait: float = 7, say: str | None = None, big: bool = True) -> str:
+def late(device: str, text: str, wait: float = 7, say: str | None = None, big: bool = True, asked: bool = False) -> str:
     """A result that comes after the turn closed: said on the speaker that asked, else Telegram, never both.
     -> speaker | speaking (after `wait` s still at it; Telegram follows by itself if it fails) | unknown | telegram | lost.
     Needs the speaker's assist_satellite entity (none = Telegram only).
+    asked = he asked a moment ago and waits for it: also in the quiet hours, like any answer.
     `say` = what is said when that differs from the text for Telegram.
     Not said on a shared speaker: the job may have started before guest mode, with Damon's notes."""
     from . import mode, outreach, spoken, voiceguard
@@ -565,7 +579,7 @@ def late(device: str, text: str, wait: float = 7, say: str | None = None, big: b
     sat = _conf(device).get("satellite")
     with _cv:
         busy = bool((_turns.get(split(device)[0]) or {}).get("open"))  # don't talk over the next question
-    if sat and is_private(device) and not busy and mode.speech_allowed() and not outreach.quiet_hours():
+    if sat and is_private(device) and not busy and mode.speech_allowed() and (asked or not outreach.quiet_hours()):
         box: list[str] = []
 
         def tell():
@@ -710,11 +724,67 @@ def _guests_now(device: str, t: dict, kind: str | None) -> str | None:
     print(f"[omi-room] {device}: guest mode came on before the answer: to Telegram, ok={ok}", flush=True)
     if not mode.speech_allowed():
         return ""
-    return "I've put that in Telegram." if ok else "I can't say that aloud now, and Telegram didn't take it."
+    return IN_TELEGRAM if ok else "I can't say that aloud now, and Telegram didn't take it."
+
+
+IN_TELEGRAM = "I've put that in Telegram."
+# Always the same few: Home Assistant keeps their sound. At least four words: a shorter line isn't recognised as Bob's when the phone hears it (ownwords.py).
+LOOKING, DOING = ("Let me check that for you.", "Give me a moment."), ("Give me a moment.", "One moment, I'm on it.")
+_said_fillers = [0]
+
+
+def _still_at_it(device: str, since: float) -> dict | None:
+    """The open turn that has nothing to say yet. The agent's own "On it." in a room turn is never said, so it doesn't count as something."""
+    with _cv:
+        t = _turns.get(split(device)[0])
+        if not t or not t["open"] or t["at"] < since or _text(t["lines"]) or t.get("acked") or not (t.get("asked") or t.get("adopts")):
+            return None
+        return None if t["done"] and (t["rec"] or {}).get("kind") != "delegated" else t
 
 
 def run(device: str, text: str, conversation_id: str | None = None, be=None, wait: float | None = None) -> dict:
-    """One room turn. -> {text, continue, kind, turn_id, late}. Empty text = say nothing."""
+    """One room turn. -> {text, continue, kind, turn_id, late}. Empty text = say nothing.
+
+    Where the answers come from the big speakers and that room has "filler" (seconds), the small speaker says a short line when the answer takes longer. The line is all
+    Home Assistant gets for this turn, so it can't hold up the answer: that goes on being made and comes from the big speakers. In other rooms there is no such
+    line: there the answer itself has to come back in this turn."""
+    from . import aloud, mode, where
+    after = (aloud.usable(where.room_of(device)) or {}).get("filler")
+    if not after or float(after) <= 0 or is_test(device):
+        return _run(device, text, conversation_id, be, wait)
+    box, over, gate, t0 = {}, threading.Event(), threading.Lock(), time.time()
+
+    def work():
+        try:
+            box["r"] = _run(device, text, conversation_id, be, wait)
+        except Exception as e:  # noqa: BLE001 - raised again below, or said
+            box["e"] = e
+        with gate:
+            over.set()
+            gone = box.get("gone")
+        if not gone:
+            return
+        r = box.get("r") or {"text": "Sorry, something went wrong."}
+        if r["text"] and not r.get("late") and r["text"] != IN_TELEGRAM:  # a question back to him, or the music has stopped: not from the big speakers
+            late(device, r["text"], asked=True)
+    threading.Thread(target=work, daemon=True, name=f"turn-{device}").start()
+    if not over.wait(float(after)):
+        t = _still_at_it(device, t0)
+        with gate:
+            if t and not over.is_set() and not doubtful(text) and mode.speech_allowed() and is_private(device):
+                box["gone"] = True
+                _said_fillers[0] += 1
+                line = (LOOKING if _asks(text) else DOING)[_said_fillers[0] % 2]
+                _aloud.append({"device": device, "text": line, "at": time.time()})
+                print(f"[omi-room] {device}: still at it after {float(after):g} s, says a short line", flush=True)
+                return {"text": line, "continue": False, "kind": "filler", "turn_id": t["id"], "late": False}
+    over.wait()
+    if "e" in box:
+        raise box["e"]
+    return box["r"]
+
+
+def _run(device: str, text: str, conversation_id: str | None = None, be=None, wait: float | None = None) -> dict:
     from . import followup, ledger, mode, responder, turns, versions
     text = " ".join((text or "").split())
     if not text:
@@ -821,6 +891,8 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         _cv.notify_all()
 
     def start(t, wake):
+        t["asked"] = True
+
         def work():
             _mine.turn = t
             try:

@@ -23,6 +23,8 @@ clip as a stream of its own on a paused player, keeps the queue and the position
 he has said anything else or the player got another command since; and "resume" during the clip waits for its end (clips.py). In another room than the player's
 the speaker there says it. "Muted." stays where it was.
 
+"filler": 2.5 = when an answer takes longer than that, the small speaker he asked says a short line ("Give me a moment."), once (room.run). Unset = off.
+
 Time until he hears it: 2.9 s for AirPlay, measured, plus rendering, because the clip must be complete first: 1.1 s for a few words, 0.6 of the length for more.
 Music Assistant plays what it has after 30 s, so a long clip would be cut: Home Assistant renders it first (ready()) and keeps it, and then it is sent.
 1209 characters took 50 s to render (2026-12-25). A fixed line such as "Skipped." is rendered once.
@@ -49,7 +51,7 @@ _one: dict[str, threading.Lock] = {}  # player -> one announcement at a time
 said: list[dict] = []  # {room, text, t0, end}: what was said through big speakers, end None = now
 
 
-NUMBERS = {"of": 80, "max": 0.82, "steps": 7, "above": 3, "least": 15, "fade_ms": 30, "fade_most_ms": 500, "listen": None, "before": None, "voice": None, "fade": None, "rise": None, "rise_ms": 80}
+NUMBERS = {"of": 80, "max": 0.82, "steps": 7, "above": 3, "least": 15, "fade_ms": 30, "fade_most_ms": 500, "listen": None, "before": None, "voice": None, "fade": None, "rise": None, "rise_ms": 80, "filler": None}
 
 
 def _checked(room: str, c: dict) -> dict:

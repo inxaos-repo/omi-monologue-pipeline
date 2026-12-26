@@ -1276,7 +1276,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                     first = k not in _acked and k not in _done
                     if first:
                         _acked[k] = now
-                if first and not aloud.for_worn(d):  # his answer comes from the room's speakers: nothing from the phone
+                if first and not aloud.for_worn(d) and not room.heard_too(d, w):  # his answer comes from the room's speakers: nothing from the phone
                     _say(d, random.choice(DIGGING), "voice-ack")
                     _stats["acks"] += 1
             continue
