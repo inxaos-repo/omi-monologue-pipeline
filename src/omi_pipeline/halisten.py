@@ -50,6 +50,7 @@ class Classifier:
         self.users = users or {}
         self.window = float(os.environ.get("OMI_HA_SAT_WINDOW_S", "10")) if window is None else window
         self.voice_auto: "OrderedDict[str, float]" = OrderedDict()
+        self.other_auto: "OrderedDict[str, float]" = OrderedDict()  # runs of automations that nobody asked for by voice
         self.sat_active: dict[str, float] = {}
 
     def on_event(self, ev: dict, now: float | None = None) -> dict | None:
@@ -63,6 +64,10 @@ class Classifier:
                         self.voice_auto[k] = now
                 while len(self.voice_auto) > 500:
                     self.voice_auto.popitem(last=False)
+            elif ctx.get("id"):
+                self.other_auto[ctx["id"]] = now
+                while len(self.other_auto) > 500:
+                    self.other_auto.popitem(last=False)
             return None
         if et == "state_changed":
             eid = data.get("entity_id", "")
@@ -94,6 +99,8 @@ class Classifier:
             return {**base, "source": "ha_user", "path": "ha_direct", "user": self.users.get(uid, uid), "device": None}
         if (cid and cid in self.voice_auto) or (pid and pid in self.voice_auto):
             return {**base, "source": "ha_voice_automation", "path": "automation", "user": None, "device": None}
+        if (cid and cid in self.other_auto) or (pid and pid in self.other_auto):
+            return None  # the motion light went on while he talked to a speaker: nobody's voice did that
         sats = [k for k, t in self.sat_active.items() if now - t <= self.window]
         if sats:
             sat = max(sats, key=lambda k: self.sat_active[k])
