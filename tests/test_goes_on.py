@@ -195,7 +195,7 @@ def test_he_goes_on_while_the_receiver_gets_the_first_answer(b, monkeypatch, sta
     """Still being rendered, or cancelled because he spoke again: NOT said. Only once the clip is on its way it counts as said."""
     from omi_pipeline import aloud
     told, jobs = [], []; monkeypatch.setattr(aloud, "for_worn", lambda d, t=None: {"room": "Loft"}); monkeypatch.setattr(speak, "_instead", lambda i, why: told.append(why))
-    monkeypatch.setattr(aloud, "start", lambda t, text, done, may=None: jobs.append((text, done, may)))
+    monkeypatch.setattr(aloud, "start", lambda t, text, done, told=False, may=None: jobs.append((text, done, may)))
     b.wakes(); b.says(FIRST); b.agent.speaks(0, "The plan is short.")
     if state == "playing": assert jobs[0][2]()
     if state == "cancelled": jobs[0][1]("overtaken", time.time(), time.time())

@@ -446,6 +446,13 @@ def handle(device: str, wake: dict, be=None) -> dict:
             print(f"[duck] end of turn: {e}", flush=True)
 
 
+def _new_request(device: str, wake: dict) -> None:
+    """He asked something new: an answer that still waits is no longer wanted."""
+    if str(wake.get("_lkey") or "").endswith(":and"):
+        return  # the second half of one sentence
+    where.went_on(device)
+
+
 def _handle(device: str, wake: dict, be=None) -> dict:
     t0 = time.time()
     q = wake["question"]
@@ -476,6 +483,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
     mcmd = None if went or room.is_test(device) else mode.handle_command(
         q, source="room" if room.is_room(device) else "voice", device=device)
     if mcmd:  # "Bob, silent mode" / "no glasses" / "what mode are you in": confirmed in Telegram only
+        _new_request(device, wake)
         rec.update(kind="mode", mode_cmd=mcmd.get("action"), mode=mcmd.get("mode", rec["mode"]))
         if mcmd.get("refused"):  # not done, so never "Okay."
             rec["mode_refused"] = "That only works from Telegram." if "Telegram" in mcmd["refused"] else "Guest mode isn't in use yet."
@@ -489,6 +497,8 @@ def _handle(device: str, wake: dict, be=None) -> dict:
         _stats["suppressed"] = _stats.get("suppressed", 0) + 1
         _log(rec)
         return rec
+    if not went:  # else below, once the first answer is taken back
+        _new_request(device, wake)
     mm = musicmove.classify(q) if not went and musicmove.enabled() and haact.enabled() else None
     here = musicmove.target(room.music(device) or "") if not went and musicmove.enabled() and haact.enabled() else None
     own = room.player(device)
@@ -620,6 +630,7 @@ def _handle(device: str, wake: dict, be=None) -> dict:
             first = went.get("tag") or goon.ask(device, r1.get("question") or wake.get("went_q") or "")
             did = "a card that asks for his OK is in his Telegram; nothing was done yet. Don't send another card, and don't do it yourself" if asked_ok else r1.get("spoken") if r1.get("kind") in ("media", "music_move", "ha", "ha_done") else f"a mode command ({r1.get('mode_cmd')}); the mode is now {r1.get('mode')}" if r1.get("kind") == "mode" else ""
             tag, note = goon.went_on(first, q, did or "", busy and not went.get("tag"))
+            _new_request(device, wake)
             ctx = f"{ctx}\n[{note}]"
         else:
             tag = goon.ask(device, q)

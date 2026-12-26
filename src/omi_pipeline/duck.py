@@ -633,9 +633,10 @@ VOICE = "voice:"
 _held: dict[str, dict] = {}  # an answer's hold -> the dip it held, for when it ends after the dip's own limit
 
 
-def hold_voice(entity: str, ours: float, most: float = 0.0) -> str:
+def hold_voice(entity: str, ours: float, most: float = 0.0, dip: bool = False) -> str:
     """Bob speaks through this player's own speakers next, at level ours. Whatever puts a level back meanwhile puts back the dip, so the dip stays until
-    release_voice. Without a dip the level now is remembered the same way. most = the seconds this may take at the very most."""
+    release_voice. Without a dip the level now is remembered the same way. most = the seconds this may take at the very most.
+    dip = turn the music down now if nobody did."""
     key = f"{VOICE}{time.time():.6f}"
     with _io:
         seen = level(_get(entity))
@@ -652,9 +653,14 @@ def hold_voice(entity: str, ours: float, most: float = 0.0) -> str:
                 d["holders"].add(key)
                 d["ours"] = ours
                 d["until"] = max(d.get("until", 0), time.time() + most)
+                down = dip and d.get("flat")
+                if down:
+                    d["level"], d["flat"] = _down_to(entity, d["orig"]), False
                 _held[key] = {"entity": entity, "orig": d["orig"], "level": d["level"], "t": d["t"]}
                 _arm(d)
                 _save()
+        if d is not None and down:
+            _down(d, None)
     return key
 
 
@@ -782,7 +788,7 @@ def _undo(d: dict, device: str | None, why: str, n: int = 0) -> bool:
     _cut(e)
     with _io:
         with _lock:
-            if n and _owed.get(e) is not d:
+            if (n or why != "restart") and _owed.get(e) is not d:
                 return False  # a new dip or a volume command took over
             _owed[e] = d
         state = _get(e)

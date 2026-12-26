@@ -348,6 +348,19 @@ def test_the_knob_then_a_new_question_during_the_answer(make, lag, his):
     assert p.n == his and volumes.last(RX) == pytest.approx(his / 80) and not duck._dips and not duck._owed
 
 
+def test_a_long_answer_with_damons_levels(make, monkeypatch):
+    """Down to listen, up again while it is rendered, down, a little up, the voice, and back."""
+    p = make(); monkeypatch.setattr(aloud, "ready", lambda *a: time.sleep(0.5) or True); wake(); answer(p, "This is a long answer. " * 12).join(5); assert until(lambda: p.n == 57)
+    time.sleep(0.2); assert goals(p.hist, 57) == [("bob", 30), ("bob", 57), ("bob", 30), ("bob", 48), ("ma", 60), ("ma", 48), ("bob", 57)]
+
+
+@pytest.mark.parametrize("his", [20, 40])
+def test_the_knob_while_a_long_answer_is_rendered(make, monkeypatch, his):
+    """The music is up again meanwhile, so it is his plain level; the next dip and the voice start from it."""
+    p = make(); monkeypatch.setattr(aloud, "ready", lambda *a: time.sleep(0.3) or p.steps(his) or time.sleep(0.1) or True); wake(); answer(p, "This is a long answer. " * 12).join(5)
+    time.sleep(1.3); assert p.n == his and p.said[0][1] == round((his + 3) / 80 * 100) and volumes.last(RX) == pytest.approx(his / 80)
+
+
 @pytest.mark.parametrize("his", [20, 40, 70])
 def test_the_knob_while_our_restore_is_under_way(make, monkeypatch, his):
     """His turn is reported before our call has come back. Was: our level counted as the newer one for two minutes, and the next question brought it back."""
