@@ -32,4 +32,10 @@ open; a whole sentence is answered at once, half a one is listened to further an
 or after 30 s. Only for speakers whose agent is Bob. If omi-ingest knows `POST /v1/voice/hearing`, it is told that he goes on, so the phone stays quiet; an older one is fine too.
 If Home Assistant looks different, nothing is changed and the log says "A pause ends the listening, as Home Assistant does it". Undo: put 1.2.0 back and restart.
 
+## A second wake word during an answer (1.3.1)
+
+`second_wake.py`: "Hey Bob" while the first question is still being worked on. Home Assistant's Wyoming satellite then threw away everything the new turn heard, and
+"listened" until the next wake word (PineVoice, 2026-12-25 21:10). If the code looks different after an update, nothing is changed and the log says
+"A second wake word during an answer may be lost".
+
 Before every Home Assistant update (and ask one short question on the PineVoice after it): `check_listening.py <new version>`.
