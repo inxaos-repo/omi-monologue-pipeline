@@ -244,7 +244,7 @@ def on_speak(device: str, item: dict) -> None:
 def on_tts(item_id: str) -> None:
     with _lock:
         tr = _by_item.get(str(item_id))
-        if tr is not None:
+        if tr is not None and "_t" in tr:
             tr["_t"].setdefault("tts_first_byte", time.time())
 
 
@@ -274,7 +274,7 @@ def on_expired(item: dict, age: float) -> None:
 def _played(item_id: str, start: float | None, end: float | None) -> dict | None:
     with _lock:
         tr = _by_item.pop(str(item_id), None)
-        if tr is None:
+        if tr is None or "_t" not in tr:  # closed meanwhile: he went on, and the whole question is a turn of its own
             return None
         if start:
             tr["_t"]["playback_start"] = start

@@ -461,6 +461,8 @@ def serve(folder: Path, args) -> None:
     threading.Thread(target=duck.recover, daemon=True, name="duck-recover").start()
     from . import thinkaloud  # collect-only trial in its own process; no-op unless OMI_THINK_ALOUD=1
     thinkaloud.start(Path(args.archive_dir).expanduser())
+    from . import goon  # an answer held back when the last process ended
+    goon.recover()
     try:
         halisten.start()
     except Exception as e:  # never block ingest on HA
