@@ -111,10 +111,10 @@ def spoken():
     return not [t for t in threading.enumerate() if t.name in ("aloud", "room-late")]
 
 
-def say(h, text, dev=PINE, wake=True):
+def say(h, text, dev=PINE, wake=True, ago=1.0):
     """As bob_voice does it: the wake lowers the music, then the text comes in through HTTP."""
     if wake:
-        room._woke[dev] = time.time() - 1; duck.on_wake(dev, time.time(), room.player(dev)).join(2)
+        room._woke[dev] = time.time() - ago; duck.on_wake(dev, time.time(), room.player(dev)).join(2)
     code, r = post(f"{h.url}/v1/voice/text-turn", {"device": dev, "text": text}); assert code == 200
     duck.on_turn_end(dev); return r["text"]
 
@@ -242,7 +242,7 @@ def test_started_in_the_app_before_the_clip(h):
 @pytest.mark.parametrize("dev", [PINE, PE, "phone"])
 def test_any_new_question_cancels_it(h, dev):
     h.render = 0.6; say(h, "Pause my music."); q = "What's playing?"
-    phone(h, q) if dev == "phone" else say(h, q, dev=dev); assert until(done) and "Paused." not in h.said and h.tg == [] or "Paused." not in " ".join(h.tg)
+    phone(h, q) if dev == "phone" else say(h, q, dev=dev, ago=0); assert until(done) and "Paused." not in h.said + [x for _, x in h.ann] + queued() and not any("Paused. " in x + " " and "🔇" in x for x in h.tg)
 
 
 def test_paused_twice_it_is_said_once(h):
