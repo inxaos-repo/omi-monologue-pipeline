@@ -1272,11 +1272,12 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
             pass  # handle() logs it as suppressed without waiting for the endpoint
         elif not ready(w, cs, now):
             if not quick and question_shape(w) == "complete" and not w["_pending"] and not unclear_reply(w) and ack_due(w, cs, now):  # never into half a sentence
+                left = room.heard_too(d, w)  # to the room speaker: no early line, and the later one waits for that speaker's
                 with _lock:
-                    first = k not in _acked and k not in _done
+                    first = not left and k not in _acked and k not in _done
                     if first:
                         _acked[k] = now
-                if first and not aloud.for_worn(d) and not room.heard_too(d, w):  # his answer comes from the room's speakers: nothing from the phone
+                if first and not aloud.for_worn(d):  # his answer comes from the room's speakers: nothing from the phone
                     _say(d, random.choice(DIGGING), "voice-ack")
                     _stats["acks"] += 1
             continue

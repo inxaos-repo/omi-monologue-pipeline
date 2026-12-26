@@ -169,12 +169,24 @@ def beside(device: str) -> str | None:
     return ds[0] if len(ds) == 1 else None
 
 
+def quiet_ear(speakers: list[str]) -> str | None:
+    """OMI_PHONE_QUIET = "Loft": the rooms where the phone leaves the short line to a room speaker that heard him too. -> that speaker, if it can say one right now
+    ("filler" is set there and music plays, aloud.own_line). In all other cases the phone says it, so a room always has one of the two. Unset = always the phone."""
+    from . import aloud, where
+    rooms = {where.key(r) for r in os.environ.get("OMI_PHONE_QUIET", "").split(",") if r.strip()}
+    return next((d for d in speakers if where.key(where.room_of(d)) in rooms and aloud.own_line(where.room_of(d))), None) if rooms else None
+
+
+def said_own(dev: str, since: float) -> bool:
+    return any(x["device"] == dev and x["at"] >= since for x in list(_aloud))
+
+
 def heard_too(device: str, wake: dict) -> bool:
     """The same before the phone's turn is open: did a private room speaker wake at the same moment? Its early "Hmm, let me see." went out here, beside the room's
     turn, and the phone heard no "Hey Bob" while it played (2026-12-25 21:10:02)."""
     from . import clock
     at = clock.ours(device, float(wake["wake_ms"]) / 1000) if wake.get("wake_ms") else float(wake.get("detected_at") or 0)
-    return any(abs(e["t"] - at) <= 3 for d, e in list(_ear.items()) if not is_test(d) and is_private(d))
+    return bool(quiet_ear([d for d, e in list(_ear.items()) if abs(e["t"] - at) <= 3 and not is_test(d) and is_private(d)]))
 
 
 def ear(dev: str) -> dict | None:
@@ -749,8 +761,8 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     Home Assistant gets for this turn, so it can't hold up the answer: that goes on being made and comes from the big speakers. In other rooms there is no such
     line: there the answer itself has to come back in this turn."""
     from . import aloud, mode, where
-    after = (aloud.usable(where.room_of(device)) or {}).get("filler")
-    if not after or float(after) <= 0 or is_test(device):
+    after = aloud.own_line(where.room_of(device))
+    if not after or is_test(device):
         return _run(device, text, conversation_id, be, wait)
     box, over, gate, t0 = {}, threading.Event(), threading.Lock(), time.time()
 
@@ -768,7 +780,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         if r["text"] and not r.get("late") and r["text"] != IN_TELEGRAM:  # a question back to him, or the music has stopped: not from the big speakers
             late(device, r["text"], asked=True)
     threading.Thread(target=work, daemon=True, name=f"turn-{device}").start()
-    if not over.wait(float(after)):
+    if not over.wait(after):
         t = _still_at_it(device, t0)
         with gate:
             if t and not over.is_set() and not doubtful(text) and mode.speech_allowed() and is_private(device):
@@ -776,7 +788,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
                 _said_fillers[0] += 1
                 line = (LOOKING if _asks(text) else DOING)[_said_fillers[0] % 2]
                 _aloud.append({"device": device, "text": line, "at": time.time()})
-                print(f"[omi-room] {device}: still at it after {float(after):g} s, says a short line", flush=True)
+                print(f"[omi-room] {device}: still at it after {after:g} s, says a short line", flush=True)
                 return {"text": line, "continue": False, "kind": "filler", "turn_id": t["id"], "late": False}
     over.wait()
     if "e" in box:

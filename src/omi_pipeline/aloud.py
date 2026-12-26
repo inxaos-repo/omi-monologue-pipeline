@@ -82,6 +82,11 @@ def usable(room: str | None) -> dict | None:
     return c if c and not guests.on() and mode.speech_allowed() and _playing(c["player"]) else None
 
 
+def own_line(room: str | None) -> float:
+    """After how many seconds the small speaker there says a short line of its own. 0 = it can't: not set, or no music plays, or guests."""
+    return max(0.0, float((usable(room) or {}).get("filler") or 0))
+
+
 def confirms(entity: str) -> bool:
     return any(c["player"] == entity and c.get("after_pause") for c in rooms().values())
 

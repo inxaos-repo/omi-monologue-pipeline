@@ -126,24 +126,78 @@ def acks(monkeypatch):
     monkeypatch.setattr(speak, "_queue", lambda i: (got.append((i["source"], i["text"])), real(i))[1]); return got
 
 
-@pytest.mark.parametrize("ears,wanted", [([PINE], 0), ([PINE, PE], 0), ([], 1)])
-def test_every_way_the_phone_has(f, monkeypatch, ears, wanted):
-    """Slow agent: the line after 0.1 s. Before, two speakers that woke let the phone talk."""
-    monkeypatch.setattr(aloud, "for_worn", lambda *a, **k: None); f.agent(delay=0.3); got = acks(monkeypatch); now = time.time()
-    for d in ears: room._ear[d] = {"t": now - 1.4, "end": None}
-    phone(f, Q, near=None); assert len([x for x in got if x[0] == "voice-ack"]) == wanted
+OFF, LOFT, BOTH, LIVING = None, "The Loft", "Loft, Living room", "living room"
 
 
-@pytest.mark.parametrize("ear,wanted", [(0.2, 0), (None, 1), (-60, 1)])
-def test_the_early_line(b, monkeypatch, ear, wanted):  # noqa: F811
-    """This one goes out before the phone's turn is open."""
-    monkeypatch.setenv("OMI_PRIVATE_DEVICES", f"{PHONE},{PINE}")
+def quiet(monkeypatch, v):
+    monkeypatch.delenv("OMI_PHONE_QUIET", raising=False) if v is None else monkeypatch.setenv("OMI_PHONE_QUIET", v)
+    monkeypatch.setenv("OMI_ACK_WAIT_S", "0.6")
+
+
+def beside(f, monkeypatch, v, dev=PINE, listens=False, delay=2.5):
+    """The phone was first and its agent is slow. -> the sources and lines the phone gets from then on"""
+    from omi_pipeline import ledger
+    quiet(monkeypatch, v); f.agent(delay=delay); got = acks(monkeypatch); now = time.time(); where.note(dev, "wake", t=now - 1.5); room._ear[dev] = {"t": now - 1.5, "end": None if listens else now}
+    ledger.admit("omi-wake", OMI, Q, key="p", ts=now, heard=now - 1.5, woke=now - 1.5)
+    f.th = threading.Thread(target=responder.handle, args=(OMI, {"question": Q, "chunk": None, "detected_at": now, "wake_ms": int((now - 1.5) * 1000), "context": "", "endpoint_reason": "eou", "_lkey": "p"}, None)); f.th.start()
+    time.sleep(0.15); return got
+
+
+def lines(got):
+    return [x[1] for x in got if x[0] == "voice-ack"]
+
+
+def test_quiet_and_the_room_speaker_says_it(f, monkeypatch):
+    got = beside(f, monkeypatch, LOFT); assert lines(got) == [] and say(f, Q, ago=1.5) in LINES; time.sleep(1.2); assert lines(got) == [] and until(lambda: f.said) and until(done) and f.said == [A]
+
+
+@pytest.mark.parametrize("v", [OFF, "", " , ", LIVING, "Kitchen"])
+def test_not_set_for_the_loft_the_phone_says_it(f, monkeypatch, v):
+    got = beside(f, monkeypatch, v); assert len(lines(got)) == 1
+
+
+@pytest.mark.parametrize("why", ["no filler", "paused", "off"])
+def test_quiet_but_that_speaker_cannot(f, monkeypatch, why):
+    """The Loft always has one of the two."""
+    if why == "no filler": setting(monkeypatch, None)
+    else: f.music = "paused" if why == "paused" else "off"; f.push()
+    got = beside(f, monkeypatch, LOFT); assert len(lines(got)) == 1
+
+
+def test_quiet_and_the_music_stops_before_its_line(f, monkeypatch):
+    got = beside(f, monkeypatch, LOFT); assert lines(got) == []; f.music = "paused"; f.push(); assert until(lambda: lines(got), 0.3) and len(lines(got)) == 1
+
+
+def test_quiet_and_that_speaker_never_says_it(f, monkeypatch):
+    """Its words never came, or were only noise: the phone does, 0.4 + 0.6 s after it was due (3 s in the house)."""
+    got = beside(f, monkeypatch, LOFT); time.sleep(0.5); assert lines(got) == [] and until(lambda: lines(got), 1.2) and len(lines(got)) == 1
+
+
+def test_quiet_while_it_still_listens(f, monkeypatch):
+    got = beside(f, monkeypatch, LOFT, listens=True); time.sleep(0.2); assert lines(got) == []; room._ear[PINE]["end"] = time.time(); assert say(f, Q, ago=1.5) in LINES; time.sleep(1.2); assert lines(got) == []
+
+
+def test_quiet_and_the_answer_is_quick(f, monkeypatch):
+    got = beside(f, monkeypatch, LOFT, delay=0.3); time.sleep(1.5); assert lines(got) == []
+
+
+def test_the_living_room_keeps_the_phones(f, monkeypatch):
+    got = beside(f, monkeypatch, BOTH, dev=PE); assert len(lines(got)) == 1
+
+
+@pytest.mark.parametrize("v,ear,when,filler,wanted", [(OFF, PINE, 0.2, 0.4, 1), (LOFT, PINE, 0.2, 0.4, 0), (LOFT, PINE, 0.2, None, 1), (LOFT, PE, 0.2, 0.4, 1), (BOTH, PE, 0.2, 0.4, 1), (LOFT, PINE, -60, 0.4, 1), (LOFT, None, 0, 0.4, 1)])
+def test_the_early_line(b, monkeypatch, v, ear, when, filler, wanted):  # noqa: F811
+    """This one goes out before the phone's turn is open. Left to the room speaker it must not count as said: the later one is still to come."""
+    quiet(monkeypatch, v); monkeypatch.setenv("OMI_PRIVATE_DEVICES", f"{PHONE},{PINE},{PE}")
+    monkeypatch.setattr(room, "speakers", lambda: {PINE: {"name": "Loft", "satellite": "assist_satellite.p"}, PE: {"name": "Living room", "satellite": "assist_satellite.l"}})
+    monkeypatch.setattr(aloud, "usable", lambda r: {"filler": filler} if r and where.key(r) == "loft" else None)
     monkeypatch.setattr(aloud, "for_worn", lambda *a, **k: None); room._ear.clear(); got = acks(monkeypatch); b.wakes()
-    if ear is not None: room._ear[PINE] = {"t": b.wake + ear, "end": None}
-    monkeypatch.setattr(responder, "ready", lambda *a: False); b.says(Q); assert [x[0] for x in got] == ["voice-ack"] * wanted
+    if ear: room._ear[ear] = {"t": b.wake + when, "end": None}
+    monkeypatch.setattr(responder, "ready", lambda *a: False); responder._acked.clear(); b.says(Q); assert len(lines(got)) == wanted and len(responder._acked) == wanted
 
 
 def test_the_phone_was_first_and_the_room_says_the_line(f, monkeypatch):
+    quiet(monkeypatch, LOFT)
     """The phone has the turn, the small speaker heard him too: one line there, one answer from the receiver, nothing from the phone."""
     f.agent(delay=1.3); got = acks(monkeypatch); now = time.time(); where.note(PINE, "wake", t=now - 1.5); room._ear[PINE] = {"t": now - 1.5, "end": now}
     th = threading.Thread(target=responder.handle, args=(OMI, {"question": Q, "chunk": None, "detected_at": now, "wake_ms": int((now - 1.5) * 1000), "context": "", "endpoint_reason": "eou", "_lkey": "p"}, None))

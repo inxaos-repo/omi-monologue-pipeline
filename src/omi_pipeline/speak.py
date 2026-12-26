@@ -328,10 +328,12 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
         turns.end(device, "completed-elsewhere")
         return item
     big = None if source in aloud.NOT_ANSWERS else aloud.for_worn(device, text)
-    if source == "voice-ack" and not big and (dev := room.beside(device)):
-        if room.still_hears(dev):  # nobody else says a short line, so the phone does; but not into the microphone that is still open
-            item["outcome"] = "waits: the room speaker still listens"
-            threading.Thread(target=_when_it_stopped, args=(item, dev, room.ear(dev), (turns.open_turn(device) or {}).get("turn_id")), daemon=True, name="ack-waits").start()
+    if source == "voice-ack" and not big:
+        quiet = room.quiet_ear(room.near(device))  # that one says a short line itself; the phone only if it doesn't
+        dev = quiet or room.beside(device)
+        if dev and (quiet or room.still_hears(dev)):  # not into a microphone that is still open
+            item["outcome"] = "waits: the room speaker" + (" says one itself" if quiet else " still listens")
+            threading.Thread(target=_when_it_stopped, args=(item, dev, room.ear(dev), (turns.open_turn(device) or {}).get("turn_id"), bool(quiet)), daemon=True, name="ack-waits").start()
             return item
     asked = not big and source not in aloud.NOT_ANSWERS and turns.open_turn(device) is not None
     if asked and room.beside(device):  # one of two speakers: which one shows when this one's turn ends
@@ -359,13 +361,22 @@ def enqueue(device: str, text: str, voice: str | None = None, source: str = "api
     return item
 
 
-def _when_it_stopped(item: dict, dev: str, ear: dict | None, turn: str | None) -> None:
+def _when_it_stopped(item: dict, dev: str, ear: dict | None, turn: str | None, quiet: bool = False) -> None:
     """The phone's "On it." beside a room speaker that still listens: said once that one has heard him out, so it is never part of his sentence and doesn't keep the
-    microphone open. Not said if there is an answer by then, he has said "Hey Bob" there again, or his request is no longer the phone's."""
-    from . import env, mode, room, turns
+    microphone open. Not said if there is an answer by then, he has said "Hey Bob" there again, or his request is no longer the phone's.
+    quiet = the room speaker says a short line itself (OMI_PHONE_QUIET): then the phone doesn't, unless none has come 3 s after it was due."""
+    from . import aloud, env, mode, room, turns, where
     device, since = item["device"], item["queued_at"]
     end = time.monotonic() + env.num("OMI_ACK_WAIT_S", "3")  # Home Assistant's word can be lost: silence would be worse
     while room.ear(dev) is ear and room.still_hears(dev) and time.monotonic() < end:
+        time.sleep(0.05)
+    due = time.monotonic() + aloud.own_line(where.room_of(dev)) + env.num("OMI_ACK_WAIT_S", "3")
+    while quiet and room.ear(dev) is ear and time.monotonic() < due and not spoken_since(device, since):
+        if room.said_own(dev, ear["t"]):
+            item["outcome"] = "not said: the room speaker did"
+            return
+        if not aloud.own_line(where.room_of(dev)):
+            break  # the music has stopped: that one can't say it any more
         time.sleep(0.05)
     now = turns.open_turn(device)
     if (room.ear(dev) is not ear or not now or now.get("turn_id") != turn or spoken_since(device, since) or room.taken_over(device) or not mode.speech_allowed()):
