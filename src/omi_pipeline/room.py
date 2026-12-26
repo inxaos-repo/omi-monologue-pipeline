@@ -88,6 +88,24 @@ def player(device: str | None) -> str | None:
     return _conf(device).get("player")
 
 
+def around(device: str | None) -> bool:
+    return bool(_conf(device).get("near"))
+
+
+def _near(dev: str, new: str, old: str, eid: str, data: dict) -> None:
+    """The music on the speakers around this one: near.py."""
+    from . import duck, ledger, near
+    if not duck.enabled():
+        return
+    if new == "listening" and old != new:
+        if ledger.claim(f"near:{eid}:{(data['new_state'].get('context') or {}).get('id') or int(time.time())}", time.time()):  # in a rollout both pods see this event
+            near.listening(dev)
+    elif new in ("listening", "processing", "responding"):
+        near.busy(dev)
+    else:
+        near.idle(dev)
+
+
 def ends_dip(device: str | None) -> bool:
     """This speaker's own state says when Bob has finished talking. The turn is over earlier: when Home Assistant has the text."""
     return bool(_conf(device).get("satellite") and player(device)) and not is_test(device)
@@ -415,6 +433,8 @@ def on_satellite(data: dict) -> None:
             _cv.notify_all()
     if dev and new != "listening":
         _speaking.pop(dev, None)
+    if dev and around(dev):
+        _near(dev, new, old, eid, data)
     if not dev or not player(dev):
         return
     from . import aloud, duck, ledger
