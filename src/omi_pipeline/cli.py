@@ -323,6 +323,8 @@ def transcribe_chunk(audio: Path, args) -> dict:
           f"chars={len(raw or '')}", file=sys.stderr)
     if not early:
         _kick(archive, is_turn or meta.get("eou"))
+    from . import thinkaloud  # collect-only trial, off by default; hands the piece over and never waits
+    thinkaloud.offer(meta, audio.stem)
     return {"status": "transcribed"}
 
 
@@ -457,6 +459,8 @@ def serve(folder: Path, args) -> None:
     from . import halisten  # HA action log listener; OMI_HA_LISTEN=0 disables
     from . import duck  # music a restart left low
     threading.Thread(target=duck.recover, daemon=True, name="duck-recover").start()
+    from . import thinkaloud  # collect-only trial in its own process; no-op unless OMI_THINK_ALOUD=1
+    thinkaloud.start(Path(args.archive_dir).expanduser())
     try:
         halisten.start()
     except Exception as e:  # never block ingest on HA

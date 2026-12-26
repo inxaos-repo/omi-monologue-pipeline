@@ -110,3 +110,14 @@ Besides `frames` (ring event-log hex), a batch may carry `live_hr: [{"t": <unix 
 (at most 600; bpm 25-240; anything else is dropped). The phone bridge's **Take reading now** sends
 these from the ring's live HR stream. They land in the jsonl file and in `heart_rate` with
 `ts_estimated = false`, so they show up as `latest_hr_bpm` / `latest_hr_at` in `/v1/oura/summary`.
+
+## Thinking aloud: collect-only trial (`thinkaloud.py`)
+
+Three days of measuring which speech without a wake word is meant for Bob or about their work, and whether it is understood. It never acts, answers, speaks or sends; it writes down what it would have done.
+
+- On: `OMI_THINK_ALOUD=1` (default off). It runs in its own process and starts counting at the first start; a restart doesn't make it longer. Off for good: remove the setting. Off at once: `off` below.
+- Every piece that isn't music, Bob's voice, a wake turn, another assistant or known junk goes to Claude once (`OMI_THINK_ALOUD_MODEL`), with Damon's latest chat messages, the latest voice requests and the name of the open board. No cost cap; the cost per day is in the report.
+- Speech for someone else, TV and work calls: counted, no text. Guest mode, silent mode and "not now": nothing at all.
+- Private: `/data/think-aloud` (700/600), not on the review page. Deleted 7 days after the trial, also when the setting has been removed.
+
+In the pod: `python -m omi_pipeline.thinkaloud status | report [--day 2026-12-26] [--text] | off [2h] | on | mark <id> right|wrong | missed "2026-12-26 10:05"`. `report` only reads; `--text` shows his words.

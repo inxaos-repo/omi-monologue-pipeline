@@ -399,6 +399,8 @@ def telegram(text: str, ts: float | None = None, chunks: list[dict] | None = Non
     """Match a Telegram message against recent Omi speech. Tags matching chunks and cancels voice turns
     built from them. Returns {dictation, score, chunks, cancelled}."""
     ts = ts or time.time()
+    from . import thinkaloud
+    thinkaloud.offer_telegram(text, ts)
     win = _f("OMI_DICTATION_WINDOW_S", "60")
     cs = [c for c in (chunks or []) if c.get("text") and not c.get("bob_playback") and not c.get("music")
           and c["end"] >= ts - win and c["start"] <= ts + 5]
