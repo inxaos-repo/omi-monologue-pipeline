@@ -19,7 +19,14 @@ def doors() -> set[str]:
     return {x.strip().lower() for x in os.environ.get("OMI_GARAGE_DOORS", "").split(",") if x.strip().startswith("cover.")}
 
 
-def allowed(domain: str, service: str, entities: list[str], data: dict, agent: str, device: str | None) -> bool:
+NOT_HIS = ("The garage door wasn't moved: these words were heard after a question of yours, without \"Hey Bob\", and the voice wasn't recognised. Tell him to say "
+           "\"Hey Bob, open the garage\" (or close), or let him confirm it in Telegram. ")
+
+
+def allowed(domain: str, service: str, entities: list[str], data: dict, agent: str, device: str | None, unsure: bool = False) -> bool:
+    """`unsure`: nobody knows whether he said it (goon.unsure). A "yes" from the television must not open the house; stopping the door is always fine."""
+    if unsure and agent != "main" and service != "stop_cover":
+        return False
     from . import guests, room
     return (domain == "cover" and service in SERVICES and len(entities) == 1 and entities[0] in doors() and not data
             and not guests.on() and (agent == "main" or bool(device) and room.is_private(device)))

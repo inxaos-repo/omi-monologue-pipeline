@@ -59,13 +59,13 @@ def rest(first: str, whole: str, was_half: bool) -> str | None:
     return tail if was_half or _GOES_ON.match(tail) else None
 
 
-def ask(device: str, q: str) -> str:
-    """A question goes to the agent. -> its tag"""
+def ask(device: str, q: str, unsure: bool = False) -> str:
+    """A question goes to the agent. -> its tag. `unsure`: heard in an open window, voice not recognised."""
     tag = uuid.uuid4().hex[:8]
     with _lock:
         for t in [t for t, x in _asked.items() if time.time() - x["at"] > 600]:
             _asked.pop(t)
-        _asked[tag] = {"device": device, "tag": tag, "q": q, "at": time.time(), "lines": []}
+        _asked[tag] = {"device": device, "tag": tag, "q": q, "at": time.time(), "lines": [], "unsure": unsure}
     return tag
 
 
@@ -87,6 +87,18 @@ def nothing(device: str) -> None:
         duck.on_turn_end(dev)
 
 
+def unsure(device: str | None) -> bool:
+    """What the agent does now comes from words in an open window, without "Hey Bob" and in a voice that wasn't recognised. By the tag; a call without one
+    counts as unsure if the newest question there is, or one of the last minute that has no answer yet."""
+    from . import room
+    dev, tag = room.split(device)
+    with _lock:
+        if tag in _asked:
+            return bool(_asked[tag].get("unsure"))
+        mine = [x for x in _asked.values() if x["device"] == dev and time.time() - x["at"] < 300]
+        return bool(mine) and (bool(mine[-1].get("unsure")) or any(x.get("unsure") and not x["lines"] and not x.get("nothing") and time.time() - x["at"] < 60 for x in mine))
+
+
 def over(tag: str | None) -> bool:
     """Found to be nothing, or he has asked something newer there."""
     with _lock:
@@ -104,7 +116,7 @@ def went_on(tag: str, q: str, did: str = "", busy: bool = False) -> tuple[str, s
     from . import speak
     with _lock:
         old = _asked[tag]
-        new = ask(old["device"], q)
+        new = ask(old["device"], q, bool(old.get("unsure")))
         old["next"] = new
         for x in _asked.values():  # a third part: what the first was to say belongs to the second now
             if x.get("next") == tag and not x.get("released"):

@@ -7,7 +7,7 @@ from test_one_voice import AHEAD, ASKS, PHONE, asked, looks, opens, piece, sat, 
 from test_one_voice import b, env  # noqa: F401
 from test_room import post, srv  # noqa: F401
 
-from omi_pipeline import goon, responder, turns
+from omi_pipeline import followup, goon, responder, turns
 
 STARTS = [0.3, 1.1, 1.9, 2.7, 3.6, 4.8, 6.0, 7.2]
 
@@ -112,3 +112,55 @@ def test_on_it_waits_until_the_agent_knows(v, monkeypatch, nothing):
 @pytest.mark.parametrize("text", ["(nothing)", "(Nothing).", "It is on the board."])
 def test_over_the_real_route(env, srv, text):  # noqa: F811
     code, r = post(f"{srv.url if hasattr(srv, 'url') else srv}/v1/speak?device={PHONE}-t{goon.ask(PHONE, 'x')}", {"text": text}); assert code in (200, 202) and (r["id"] is None) is ("othing" in text)
+
+
+# --- nobody knows whose voice it is (review of #185)
+@pytest.mark.parametrize("text", ["Yes.", "Yes, please.", "We'll be right back."])
+def test_the_agent_is_told_that_the_voice_was_not_recognised(v, monkeypatch, text):
+    monkeypatch.setattr(goon, "over", lambda t: True); hears(v, monkeypatch, 2.0, text); p = v.agent.asked[0]["prompt"]; assert "voice wasn't recognised" in p and "garage door" in p and goon.unsure(PHONE)
+
+
+def test_his_recognised_voice_and_hey_bob_are_sure(v, monkeypatch):
+    hears(v, monkeypatch, 2.0, "Yes, please.", speaker="damon"); assert "voice wasn't recognised" not in v.agent.asked[0]["prompt"] and not goon.unsure(PHONE)
+
+
+def test_hey_bob_in_the_window_is_sure(v, monkeypatch):
+    hears(v, monkeypatch, 2.0, "Hey Bob, open the garage door."); assert v.agent.asked and "voice wasn't recognised" not in v.agent.asked[-1]["prompt"] and not goon.unsure(PHONE)
+
+
+@pytest.mark.parametrize("text,warns", [("Yes.", "For the garage door, or anything that needs his OK, ask him in Telegram"), ("We'll be right back after this.", "may be the television or someone else")])
+def test_an_answer_to_a_question_of_main_bob(v, monkeypatch, text, warns):
+    """omi__ask: it was stored as Damon's answer, without a word about it."""
+    from omi_pipeline import outreach
+    got = []; monkeypatch.setattr(outreach, "owns", lambda t: True); monkeypatch.setattr(outreach, "answer", lambda t, said, d, s: got.append(said) or {}); hears(v, monkeypatch, 2.0, text)
+    assert len(got) == 1 and got[0].startswith(text) and warns in got[0] and asked(v) == []
+    got.clear()
+
+
+def test_his_own_answer_to_main_bob_has_no_warning(v, monkeypatch):
+    from omi_pipeline import outreach
+    got = []; monkeypatch.setattr(outreach, "owns", lambda t: True); monkeypatch.setattr(outreach, "answer", lambda t, said, d, s: got.append(said) or {}); hears(v, monkeypatch, 2.0, "Yes, do it.", speaker="damon"); assert got == ["Yes, do it."]
+
+
+def played(unsure, text="Which one do you mean?", dev=PHONE):
+    followup.close(dev, "test"); followup.note_reply(dev, "t", text, "voice"); return followup.on_played({"device": dev, "turn_id": "t", "followup_unsure": unsure, "t": {"playback_end": time.time() * 1000}})
+
+
+@pytest.mark.parametrize("unsure,opened", [(0, True), (1, True), (2, False), (3, False)])
+def test_two_windows_in_a_row_at_most(v, monkeypatch, unsure, opened):
+    sent = []; monkeypatch.setattr(responder.voiceguard, "telegram_send", lambda m: sent.append(m) or True); assert bool(played(unsure)) is opened; time.sleep(0.1)
+    assert len(sent) == (not opened) and all("Which one do you mean?" in m and "Hey Bob" in m for m in sent)
+
+
+def test_no_question_nothing_in_telegram(v, monkeypatch):
+    monkeypatch.setenv("OMI_FOLLOWUP_OPEN", "always"); sent = []; monkeypatch.setattr(responder.voiceguard, "telegram_send", lambda m: sent.append(m) or True); assert played(2, "It is on the board.") is None; time.sleep(0.1); assert sent == []
+
+
+@pytest.mark.parametrize("k,n", [({}, 1), ({"speaker": "damon"}, 0)])
+def test_the_turn_counts_on(v, monkeypatch, k, n):
+    """Through the real turn: an unknown voice counts, his own starts again."""
+    seen = []; o = turns.start; monkeypatch.setattr(turns, "start", lambda *a, **kw: seen.append(o(*a, **kw)) or seen[-1]); hears(v, monkeypatch, 2.0, "Yes, please.", **k); assert seen[-1]["followup_unsure"] == n
+
+
+def test_hey_bob_starts_again(v, monkeypatch):
+    seen = []; o = turns.start; monkeypatch.setattr(turns, "start", lambda *a, **kw: seen.append(o(*a, **kw)) or seen[-1]); hears(v, monkeypatch, 2.0, "Hey Bob, what time does the concert start?"); assert not seen[-1].get("followup_unsure")

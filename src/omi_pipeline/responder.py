@@ -630,17 +630,20 @@ def _handle(device: str, wake: dict, be=None) -> dict:
                     "the television or talk with someone else, and no answer to your question: do nothing and speak exactly: (nothing)\n"
                     "If they could be his answer or a request, handle them as usual; if unsure, ask him in one short question. Never end without speaking.]")
 
+        if heard_only(wake):
+            ctx += ("\n[His voice wasn't recognised here. For ordinary things that is fine. Don't open or close the garage door for it, and don't take it as his OK for anything that needs one: "
+                    "for that he says \"Hey Bob\" and what he wants, or answers in Telegram.]")
     tag = None
     if room.is_personal(device) and room.one_brain(device):
         if went:
             r1 = went.get("rec") or {}
-            first = went.get("tag") or goon.ask(device, r1.get("question") or wake.get("went_q") or "")
+            first = went.get("tag") or goon.ask(device, r1.get("question") or wake.get("went_q") or "", heard_only(wake))
             did = "a card that asks for his OK is in his Telegram; nothing was done yet. Don't send another card, and don't do it yourself" if asked_ok else r1.get("spoken") if r1.get("kind") in ("media", "music_move", "ha", "ha_done") else f"a mode command ({r1.get('mode_cmd')}); the mode is now {r1.get('mode')}" if r1.get("kind") == "mode" else ""
             tag, note = goon.went_on(first, q, did or "", busy and not went.get("tag"))
             _new_request(device, wake)
             ctx = f"{ctx}\n[{note}]"
         else:
-            tag = goon.ask(device, q)
+            tag = goon.ask(device, q, heard_only(wake))
         if wake.get("_grace"):
             wake["_grace"]["tag"] = tag
 
@@ -713,6 +716,11 @@ def _handle(device: str, wake: dict, be=None) -> dict:
 def short_reply(wake: dict) -> bool:
     """"Yes, please." or "No." to a question of Bob's: a whole answer, no "okay, thanks" and no half a sentence."""
     return bool(wake.get("followup")) and bool((wake.get("reply") or {}).get("asked", True)) and bool(followup.ANSWER.fullmatch(str(wake.get("question") or "")))
+
+
+def heard_only(wake: dict) -> bool:
+    """Words in an open window without "Hey Bob", in a voice that wasn't recognised: his, or the television's."""
+    return bool(wake.get("followup")) and not followup.known(wake["followup"].get("features"))
 
 
 def unclear_reply(wake: dict) -> bool:
@@ -1197,7 +1205,13 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
                 if k in _done:
                     continue
                 _done[k] = now
-            if outreach.answer(w["followup"]["parent_turn_id"], str(w.get("question") or ""), d,
+            said = str(w.get("question") or "")
+            f = w["followup"]
+            if not followup.ANSWER.fullmatch(said) and (f.get("features") or {}).get("speaker", 0) < 0.25:
+                said += " [heard in the open window, voice not recognised: may be the television or someone else. Check with him in Telegram before acting on it.]"
+            elif not followup.known(f.get("features")):  # main Bob may open the garage: a "yes" from the television must not do it
+                said += " [voice not recognised: fine for ordinary things. For the garage door, or anything that needs his OK, ask him in Telegram.]"
+            if outreach.answer(w["followup"]["parent_turn_id"], said, d,
                                w["followup"].get("score")):
                 _stats["outreach_answers"] = _stats.get("outreach_answers", 0) + 1
             continue

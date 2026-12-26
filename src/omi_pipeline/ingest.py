@@ -610,6 +610,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                     return self._reply(400, {"error": "domain and service required"})
                 from . import room
                 agent = j.get("agent")
+                from . import goon
+                unsure = agent != "main" and goon.unsure(j.get("device") or (_turns.open_turn(None) or {}).get("device"))
                 if agent != "main" and (j.get("device") or room.recent()):  # drop the turn tag; unnamed -> room turn?
                     j["device"] = room.split(j.get("device"))[0] or (
                         None if _turns.open_turn(None) else room.recent())
@@ -622,7 +624,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                                entities=[ents] if isinstance(ents, str) else list(ents), path="agent", agent=agent,
                                device=j.get("device") or (ot or {}).get("device"), turn_id=tid,
                                transcript=j.get("transcript") or (ot or {}).get("transcript"),
-                               session_key=j.get("session_key"))
+                               session_key=j.get("session_key"), unsure=unsure)
                 return self._reply(200, r)
             if u.path == "/v1/voice/hearing":
                 return self._hearing(self.rfile.read(n) if 0 < n <= 4096 else b"")

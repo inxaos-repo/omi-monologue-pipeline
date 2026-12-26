@@ -74,6 +74,10 @@ def on_played(tr: dict) -> dict | None:
         why = "gated-reply"
     elif os.environ.get("OMI_FOLLOWUP_OPEN", "always") == "question" and not text.rstrip().endswith("?"):
         why = "not-a-question"
+    elif int(tr.get("followup_unsure") or 0) >= _f("OMI_FOLLOWUP_UNSURE_MAX", "2"):
+        why = "nobody-recognised"  # the television can keep a conversation going: the next words need a "Hey Bob"
+        if text.rstrip().endswith("?"):
+            threading.Thread(target=_in_telegram, args=(text,), daemon=True, name="followup-telegram").start()
     elif other := _busy():
         why = f"{other}-has-the-word"  # it would hear Bob there, or what he says to that one
     if why:
@@ -82,7 +86,7 @@ def on_played(tr: dict) -> dict | None:
         return None
     w = {"device": dev, "state": "open", "parent_turn_id": tr.get("turn_id"),
          "conversation_id": tr.get("conversation_id") or tr.get("turn_id"),
-         "depth": int(tr.get("followup_depth") or 0), "playback_end": end,
+         "depth": int(tr.get("followup_depth") or 0), "unsure": int(tr.get("followup_unsure") or 0), "playback_end": end,
          "until": end + _f("OMI_FOLLOWUP_WINDOW_S", "8"), "reply_text": text[:500],
          "reply_question": text.rstrip().endswith("?"), "opened_at": time.time()}
     with _lock:
@@ -91,6 +95,11 @@ def on_played(tr: dict) -> dict | None:
     ledger.log("open", "followup-window", turn_id=w["parent_turn_id"], conversation_id=w["conversation_id"],
                device=dev, until=round(w["until"], 3), window_s=_f("OMI_FOLLOWUP_WINDOW_S", "8"))
     return public(w)
+
+
+def _in_telegram(text: str) -> None:
+    from . import voiceguard
+    voiceguard.telegram_send(f"🎙️ Bob asked: {text}\nI've stopped listening: I couldn't tell whether the last answers were yours. Answer here, or say \"Hey Bob\".")
 
 
 def public(w: dict | None) -> dict:
@@ -292,7 +301,7 @@ def find(device: str, cs: list[dict], wake: dict | None) -> dict | None:
     return {"chunk": c0["name"], "detected_at": float(c0["start"]), "question": q, "chunks": names,
             "question_end": float(after[min(first + len(parts) - 1, len(after) - 1)]["end"]),
             "unfinished": recent.unfinished(q), "question_complete": False,
-            "context": w["reply_text"], "followup": {**base, "score": round(sc, 3), "features": feats}, "_key": key}
+            "context": w["reply_text"], "followup": {**base, "unsure": 0 if known(feats) else w["unsure"] + 1, "score": round(sc, 3), "features": feats}, "_key": key}
 
 
 def said_wake(device: str, cs: list[dict]) -> bool:
@@ -325,8 +334,13 @@ def reply(device: str, cs: list[dict], w: dict) -> dict | None:
     sc, feats = score(q, delta, first.get("speaker"), win["reply_question"])
     return {**w, "question": q, "context": win["reply_text"],
             "reply": {"ok": bool(o.get("his")) or sc >= _f("OMI_FOLLOWUP_THRESHOLD", "0.5"), "asked": win["reply_question"], "end": bool(END_RE.match(q))},
-            "followup": {"parent_turn_id": win["parent_turn_id"], "conversation_id": win["conversation_id"], "depth": win["depth"] + 1,
+            "followup": {"parent_turn_id": win["parent_turn_id"], "conversation_id": win["conversation_id"], "depth": win["depth"] + 1, "unsure": 0 if known(feats) else win["unsure"] + 1,
                          "start_delta_s": round(delta, 2), "playback_end": win["playback_end"], "score": round(sc, 3), "features": feats}}
+
+
+def known(features: dict | None) -> bool:
+    """The voice was recognised as his. Mostly it isn't: who speaks is only known later."""
+    return float((features or {}).get("speaker") or 0) >= 0.25
 
 
 def not_for_bob(device: str, w: dict) -> None:
