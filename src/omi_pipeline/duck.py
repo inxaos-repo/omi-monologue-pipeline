@@ -293,6 +293,9 @@ def his(entity: str, v: float | None) -> float | None:
 
 def leftover(entity: str, v: float) -> bool:
     """Never remembered as his. A Music Assistant player shows the level of its receiver."""
+    from . import near
+    if near.low(entity):
+        return True
     e = volume_of(entity)
     with _lock:
         if e in _dips or e in _owed or _on_its_way(e, v):
@@ -384,6 +387,9 @@ def corrected(state: dict) -> dict:
 
 def on_volume_call(entities: list[str], service: str, data: dict, before: bool, device: str | None = None) -> None:
     """haact.call tells about every media_player call by Bob, before and after it ran."""
+    from . import near
+    if near.mine():  # a step of the dip around a speaker: no command, and no reason to end another dip
+        return
     if before:
         _own.sent = time.time()
         if service in OWNS_VOLUME and not getattr(_own, "on", False):
@@ -598,7 +604,8 @@ def _duck(device: str, wake_ms, player: str | None = None) -> None:
         if _join(device, None, asked):  # still ducked from a previous turn: keep its original
             return
         p = _playing(player)
-        if not p:
+        from . import near
+        if not p or near.low(p["entity_id"]):  # down already, with the other speakers around that one
             return
         entity = p["entity_id"]
         if (_fades.get(entity) or {}).get("up"):
@@ -1088,6 +1095,8 @@ def _look(d: dict, k: dict | None, device: str | None, n: int, again: bool) -> N
 
 def release_for_volume(device: str | None = None) -> None:
     """A volume, source or room command is about to run: put the real level back now (sync), and never again after it."""
+    from . import near
+    near.release()
     with _lock:
         entities = [e for e, d in _dips.items() if not any(h.startswith(VOICE) for h in d["holders"])]  # else the level is Bob's voice right now
     for e in entities:

@@ -472,6 +472,8 @@ def serve(folder: Path, args) -> None:
     from . import halisten  # HA action log listener; OMI_HA_LISTEN=0 disables
     from . import duck  # music a restart left low
     threading.Thread(target=duck.recover, daemon=True, name="duck-recover").start()
+    from . import near
+    threading.Thread(target=near.recover, daemon=True, name="near-recover").start()
     from . import thinkaloud  # collect-only trial in its own process; no-op unless OMI_THINK_ALOUD=1
     thinkaloud.start(Path(args.archive_dir).expanduser())
     from . import goon  # an answer held back when the last process ended
