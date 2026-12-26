@@ -28,7 +28,7 @@ import urllib.error
 from collections import OrderedDict
 from pathlib import Path
 
-from . import hagate, hawire
+from . import env, hagate, hawire
 
 _lock = threading.Lock()
 _bob_ctx: "OrderedDict[str, dict]" = OrderedDict()   # context_id -> meta (also feeds halisten dedupe)
@@ -356,14 +356,14 @@ _BLOCKING = {("music_assistant", "play_announcement"), ("music_assistant", "play
 
 def _patience(domain: str, service: str, data: dict | None = None) -> float:
     if (domain, service) == ("music_assistant", "play_announcement"):  # answers when it has been said; the clip itself is ready by then
-        return float(os.environ.get("OMI_HASS_SLOW_S", "42")) + len(str((data or {}).get("message") or "")) / 9
+        return env.num("OMI_HASS_SLOW_S", "42") + len(str((data or {}).get("message") or "")) / 9
     if (domain, service) in _BLOCKING or domain in ("tts", "script"):
-        return float(os.environ.get("OMI_HASS_SLOW_S", "42"))  # the tool itself waits 50 s, the gateway 60 s
-    return float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+        return env.num("OMI_HASS_SLOW_S", "42")  # the tool itself waits 50 s, the gateway 60 s
+    return env.num("OMI_HASS_TIMEOUT_S", "5")
 
 
 def _ws_call(domain: str, service: str, data: dict, target: dict | None) -> dict:
-    t = float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+    t = env.num("OMI_HASS_TIMEOUT_S", "5")
     wait = _patience(domain, service, data)
     msg = {"type": "call_service", "domain": domain, "service": service, "service_data": data or {}}
     if target:
@@ -392,7 +392,7 @@ def _rest_call(domain: str, service: str, data: dict, target: dict | None) -> di
     if isinstance(t.get("entity_id"), list) and len(t["entity_id"]) == 1:
         t["entity_id"] = t["entity_id"][0]
     wait = _patience(domain, service, data)
-    slow = {"timeout": wait} if wait > float(os.environ.get("OMI_HASS_TIMEOUT_S", "5")) else {}
+    slow = {"timeout": wait} if wait > env.num("OMI_HASS_TIMEOUT_S", "5") else {}
     try:
         out = media._ha("POST", f"/api/services/{domain}/{service}", {**data, **t}, **slow) or []
     except urllib.error.URLError:  # HA's own no (HTTPError), or it was never reached
@@ -506,7 +506,7 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         held = clips.arrive(ents, service)
         number = clips.number(ents)
         if held:
-            how = clips.wait(held, None if path == "fast" else float(os.environ.get("OMI_CLIP_TOOL_WAIT_S", "7")))  # a tool gives up after 10 s
+            how = clips.wait(held, None if path == "fast" else env.num("OMI_CLIP_TOOL_WAIT_S", "7"))  # a tool gives up after 10 s
             if how == "waiting":
                 def later():
                     try:
@@ -568,7 +568,7 @@ _meta_cache: dict = {"t": 0.0, "meta": {}}
 
 def _fetch_meta() -> dict:
     """Entity registry aliases + area name per entity (entity area, else its device's area)."""
-    t = float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+    t = env.num("OMI_HASS_TIMEOUT_S", "5")
     with hawire.HAWS(timeout=t) as ws:
         ents = ws.command({"type": "config/entity_registry/list"}, timeout=t) or []
         devs = {d["id"]: d for d in (ws.command({"type": "config/device_registry/list"}, timeout=t) or [])}

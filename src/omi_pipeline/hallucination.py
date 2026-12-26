@@ -11,6 +11,8 @@ import os
 import re
 import sys
 
+from . import guests
+
 PHRASES = {
     "thank you", "thank you very much", "thank you so much", "thanks", "thanks for watching",
     "thank you for watching", "thanks for watching and see you next time", "thank you for listening",
@@ -96,7 +98,7 @@ def filter_segments(segs, log=None) -> str:
         if why:
             dropped += 1
             if text:
-                log(f"dropped segment ({why}): {text!r}")
+                log(f"dropped segment ({why}): {guests.words(text)}")
         else:
             kept.append(text)
     if dropped:

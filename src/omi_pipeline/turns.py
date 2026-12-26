@@ -35,6 +35,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import env
+
 STAGES = ("wake_phone", "speech_end_est", "chunk_sent", "chunk_recv", "asr_start", "asr_end", "endpoint",
           "dispatch", "agent_return", "action_done", "ack_queued", "speak_queued", "tts_first_byte",
           "playback_start", "playback_end")
@@ -168,7 +170,7 @@ def start(device: str, wake: dict, t0: float) -> dict:
         eous = [c for c in mine if c.get("eou") and c.get("chunk_sent")]
         tr = {"turn_id": uuid.uuid4().hex[:16], "device": device, "chunk": wake.get("chunk"),
               "transcript": wake.get("question"), "chunks": len(mine), "errors": [], "_t": {"endpoint": t0},
-              "timers": {k.removeprefix("OMI_").lower(): float(os.environ.get(k, d)) for k, d in TIMER_ENV}}
+              "timers": {k.removeprefix("OMI_").lower(): env.num(k, d) for k, d in TIMER_ENV}}
         for k in ("chunk_sent", "chunk_recv", "asr_start", "asr_end"):
             if k in last:
                 tr["_t"][k] = last[k]
@@ -337,7 +339,7 @@ def flush(now: float | None = None) -> None:
 def prune(now: float | None = None) -> list[str]:
     """Delete turns-*.jsonl older than OMI_TELEMETRY_RETENTION_DAYS (30)."""
     now = time.time() if now is None else now
-    keep = float(os.environ.get("OMI_TELEMETRY_RETENTION_DAYS", "30")) * 86400
+    keep = env.num("OMI_TELEMETRY_RETENTION_DAYS", "30") * 86400
     out = []
     if keep <= 0 or not _dir().is_dir():
         return out

@@ -21,6 +21,8 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from . import env
+
 PREFERRED = "media_player.spotify_damon"
 
 _FILLER = (r"(?:please|ok(?:ay)?|hey|yo|bob|can you|could you|would you|will you|just|now|and|go ahead and"
@@ -205,7 +207,7 @@ def _ha(method: str, path: str, body: dict | None = None, timeout: float | None 
     req = urllib.request.Request(url, json.dumps(body).encode() if body is not None else None,
                                  {"Authorization": f"Bearer {os.environ['OMI_HASS_TOKEN']}",
                                   "Content-Type": "application/json"}, method=method)
-    with urllib.request.urlopen(req, timeout=timeout or float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))) as r:
+    with urllib.request.urlopen(req, timeout=timeout or env.num("OMI_HASS_TIMEOUT_S", "5")) as r:
         raw = r.read()
     return json.loads(raw) if raw else None
 
@@ -675,7 +677,7 @@ def _settled(entity: str) -> bool:
     from . import aloud, haact
     if not aloud.confirms(entity):
         return True
-    end = time.monotonic() + float(os.environ.get("OMI_PAUSED_WAIT_S", "2"))
+    end = time.monotonic() + env.num("OMI_PAUSED_WAIT_S", "2")
     while True:
         if (haact.state_of(entity) or {}).get("state") in ("paused", "idle"):
             return True

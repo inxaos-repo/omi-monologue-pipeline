@@ -263,10 +263,8 @@ def enabled() -> bool:
 
 
 def _env(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, default))
-    except ValueError:
-        return default
+    from . import env
+    return env.num(name, default)
 
 
 def _ratio() -> float:

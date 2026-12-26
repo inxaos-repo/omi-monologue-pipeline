@@ -30,10 +30,13 @@ Music Assistant plays what it has after 30 s, so a long clip would be cut: Home 
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
 import uuid
+
+from . import env
 
 MOVES = {"music_move"}
 QUIET = {"paused.", "stopped.", "muted."}
@@ -46,11 +49,20 @@ _one: dict[str, threading.Lock] = {}  # player -> one announcement at a time
 said: list[dict] = []  # {room, text, t0, end}: what was said through big speakers, end None = now
 
 
+NUMBERS = {"of": 80, "max": 0.82, "steps": 7, "above": 3, "least": 15, "fade_ms": 30, "fade_most_ms": 500, "listen": None, "before": None, "voice": None, "fade": None}
+
+
+def _checked(room: str, c: dict) -> dict:
+    """A number that isn't one is left out: its default counts, or that step isn't taken."""
+    bad = [k for k in NUMBERS if k in c and (c[k] is None or math.isnan(env.number(c[k], math.nan, f"OMI_ROOM_VOICE {room} {k}")) or k == "of" and float(c[k]) <= 0)]
+    return {k: v for k, v in c.items() if k not in bad} if bad else c
+
+
 def rooms() -> dict:
     from . import where
     try:
         d = json.loads(os.environ.get("OMI_ROOM_VOICE") or "{}")
-        return {where.key(k): v for k, v in d.items() if isinstance(v, dict) and v.get("player") and v.get("volume")} if isinstance(d, dict) else {}
+        return {where.key(k): _checked(k, v) for k, v in d.items() if isinstance(v, dict) and v.get("player") and v.get("volume")} if isinstance(d, dict) else {}
     except ValueError:
         return {}
 
@@ -171,7 +183,7 @@ TTS = "tts.xtts_bridge"
 
 def slow(text: str) -> bool:
     """Takes so long to render that the music plays on meanwhile, and goes down when the clip is there: 150 characters took 6 s, 1209 took 50 s."""
-    return len(text) > float(os.environ.get("OMI_ALOUD_DIP_CHARS", "150"))
+    return len(text) > env.num("OMI_ALOUD_DIP_CHARS", "150")
 
 
 def start(t: dict, text: str, done, told: bool = False, may=None) -> threading.Thread:
@@ -371,7 +383,7 @@ def _send(t: dict, text: str, mine: str | None) -> str:
             return "overtaken"
         took = time.time() - rec["t0"]
         if r.get("unknown"):  # it may be playing still
-            time.sleep(max(0.0, float(os.environ.get("OMI_ALOUD_LEAD_S", "6")) + len(text) / 9 - took))
+            time.sleep(max(0.0, env.num("OMI_ALOUD_LEAD_S", "6") + len(text) / 9 - took))
         return "said" if r.get("ok") else "unknown" if r.get("unknown") or took > SURE_S else "not sent"
     finally:
         rec["end"] = time.time()

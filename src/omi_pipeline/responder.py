@@ -37,7 +37,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import aloud, clock, trivia, followup, goon, haact, ledger, media, mode, recent, room, roomcal, said, speak, voiceguard, musicmove, where, versions, ownwords
+from . import aloud, clock, trivia, followup, goon, guests, haact, ledger, media, mode, recent, room, roomcal, said, speak, voiceguard, musicmove, where, versions, ownwords
 from . import status as qstatus
 from . import turns
 
@@ -69,7 +69,8 @@ def enabled() -> bool:
 
 
 def _f(name: str, default: str) -> float:
-    return float(os.environ.get(name, default))
+    from . import env
+    return env.num(name, default)
 
 
 # ---------------------------------------------------------------- backends
@@ -1052,7 +1053,7 @@ DIDNT_CATCH = "Sorry, I didn't catch that."
 def _drop(device: str, wake: dict, why: str, say: str | None = None) -> None:
     """A wake that gets no answer still leaves a turn with the reason, and gives the music its level back. say: what he hears instead."""
     now = time.time()
-    print(f"[heybob] {device}: no answer to {wake.get('question')!r}: {why}", flush=True)
+    print(f"[heybob] {device}: no answer to {guests.words(wake.get('question'))}: {why}", flush=True)
     rec = {"ts": now, "device": device, "question": wake.get("question"), "chunk": wake.get("chunk"), "detected_at": wake.get("detected_at"),
            "kind": "dropped", "reason": why, **({"spoken": say} if say else {}), **({} if room.is_private(device) else {"shared": True})}
     try:
@@ -1113,7 +1114,7 @@ def _two_versions(device: str, text: str, ev: dict) -> bool | None:
         return room.agree(first["device"], first["event_id"])
     if room.correct(first["device"], first["event_id"], text) == "swapped":
         _stats["corrected"] = _stats.get("corrected", 0) + 1
-        print(f"[heybob] {first['device']} understood {first['text']!r}, {device} {text!r}: the second one counts", flush=True)
+        print(f"[heybob] {first['device']} understood {guests.words(first['text'])}, {device} {guests.words(text)}: the second one counts", flush=True)
     elif stray:
         ledger.acts(ev)
         return True

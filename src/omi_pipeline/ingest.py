@@ -45,6 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from . import env, guests
 from . import omi_protocol as O
 
 SEGMENT_EXT = {"ogg", "opus", "wav", "m4a", "mp3", "flac", "webm"}
@@ -184,7 +185,8 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
         timeout = 75  # idle keep-alive socket closes after this (> the 25 s /v1/speak/next long-poll)
 
         def log_message(self, fmt, *a):  # quieter default logging
-            log(f"{self.client_address[0]} {fmt % a}")
+            line = fmt % a
+            log(f"{self.client_address[0]} {re.sub(r"\?\S*", "?...", line) if "?" in line and guests.on() else line}")
 
         def _reply(self, code: int, obj) -> None:
             body = (json.dumps(obj) if not isinstance(obj, str) else obj).encode()
@@ -657,7 +659,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                 from . import ledger, recent
                 arch = Path(os.environ.get("OMI_ARCHIVE_DIR", intake.parent / "archive"))
                 try:
-                    cs = recent.load(arch, ts - float(os.environ.get("OMI_DICTATION_WINDOW_S", "60")) - 15, ts + 10)
+                    cs = recent.load(arch, ts - env.num("OMI_DICTATION_WINDOW_S", "60") - 15, ts + 10)
                 except Exception:  # noqa: BLE001
                     cs = []
                 out = ledger.telegram(text, ts, cs)

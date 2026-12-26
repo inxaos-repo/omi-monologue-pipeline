@@ -56,10 +56,8 @@ _last_sweep = 0.0
 
 
 def _f(name: str, default: str) -> float:
-    try:
-        return float(os.environ.get(name, default))
-    except ValueError:
-        return float(default)
+    from . import env
+    return env.num(name, default)
 
 
 def _dir() -> Path:

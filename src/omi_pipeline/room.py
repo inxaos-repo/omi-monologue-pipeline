@@ -25,6 +25,8 @@ import threading
 import time
 import uuid
 
+from . import guests
+
 TEST = "-test"
 UNKNOWN = "satellite-"
 _TAG = re.compile(r"^(.+)-t([0-9a-f]{8})$")
@@ -39,10 +41,8 @@ HA_DOMAINS = {"light", "switch", "climate", "fan", "humidifier", "media_player",
 
 
 def _f(name: str, default: str) -> float:
-    try:
-        return float(os.environ.get(name, default))
-    except ValueError:
-        return float(default)
+    from . import env
+    return env.num(name, default)
 
 
 def enabled() -> bool:
@@ -663,7 +663,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         if not why and device not in _asked and ledger.noise(text):
             why, kept = "noise", ""
         if why:
-            print(f"[omi-room] {device}: {why}: {text!r}{', asked: ' + repr(kept) if kept else ''}", flush=True)
+            print(f"[omi-room] {device}: {why}: {guests.words(text)}{', asked: ' + guests.words(kept) if kept else ''}", flush=True)
         if not kept and why:
             responder._log({"ts": now, "device": device, "question": "", "kind": "dropped", "reason": why})
             return _phones_answer(device, now, began, conversation_id) or {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
@@ -673,7 +673,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         # half a sentence here: whoever hears more of it answers, and nobody talks over him
         other = ledger.taken(device, began or now - 3) or responder.still_hearing()
         if other:
-            print(f"[omi-room] {device}: {text!r} left to {other}", flush=True)
+            print(f"[omi-room] {device}: {guests.words(text)} left to {other}", flush=True)
             responder._log({"ts": now, "device": device, "question": text, "kind": "dropped", "reason": f"half a sentence, {other} hears the rest",
                             **({} if is_private(device) else {"shared": True})})
             return _phones_answer(device, now, began, conversation_id) or {"text": "", "continue": False, "kind": "left", "turn_id": None, "late": False}
@@ -694,17 +694,17 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         ev = ledger.admit("omi-wake-pe", device, text, key=f"{device}:{t['id']}", ts=now, woke=began)
         first = ev.get("first") or {}
         if ev["reason"] == "instead":  # the phone was first, with "That was it." or "Set a timer"
-            print(f"[omi-room] {device}: {first['device']} had only {first['text']!r}, nothing was done for it; this one counts", flush=True)
+            print(f"[omi-room] {device}: {first['device']} had only {guests.words(first['text'])}, nothing was done for it; this one counts", flush=True)
             silence(first["device"])
             t["agreed"] = True  # its words are known: nothing to wait for
         elif not ev["act"]:
-            print(f"[omi-room] {device}: no answer to {text!r}: {ev['reason']} of {ev.get('ref')}", flush=True)
+            print(f"[omi-room] {device}: no answer to {guests.words(text)}: {ev['reason']} of {ev.get('ref')}", flush=True)
             responder._log({"ts": now, "device": device, "question": text, "kind": "dropped", "reason": f"{ev['reason']} of {ev.get('ref')}",
                             **({} if is_private(device) else {"shared": True})})  # perhaps a guest's words
             full = versions.whole(first.get("text") or "", text) if is_personal(first.get("device")) and is_private(device) else None
             if not full:
                 return _phones_answer(device, now, began, conversation_id) or {**out, "kind": "duplicate"}
-            print(f"[omi-room] {device}: {first['device']} had only {first['text']!r}; completed to {full!r}", flush=True)
+            print(f"[omi-room] {device}: {first['device']} had only {guests.words(first['text'])}; completed to {guests.words(full)}", flush=True)
             hush(first["device"])
             text = went = wake["question"] = full
             lead = f"At first I only heard \"{first['text'].strip().rstrip('.!')}\"."
@@ -789,7 +789,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
         return {**out, "kind": "superseded"}
     out["text"] = _text(t["lines"])
     if out["text"].strip().lower().strip(".") == NOTHING or out["late"] and unsure:  # nothing was asked, and nothing runs
-        print(f"[omi-room] {device}: nothing asked in {text!r}", flush=True)
+        print(f"[omi-room] {device}: nothing asked in {guests.words(text)}", flush=True)
         turns.end(device, "nothing-asked")  # if the agent says something after all, late() says it
         return {**out, "text": "", "kind": "nothing", "late": False}
     if out["text"] and lead and kind != "confirmation":

@@ -18,6 +18,8 @@ import time
 import uuid
 from pathlib import Path
 
+from . import guests
+
 _lock = threading.RLock()
 _asked: dict[str, dict] = {}  # tag -> {device, tag, q, at, lines, talking, next, held, held_at, released}
 _local = threading.local()    # the tag of the turn whose prompt is being made
@@ -31,7 +33,8 @@ _MOMENT = re.compile(r"^\W*(?:okay|ok|sure|alright)?\W*(?:(?:just )?(?:one|a|giv
 
 
 def _f(k: str, d: str) -> float:
-    return float(os.environ.get(k, d))
+    from . import env
+    return env.num(k, d)
 
 
 def _file() -> Path:
@@ -128,14 +131,14 @@ def line(device: str, tag: str | None, item: dict) -> bool:
         if not x:  # no address: a reminder, a finished download. It answers nothing
             return True
         if x.get("released") == "answered":
-            print(f"[goon] {device}: the whole question has its answer, not said: {item['text'][:80]!r}", flush=True)
+            print(f"[goon] {device}: the whole question has its answer, not said: {guests.words(item['text'][:80])}", flush=True)
             return False
         if not x.get("released") and (x.get("next") or time.time() - x.get("talking", 0) < 5):
             x["held"] = [h for h in x.get("held", []) if not h.get("before")] + [{"text": item["full"], "voice": item.get("voice")}]
             x["held_at"] = time.time()
             _save()
             _later(x["tag"])
-            print(f"[goon] {device}: he went on, held back: {item['text'][:80]!r}", flush=True)
+            print(f"[goon] {device}: he went on, held back: {guests.words(item['text'][:80])}", flush=True)
             return False
         x["lines"].append(item)
         if not _MOMENT.match(item["text"]):

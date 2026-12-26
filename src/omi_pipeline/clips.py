@@ -4,9 +4,10 @@ Music Assistant carries it out after the announcement.
 """
 from __future__ import annotations
 
-import os
 import threading
 import time
+
+from . import env
 
 HELD = {"media_play", "media_pause", "media_play_pause", "media_next_track", "media_previous_track"}
 _STATE = {"media_play", "media_pause", "media_play_pause", "media_stop", "turn_off", "turn_on", "toggle", "play_media", "transfer_queue", "select_source"}  # what comes later replaces what waits
@@ -62,7 +63,7 @@ def view(s: dict | None) -> dict | None:
 def begin(players: list[str], data: dict, after: tuple[int, list[str]] | None = None) -> list[dict] | None:
     """after = (n, entities): the clip belongs to pause number n, and None comes back if one of these got another command since. Checked and noted in one go, so a
     "resume" comes either before the clip, and it isn't sent, or after it, and waits for its end."""
-    most = time.time() + float(os.environ.get("OMI_HASS_SLOW_S", "42")) + len(str(data.get("message") or "")) / 9 + 5
+    most = time.time() + env.num("OMI_HASS_SLOW_S", "42") + len(str(data.get("message") or "")) / 9 + 5
     new = [{"player": p, "most": most, "seq": 0} for p in players]
     with _cv:
         if after:
@@ -169,7 +170,7 @@ def wait(held: list[tuple[dict, int]], most: float | None = None) -> str:
         turn = time.monotonic() + 10  # "pause", then "skip": in the order he said them
         while (h := next((h for h in _waiting if any(id(c) in mine for c, _ in h)), held)) is not held and (left := turn - time.monotonic()) > 0:
             _cv.wait(left)
-    time.sleep(float(os.environ.get("OMI_CLIP_AFTER_S", "0.3")))  # Music Assistant puts the volume back first
+    time.sleep(max(0.0, env.num("OMI_CLIP_AFTER_S", "0.3")))  # Music Assistant puts the volume back first
     return "replaced" if any(c["seq"] != n for c, n in held) or any(_off(c["player"]) for c, _ in held) else "free"
 
 

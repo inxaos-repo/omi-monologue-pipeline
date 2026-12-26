@@ -30,7 +30,7 @@ import json
 import os
 import re
 
-from . import hawire
+from . import env, hawire
 
 GARAGE = re.compile(r"garage|gate|ratgdo", re.I)
 # relay/button that drives a door or lock; deliberately not every "garage" thing (garage lights, plugs)
@@ -112,7 +112,7 @@ def listify(v) -> list[str]:
 
 
 def _query(msg: dict):
-    t = float(os.environ.get("OMI_HASS_TIMEOUT_S", "5"))
+    t = env.num("OMI_HASS_TIMEOUT_S", "5")
     with hawire.HAWS(timeout=t) as ws:
         return ws.command(msg, timeout=t)
 

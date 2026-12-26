@@ -25,6 +25,8 @@ import sys
 import time
 from pathlib import Path
 
+from . import guests
+
 LOG_NAME = "speak-playback.jsonl"
 MISMATCH_NAME = "speak-mismatch.jsonl"
 SPEAKER = "bob-playback"
@@ -181,7 +183,7 @@ def check(chunk: dict, intake: Path | str, mark_seen: bool = True) -> dict:
         metrics.inc("omi_speak_mismatch_total", device=w["device"])
         rec = {"at": time.time(), "id": w["id"], "device": w["device"], "chunk": chunk.get("name") or chunk.get("audio"),
                "wer": round(e, 3), "sent": w["text"], "heard": text}
-        log(f"speak mismatch id={w['id']} wer={e:.2f} sent={w['text']!r} heard={text!r}")
+        log(f"speak mismatch id={w['id']} wer={e:.2f} sent={guests.words(w['text'])} heard={guests.words(text)}")
         try:
             with open(path(intake).with_name(MISMATCH_NAME), "a") as f:
                 f.write(json.dumps(rec) + "\n")

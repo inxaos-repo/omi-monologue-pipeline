@@ -28,6 +28,11 @@ def on() -> bool:
         return True  # unreadable: the careful side
 
 
+def words(text: str) -> str:
+    """For the normal output: what was said, or only how much of it while guests are here (or nobody knows)."""
+    return f"({len((text or '').split())} words)" if on() else repr(text)
+
+
 def set_on(value: bool, source: str) -> bool:
     if not value and source not in OFF_FROM:
         raise PermissionError("Guest mode can only be turned off from Telegram.")

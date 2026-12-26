@@ -24,6 +24,8 @@ import re
 import time
 from pathlib import Path
 
+from . import env
+
 _NAME = re.compile(r"^omi-(?P<dev>.+)-(?P<ts>\d{8}-\d{6})(?:-\d+)?\.chunk\.json$")
 
 
@@ -266,7 +268,7 @@ def gave_up(text: str) -> bool:
 
 
 def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
-    pause = float(os.environ.get("OMI_WAKE_PAUSE_S", "3")) if pause is None else pause
+    pause = env.num("OMI_WAKE_PAUSE_S", "3") if pause is None else pause
     idx = [i for i, c in enumerate(chunks) if c["wake"]]
     if not idx:
         return None
@@ -297,7 +299,7 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
             prev_end = x["end"]  # Bob's own voice is never part of the question, but not a gap
             continue
         # before any question words, tolerate the gap after "Hey Bob." (people wait for a reply)
-        gap = pause if any(q) else max(pause, float(os.environ.get("OMI_WAKE_FIRST_GAP_S", "12")))
+        gap = pause if any(q) else max(pause, env.num("OMI_WAKE_FIRST_GAP_S", "12"))
         if x.get("music") or x["start"] - prev_end > gap:
             ended = True
             break
@@ -331,7 +333,7 @@ def find_wake(chunks: list[dict], pause: float | None = None) -> dict | None:
     # once ("max") and truncated questions. Speech is at most ~OMI_WAKE_CPS chars/s, so the wake
     # phrase can't start earlier than end - (remaining chars / cps).
     frac = m_start / max(1, len(c["text"]))
-    cps = float(os.environ.get("OMI_WAKE_CPS", "12"))
+    cps = env.num("OMI_WAKE_CPS", "12")
     det = max(c["start"] + frac * (c["end"] - c["start"]), c["end"] - (len(c["text"]) - m_start) / cps)
     det = min(det, c["end"])
     if c.get("phone_wake_start"):
