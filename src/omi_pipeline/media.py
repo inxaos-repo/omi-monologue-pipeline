@@ -475,6 +475,8 @@ def _to_hidden(q: dict, cmd: str, device, turn_id, transcript) -> dict:
     if not ok:
         still = "I couldn't check it" if ok is None else {"play": "it isn't playing yet", "next": "it's still on the same song", "previous": "it's still on the same song"}.get(cmd, "it still shows as playing")
         return {**out, "ok": False, "sent": True, "error": still, "spoken": f"I sent that, but {still}."}
+    if cmd in ("pause", "stop"):
+        time.sleep(env.num("OMI_PAUSED_MARGIN_S", "0.3"))
     return {**out, "ok": True, "spoken": SPOKEN[cmd]}
 
 
@@ -721,18 +723,42 @@ def now_playing(entity: str) -> tuple[str | None, str | None]:
         return None, None
 
 
-def _settled(entity: str) -> bool:
-    """Where "Paused." comes from the player itself, it is said only once Home Assistant shows it. It took 0.3 s on the receiver (2026-12-25)."""
-    from . import aloud, haact
-    if not aloud.confirms(entity):
-        return True
-    end = time.monotonic() + env.num("OMI_PAUSED_WAIT_S", "2")
+STILL = "I sent that, but it still shows as playing."
+UNSEEN = "I sent that, but I can't see whether it stopped."
+
+
+def _silent(entity: str, get) -> bool | None:
+    """Has this player stopped, and every speaker in its group? None: it can't be seen."""
+    from . import maqueues
+    s = get(entity) or {}
+    seen = [s, *(get(e) or {} for e in (s.get("attributes") or {}).get("group_members") or [] if e != entity)]
+    if any(x.get("state") in ("playing", "buffering") for x in seen):
+        return False
+    if s.get("state") in ("paused", "idle", "off", "standby", "on"):
+        return True  # a member that has gone doesn't play
+    q = next((q for q in maqueues.read() or [] if maqueues.entity(q) == entity), None) if maqueues.enabled() else None
+    return q.get("state") != "playing" if q else None  # his phone, which Home Assistant loses when it stops
+
+
+def stopped(entities: list[str]) -> bool | None:
+    """After a pause or stop: "Paused." is said only once the music has really stopped (Damon, 2026-12-26), whoever says it. False: it still plays. None: can't be seen.
+
+    Home Assistant shows a group of Google speakers as paused 0.27 s before the speakers in it (0.13 to 0.31 s, 46 of 46 times from 12-21 on), so all of them count. Spotify is asked
+    only now and then: 1.2 to 3.1 s. What a speaker shows and what is heard can still differ a little: OMI_PAUSED_MARGIN_S on top, not where "Paused." is played by the
+    paused player itself."""
+    from . import aloud, duck, haact
+    end = time.monotonic() + env.num("OMI_PAUSED_WAIT_S", "3.5")
     while True:
-        if (haact.state_of(entity) or {}).get("state") in ("paused", "idle"):
+        r = [_silent(e, haact.state_of) for e in entities]
+        if all(r):
+            if not all(map(aloud.confirms, entities)):
+                time.sleep(env.num("OMI_PAUSED_MARGIN_S", "0.3"))
             return True
         if time.monotonic() >= end:
-            return False
+            break
         time.sleep(0.05)
+    r = [_silent(e, duck._get) for e in entities]  # asked directly: the live picture may have stood still
+    return True if all(r) else False if False in r else None
 
 
 def _happened(svc: str, data: dict, before) -> bool:
@@ -742,7 +768,7 @@ def _happened(svc: str, data: dict, before) -> bool:
     if svc == "media_play":
         return s.get("state") == "playing"
     if svc in ("media_pause", "media_stop"):
-        return s.get("state") in ("paused", "idle", "off")
+        return _silent(data["entity_id"], duck._get) is True
     if svc in ("media_next_track", "media_previous_track"):
         return s.get("state") == "playing" and bool(before) and track(s) != before
     v = (s.get("attributes") or {}).get("volume_level")
@@ -808,9 +834,9 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
             r = {**r, "ok": True}
         if not r.get("ok"):
             raise RuntimeError(r.get("error") or "call failed")
-        if svc in ("media_pause", "media_stop") and not _settled(data["entity_id"]):
-            return {"ok": False, "sent": True, "error": "still shown as playing", "service": f"media_player.{svc}", "entity": data["entity_id"],
-                    "spoken": late.line("I sent that, but it still shows as playing.", lambda: _happened(svc, data, None), spoken)}
+        if svc in ("media_pause", "media_stop") and not (quiet := stopped([data["entity_id"]])):
+            return {"ok": False, "sent": True, "error": "not seen stopped" if quiet is None else "still shown as playing", "service": f"media_player.{svc}",
+                    "entity": data["entity_id"], "spoken": late.line(UNSEEN if quiet is None else STILL, lambda: _happened(svc, data, None), spoken)}
         if svc == "volume_set":
             musicmove.new_level(data["entity_id"], data["volume_level"])
             if cmd["cmd"] != "volume_set":  # for "another 10"

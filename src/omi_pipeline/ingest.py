@@ -625,6 +625,12 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                                device=j.get("device") or (ot or {}).get("device"), turn_id=tid,
                                transcript=j.get("transcript") or (ot or {}).get("transcript"),
                                session_key=j.get("session_key"), unsure=unsure)
+                if r.get("ok") and not r.get("dry") and str(j["domain"]).strip().lower() == "media_player" and str(j["service"]).strip().lower() in ("media_pause", "media_stop"):
+                    from . import hagate, media  # the agent says "Paused." as soon as this returns
+                    es = hagate.listify(ents) + hagate.listify((j.get("data") or {}).get("entity_id"))
+                    if (quiet := media.stopped(es)) is not True:
+                        r = {**r, "stopped": quiet, "note": "SENT, BUT IT STILL SHOWS AS PLAYING. Don't say it is paused or stopped; say that it still plays." if quiet is False
+                             else "SENT, but it can't be seen whether the music stopped. Say that; don't say it is paused."}
                 return self._reply(200, r)
             if u.path == "/v1/voice/hearing":
                 return self._hearing(self.rfile.read(n) if 0 < n <= 4096 else b"")
