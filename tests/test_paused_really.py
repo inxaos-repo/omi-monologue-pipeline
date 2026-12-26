@@ -84,3 +84,14 @@ def test_it_stops_before_the_line_is_said(group, monkeypatch):
     from omi_pipeline import late
     late.reset(); group.later = None; assert say("pause my music")["spoken"] == media.STILL
     group.s[A]["state"] = "paused"; assert late.now(media.STILL) == media.STILL; group.s[B]["state"] = "paused"; assert late.now(media.STILL) == "Paused."; late.reset()
+
+
+def test_home_assistant_is_gone_right_after_the_pause(group, monkeypatch):
+    """The pause went out; an error while looking must not become an error as the answer."""
+    def gone(e): raise OSError("gone")
+    monkeypatch.setattr(haact, "state_of", gone); monkeypatch.setattr(duck, "_getter", gone); r = say("pause my music"); assert r["sent"] and r["spoken"] == media.UNSEEN
+
+
+def test_the_last_question_goes_past_the_live_copy(group, monkeypatch):
+    asked = []; monkeypatch.setattr(duck, "_getter", None); monkeypatch.setattr(haact, "state_of", lambda e: {"entity_id": e, "state": "playing", "attributes": {}})
+    monkeypatch.setattr(media, "_ha", lambda m, p, *a, **k: asked.append(p) or {"state": "paused", "attributes": {}}); assert media.stopped([DOWN]) is True and asked == [f"/api/states/{DOWN}"]

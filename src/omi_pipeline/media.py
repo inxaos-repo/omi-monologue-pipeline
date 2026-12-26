@@ -727,9 +727,22 @@ STILL = "I sent that, but it still shows as playing."
 UNSEEN = "I sent that, but I can't see whether it stopped."
 
 
-def _silent(entity: str, get) -> bool | None:
+def _ask(entity: str) -> dict | None:
+    """Straight from Home Assistant, past the live copy."""
+    from . import duck
+    return duck._getter(entity) if duck._getter else _ha("GET", f"/api/states/{entity}")
+
+
+def _silent(entity: str, ask) -> bool | None:
     """Has this player stopped, and every speaker in its group? None: it can't be seen."""
     from . import maqueues
+
+    def get(e: str) -> dict | None:
+        try:
+            return ask(e)
+        except Exception:  # noqa: BLE001 - Home Assistant can't be reached: the pause was sent all the same
+            return None
+
     s = get(entity) or {}
     seen = [s, *(get(e) or {} for e in (s.get("attributes") or {}).get("group_members") or [] if e != entity)]
     if any(x.get("state") in ("playing", "buffering") for x in seen):
@@ -746,7 +759,7 @@ def stopped(entities: list[str]) -> bool | None:
     Home Assistant shows a group of Google speakers as paused 0.27 s before the speakers in it (0.13 to 0.31 s, 46 of 46 times from 12-21 on), so all of them count. Spotify is asked
     only now and then: 1.2 to 3.1 s. What a speaker shows and what is heard can still differ a little: OMI_PAUSED_MARGIN_S on top, not where "Paused." is played by the
     paused player itself."""
-    from . import aloud, duck, haact
+    from . import aloud, haact
     end = time.monotonic() + env.num("OMI_PAUSED_WAIT_S", "3.5")
     while True:
         r = [_silent(e, haact.state_of) for e in entities]
@@ -756,8 +769,8 @@ def stopped(entities: list[str]) -> bool | None:
             return True
         if time.monotonic() >= end:
             break
-        time.sleep(0.05)
-    r = [_silent(e, duck._get) for e in entities]  # asked directly: the live picture may have stood still
+        time.sleep(0.05 if haact._states_cache["live"] else 0.25)
+    r = [_silent(e, _ask) for e in entities]  # the live copy may have stood still
     return True if all(r) else False if False in r else None
 
 
@@ -768,7 +781,7 @@ def _happened(svc: str, data: dict, before) -> bool:
     if svc == "media_play":
         return s.get("state") == "playing"
     if svc in ("media_pause", "media_stop"):
-        return _silent(data["entity_id"], duck._get) is True
+        return _silent(data["entity_id"], _ask) is True
     if svc in ("media_next_track", "media_previous_track"):
         return s.get("state") == "playing" and bool(before) and track(s) != before
     v = (s.get("attributes") or {}).get("volume_level")
