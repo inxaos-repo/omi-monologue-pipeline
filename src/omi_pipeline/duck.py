@@ -195,6 +195,7 @@ def corrected(state: dict) -> dict:
 def on_volume_call(entities: list[str], service: str, data: dict, before: bool, device: str | None = None) -> None:
     """haact.call tells about every media_player call by Bob, before and after it ran."""
     if before:
+        _own.sent = time.time()
         if service in OWNS_VOLUME and not getattr(_own, "on", False):
             release_for_volume(device)
         return
@@ -216,7 +217,8 @@ def on_volume_call(entities: list[str], service: str, data: dict, before: bool, 
         return
     for e in entities:
         with _lock:
-            _known[e] = {"level": float(v), "prev": (_known.get(e) or {}).get("level"), "at": time.time(), "seen": False}
+            _known[e] = {"level": float(v), "prev": (_known.get(e) or {}).get("level"),
+                         "at": getattr(_own, "sent", None) or time.time(), "seen": False}  # when it was sent: what is reported from then on is newer, also before the answer
 
 
 def volume_of(entity: str) -> str:
@@ -683,6 +685,9 @@ def _look(d: dict, k: dict | None, device: str | None, n: int, again: bool) -> N
                 a["home"] = True
         return _log(f"{e} is back at {v:.2f}")
     if v is not None and not _bobs(v, _levels(d)):
+        with _lock:  # turned while the restore was under way, before _after knew of it: the net leaves it alone too
+            _after.pop(e, None)
+            _hand[e] = time.time()
         return _log(f"{e} is at {v:.2f} now: changed by someone else")
     if n + 1 < len(LOOK_S):
         _later(LOOK_S[n + 1], _look, d, k, device, n + 1, again)

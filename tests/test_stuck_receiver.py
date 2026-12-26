@@ -326,3 +326,14 @@ def test_the_knob_then_a_new_question_during_the_answer(make, lag, his):
     p = make(); p.lag = lag; p.clip = 0.6 + 2 * lag; wake(); time.sleep(lag + 0.05); p.set(his / 80, "knob"); time.sleep(lag + 0.05)
     a = answer(p); assert until(lambda: p.saying); time.sleep(lag + 0.1); wake(); a.join(8); time.sleep(lag + 0.1); b = answer(p, "Two."); b.join(8); time.sleep(1.2 + 2 * lag)
     assert p.n == his and volumes.last(RX) == pytest.approx(his / 80) and not duck._dips and not duck._owed
+
+
+@pytest.mark.parametrize("his", [20, 40, 70])
+def test_the_knob_while_our_restore_is_under_way(make, monkeypatch, his):
+    """His turn is reported before our call has come back. Was: our level counted as the newer one for two minutes, and the next question brought it back."""
+    p = make(); wake(); real = haact._default_call
+
+    def slow(*a):
+        r = real(*a); p.set(his / 80, "knob"); time.sleep(0.05); return r
+    monkeypatch.setattr(haact, "_default_call", slow); duck.restore(PINE); monkeypatch.setattr(haact, "_default_call", real)
+    time.sleep(0.8); assert p.n == his and volumes.last(RX) == pytest.approx(his / 80); wake(); duck.restore(PINE); time.sleep(0.5); assert p.n == his
