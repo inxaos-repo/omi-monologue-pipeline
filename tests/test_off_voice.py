@@ -183,3 +183,21 @@ def test_the_whole_way_from_his_words(ha, monkeypatch):
     monkeypatch.setattr(responder.voiceguard, "telegram_send", lambda m: sent.append(m) or True)
     r = responder.handle("devOff", {"question": "turn off the aquarium pump"}, Nobody())
     assert said == [offvoice.LINE] and r["kind"] == "ha" and not r["ok"] and HA.calls == [] and "APPROVAL" not in str(sent)
+
+
+DRIVE = [e("light.driveway_light", "Driveway Light", area="Outside"), e("light.driveway_flood_left", "Driveway Flood Left", area="Outside"), e("switch.driveway_lantern", "Driveway Lantern Light", area="Outside")]
+
+
+@pytest.mark.parametrize("text", ["turn on all the driveway lights", "turn off all driveway lights", "turn off all of the driveway lights"])
+def test_all_of_them_is_not_the_one_of_that_name(ha, monkeypatch, text):
+    """One was switched, and "done" was said for all. Several lights and switches: the agent sorts them out."""
+    monkeypatch.setattr(haact, "states", lambda max_age=20.0: ST + DRIVE); assert not say(text)["handled"] and HA.calls == []
+
+
+def test_all_of_them_when_there_are_only_lights(ha, monkeypatch):
+    monkeypatch.setattr(haact, "states", lambda max_age=20.0: ST + DRIVE[:2]); say("turn off all the driveway lights"); assert sorted(HA.calls[0][2]["entity_id"]) == ["light.driveway_flood_left", "light.driveway_light"]
+
+
+@pytest.mark.parametrize("text", ["turn off the driveway light", "turn off the driveway lights"])
+def test_the_one_by_its_name(ha, monkeypatch, text):
+    monkeypatch.setattr(haact, "states", lambda max_age=20.0: ST + DRIVE); say(text); assert HA.calls[0][2]["entity_id"] == ["light.driveway_light"]

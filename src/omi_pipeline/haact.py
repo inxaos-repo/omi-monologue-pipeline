@@ -856,7 +856,7 @@ def resolve(cmd: dict, st: list[dict]) -> tuple[list[str] | None, str | None]:
 
     def oid(s):
         return s["entity_id"].split(".", 1)[1].replace("_", " ")
-    for want in ({phrase}, {less}, {y for x in (phrase, less) for y in (re.sub(r"s$", "", x), x + "s")}):
+    for want in ({phrase}, {less}, {less + "s", *([] if less != phrase else [re.sub(r"s$", "", phrase)])}):  # "all the driveway lights" isn't one "Driveway Light"
         # an HA entity alias / registry name equal to the phrase wins outright ("media room receiver" ->
         # the Yamaha, never an offline Onkyo copy). Only available entities are candidates.
         al = [s for s in cands if any(_norm(a) in want for a in s.get("_aliases") or [])]
