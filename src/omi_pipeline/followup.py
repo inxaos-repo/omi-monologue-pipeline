@@ -152,7 +152,10 @@ def not_his(device: str, c: dict) -> bool:
     """Heard while another device was talking, and no "Hey Bob" in it."""
     if not (c.get("text") or "").strip() or recent.has_wake(c["text"]):
         return False
-    return voices.over(device, clock.ours(device, float(c["start"])), clock.ours(device, float(c["end"]))) >= 0.2
+    a, b = clock.ours(device, float(c["start"])), clock.ours(device, float(c["end"]))
+    if float(c["start"]).is_integer() and c.get("received_at"):  # the app names whole seconds: it may have ended up to 1 s later, but not after it arrived
+        b = max(b, min(b + 1, float(c["received_at"]) - clock.FLIGHT_S))
+    return voices.over(device, a, b) >= 0.2
 
 
 def only_his(device: str, cs: list[dict]) -> bool:

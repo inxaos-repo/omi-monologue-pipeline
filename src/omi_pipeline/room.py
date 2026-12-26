@@ -348,7 +348,8 @@ def on_satellite(data: dict) -> None:
             voices.ends(dev)
             _answered[dev] = time.time()
         if new == "listening" and old != new:
-            _reopened[dev] = time.time() - _answered.get(dev, 0) < 1.5  # Bob asked something: the microphone opened by itself, nobody said "Hey Bob"
+            # Bob asked something: the microphone opened by itself, nobody said "Hey Bob". Straight from "responding" is a "Hey Bob" over his answer.
+            _reopened[dev] = old != "responding" and dev in _asked and time.time() - _answered.get(dev, 0) < 1.5
     if dev and new == "listening" and (data.get("old_state") or {}).get("state") != "listening":
         _woke[dev] = time.time()
         from . import where

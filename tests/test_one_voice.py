@@ -17,12 +17,13 @@ ASKS, BOB, HEARD = "What should I put up on Wallach?", "I'm not sure which 140 t
 @pytest.fixture
 def v(b, monkeypatch):  # noqa: F811
     monkeypatch.setenv("OMI_PRIVATE_DEVICES", f"{PHONE},{PE}"); monkeypatch.setenv("OMI_ROOM_SPEAKERS", '{"voice-pe": {"satellite": "assist_satellite.pe", "name": "Living room"}}'); monkeypatch.setenv("OMI_FOLLOWUP_OPEN", "question")
-    monkeypatch.setattr(responder.followup, "enabled", lambda: True); followup.reset(); from omi_pipeline import clock
+    monkeypatch.setattr(responder.followup, "enabled", lambda: True); followup.reset(); from omi_pipeline import aloud, clock
+    aloud.reset()  # what the big speakers said in the test before would be talking here as well
     b.S = time.time() - 70; b.at = lambda s: b.S + s; b.was = "idle"
     for i in range(5): clock.sent(PHONE, b.at(i) + AHEAD - 0.05, b.at(i))
     real = time.time; b.now = 0.0
     yield b
-    followup.reset(); clock.reset(); monkeypatch.undo(); assert real
+    followup.reset(); clock.reset(); aloud.reset(); monkeypatch.undo(); assert real
 
 
 def clocked(monkeypatch, b, s):
@@ -172,3 +173,42 @@ def test_joined_texts_with_bobs_words_go_too(v, monkeypatch):
     """The server also writes down several pieces as one: that text has the same voice in it."""
     m = monkeypatch; opens(m, v); piece(m, v, 56.0, 58.0, 57.4, "The plan", 56.898); sat(m, v, 59.9, "responding"); b2 = piece(m, v, 58.0, 59.4, 58.9, "for the workshop.", 56.898)
     piece(m, v, 61.0, 63.08, 62.4, HEARD, 56.898, eou=True, wake_stitch={"from": b2.split(".")[0], "text": f"for the workshop. {HEARD}"}); looks(m, v, 62.9, 64.2, 66); assert asked(v) == ["The plan for the workshop."]
+
+
+# --- the app names its recordings in whole seconds of its own clock: one can have begun up to a second later than its name says
+def labelled(m, b, start, dur, text, wake, up=0.15, **k):
+    """The piece as it really was, and as the server gets it."""
+    end = start + dur; a = int(b.at(start) + AHEAD) - b.S; return piece(m, b, a, a + dur, end + up, text, wake, **k)
+
+
+@pytest.mark.parametrize("ms", range(0, 1000, 50))
+@pytest.mark.parametrize("into", [0.3, 0.8, 1.6])
+def test_bobs_first_words_whatever_the_name_says(v, monkeypatch, ms, into):
+    """The room speaker begins `into` s before the end of a piece of the window; the start is spread over the whole second."""
+    m = monkeypatch; v.S = int(v.S); w = 57 + ms / 1000 - 0.25; assert opens(m, v, w - 0.15)["open"]; mark = w + AHEAD
+    sat(m, v, w + 2 - into, "responding"); labelled(m, v, w, 2, "I'm not sure", mark); labelled(m, v, w + 2, 2, "how it should be.", mark)
+    looks(m, v, w + 4.5, w + 6, w + 9, w + 14); assert asked(v) == [] and spoken(v) == []
+
+
+@pytest.mark.parametrize("ms", range(0, 1000, 50))
+def test_and_his_own_reply_just_before_it_stays(v, monkeypatch, ms):
+    """The arrival is the limit: what had arrived before the room speaker began is his, whatever the name says."""
+    m = monkeypatch; v.S = int(v.S); w = 57 + ms / 1000 - 0.25; assert opens(m, v, w - 0.15)["open"]; mark = w + AHEAD
+    labelled(m, v, w, 2, "The plan for the workshop.", mark); sat(m, v, w + 2.3, "responding"); labelled(m, v, w + 2, 2, "I'm not sure", mark)
+    looks(m, v, w + 4.5, w + 6, w + 9, w + 14); assert asked(v) == ["The plan for the workshop."]
+
+
+# --- a real "Hey Bob" at the room speaker while the phone talks: over Bob's answer there, right after it, and out of the quiet
+@pytest.mark.parametrize("before", [["responding"], ["responding", "idle"], ["idle"]], ids=["over its answer", "0.3 s after its answer", "out of the quiet"])
+def test_hey_bob_at_the_room_speaker_while_the_phone_talks(v, monkeypatch, before):
+    m = monkeypatch; sat(m, v, 58, "listening"); sat(m, v, 59, "processing"); [sat(m, v, 60 + 1.5 * i, x) for i, x in enumerate(before)]
+    sat(m, v, 60 + 1.5 * (len(before) - 1) + 0.3, "listening"); clocked(m, v, 62.0); i = speak.enqueue(PHONE, "The parcel has just arrived at the front door.", source="api"); assert speak.next_item(PHONE, 0)["id"] == i["id"]
+    clocked(m, v, 65); speak.on_played(i["id"], {"played_ms": 2900, "bytes": 1}); sat(m, v, 65.2, "processing"); clocked(m, v, 65.3)
+    room.run(PE, "What is the plan for the workshop?", be=v.agent, wait=0.05); assert asked(v) == ["What is the plan for the workshop?"]
+
+
+def test_hey_bob_over_a_question_of_his(v, monkeypatch):
+    """Bob asks something there, and he says "Hey Bob" over it: straight from answering to listening."""
+    m = monkeypatch; sat(m, v, 59.9, "responding"); room._asked[PE] = {"id": "x", "turn": "x", "text": BOB, "at": v.at(59.9), "until": v.at(156)}; sat(m, v, 61.5, "listening")
+    clocked(m, v, 62.0); i = speak.enqueue(PHONE, "On it, one sec.", source="api"); speak.next_item(PHONE, 0); clocked(m, v, 64); speak.on_played(i["id"], {"played_ms": 1900, "bytes": 1})
+    sat(m, v, 64.2, "processing"); clocked(m, v, 64.3); room.run(PE, "The open items for the lights.", be=v.agent, wait=0.05); assert asked(v) == ["The open items for the lights."]
