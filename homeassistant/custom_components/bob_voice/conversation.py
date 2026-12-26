@@ -1,7 +1,9 @@
 """The conversation agent."""
 
+import asyncio
 import logging
 import re
+import time
 from typing import Literal, override
 
 import aiohttp
@@ -15,7 +17,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import hear_out
-from .const import CONF_DEVICE, DOMAIN, HEARING_PATH, PATH, TIMEOUT_S
+from .const import CONF_DEVICE, DOMAIN, HEARING_PATH, PATH, QUIET_END_S, TIMEOUT_S
 
 _LOGGER = logging.getLogger(__name__)
 _TIMER_WORD = re.compile(r"\btimers?\b", re.IGNORECASE)
@@ -115,7 +117,22 @@ class BobConversationEntity(
         user_input: conversation.ConversationInput,
         chat_log: conversation.ChatLog,
     ) -> conversation.ConversationResult:
-        """Answer one sentence."""
+        """Answer one sentence. An end without words never comes too fast.
+
+        ESPHome speakers ignore the end of a run while their microphone is still stopping, and then wait for an answer until they are restarted.
+        """
+        came = time.monotonic()
+        result = await self._answer(user_input, chat_log)
+        if not result.response.speech.get("plain", {}).get("speech"):
+            await asyncio.sleep(max(0.0, QUIET_END_S - (time.monotonic() - came)))
+        return result
+
+    async def _answer(
+        self,
+        user_input: conversation.ConversationInput,
+        chat_log: conversation.ChatLog,
+    ) -> conversation.ConversationResult:
+        """Bob's answer, or Home Assistant's for a timer."""
         if hear_out.gave_up.get():  # "Could you pull up the... never mind."
             hear_out.gave_up.set(False)
             return self._result(user_input, chat_log, "", False)
