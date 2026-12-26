@@ -41,7 +41,17 @@ def main() -> int:
     for n in ("homeassistant", "homeassistant.components", B):
         sys.modules[n] = types.ModuleType(n)
         sys.modules[n].__path__ = []
-    d = Path(tempfile.mkdtemp())
+    with tempfile.TemporaryDirectory() as tmp:
+        return check(version, wav, Path(tmp))
+
+
+# what hear_out.py takes hold of; without one of these a pause ends the listening again, as Home Assistant does it
+HOLDS = {"assist_pipeline/default_pipeline": ("class _DefaultPipelineProcessor", "async def speech_to_text(", "internal_async_process_audio_stream", "stt_vad = VoiceCommandSegmenter(",
+                                              "if not stt_vad.process(", "self.intent_agent.id", "def satellite_id("),
+         "stt/entity": ("async def internal_async_process_audio_stream(",), "stt/models": ("class SpeechResult:",)}
+
+
+def check(version, wav, d) -> int:
     for f in ("const", "vad", "audio_enhancer"):
         (d / f"{f}.py").write_bytes(urllib.request.urlopen(URL.format(version, f), timeout=20).read())
     load(f"{B}.const", d / "const.py")
@@ -66,6 +76,9 @@ def main() -> int:
             after = heard()
             print(f"a short question: {before} s before, {after} s with bob_voice")
             ok["a short question is noticed"] = after is not None and after < 5
+    for f, holds in HOLDS.items():
+        text = urllib.request.urlopen(URL.format(version, "x").replace("assist_pipeline/x", f), timeout=20).read().decode()
+        ok[f"hearing him out: {f}"] = all(h in text for h in holds)
     for what, good in ok.items():
         print("ok  " if good else "FAIL", what)
     return 0 if all(ok.values()) else 1

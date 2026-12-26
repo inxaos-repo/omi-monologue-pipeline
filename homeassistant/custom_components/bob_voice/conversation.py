@@ -14,7 +14,8 @@ from homeassistant.helpers import intent
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import CONF_DEVICE, PATH, TIMEOUT_S
+from . import hear_out
+from .const import CONF_DEVICE, DOMAIN, HEARING_PATH, PATH, TIMEOUT_S
 
 _LOGGER = logging.getLogger(__name__)
 _TIMER_WORD = re.compile(r"\btimers?\b", re.IGNORECASE)
@@ -42,6 +43,27 @@ def _not_a_plain_timer(result) -> bool:
     )
 
 
+def tell_hearing(hass: HomeAssistant, satellite: str, speaking: bool) -> None:
+    """He goes on after a pause: another device that thinks he has finished doesn't talk over him. Never waited for; an older omi-ingest says 404."""
+    entry = next(iter(hass.config_entries.async_loaded_entries(DOMAIN)), None)
+    if entry is None:
+        return
+
+    async def post() -> None:
+        try:
+            async with async_get_clientsession(hass).post(
+                entry.data[CONF_URL].rstrip("/") + HEARING_PATH,
+                json={"satellite": satellite, "speaking": speaking},
+                headers={"Authorization": f"Bearer {entry.data[CONF_TOKEN]}"},
+                timeout=aiohttp.ClientTimeout(total=2),
+            ):
+                pass
+        except (aiohttp.ClientError, TimeoutError):
+            _LOGGER.debug("omi-ingest didn't take the hint")
+
+    hass.async_create_background_task(post(), "bob_voice hearing")
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -64,6 +86,18 @@ class BobConversationEntity(
         self.entry = entry
         self._attr_unique_id = entry.entry_id
 
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Questions for this agent are heard out."""
+        await super().async_added_to_hass()
+        hear_out.agents.add(self.entity_id)
+
+    @override
+    async def async_will_remove_from_hass(self) -> None:
+        """Home Assistant decides alone again."""
+        hear_out.agents.discard(self.entity_id)
+        await super().async_will_remove_from_hass()
+
     @property
     @override
     def supported_languages(self) -> list[str] | Literal["*"]:
@@ -82,6 +116,9 @@ class BobConversationEntity(
         chat_log: conversation.ChatLog,
     ) -> conversation.ConversationResult:
         """Answer one sentence."""
+        if hear_out.gave_up.get():  # "Could you pull up the... never mind."
+            hear_out.gave_up.set(False)
+            return self._result(user_input, chat_log, "", False)
         # The timers live on the speaker itself, so HA handles those; everything else is Bob's.
         if _TIMER_WORD.search(user_input.text):
             response = await conversation.async_handle_intents(

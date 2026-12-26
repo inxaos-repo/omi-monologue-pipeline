@@ -87,3 +87,19 @@ async def test_names_the_satellite(hass, agent, omi):
     await say(hass, "hello", satellite_id="assist_satellite.pinevoice")
     await say(hass, "hello")
     assert [c[0]["satellite"] for c in omi.calls] == ["assist_satellite.pinevoice", None]
+
+
+async def test_never_mind_after_half_a_sentence_is_silent(hass, agent, omi):
+    from custom_components.bob_voice import hear_out
+    assert "conversation.bob_voice" in hear_out.agents
+    hear_out.gave_up.set(True)
+    assert (await say(hass, "Could you pull up the... never mind."))[0] == "" and not omi.calls
+    await say(hass, "hello")
+    assert len(omi.calls) == 1  # only that one
+
+
+async def test_the_hint_never_disturbs(hass, agent, omi):
+    from custom_components.bob_voice.conversation import tell_hearing
+    tell_hearing(hass, "assist_satellite.p", True)  # this omi-ingest answers 404
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not omi.calls
