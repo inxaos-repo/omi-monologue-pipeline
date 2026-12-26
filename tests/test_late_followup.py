@@ -164,3 +164,13 @@ def test_the_turn_counts_on(v, monkeypatch, k, n):
 
 def test_hey_bob_starts_again(v, monkeypatch):
     seen = []; o = turns.start; monkeypatch.setattr(turns, "start", lambda *a, **kw: seen.append(o(*a, **kw)) or seen[-1]); hears(v, monkeypatch, 2.0, "Hey Bob, what time does the concert start?"); assert not seen[-1].get("followup_unsure")
+
+
+@pytest.mark.parametrize("known_before", [True, False])
+@pytest.mark.parametrize("text,wanted", [("The weather tonight is mild. He went home early.", 0), ("Hey Bob, what time does the concert start?", 1)])
+def test_a_late_piece_of_the_window_before(v, monkeypatch, text, wanted, known_before):
+    """The next window was open already, so its stamp was forgotten: it passed for a "Hey Bob", with every right that has, and the count began again."""
+    m = monkeypatch; v.S = int(v.S); assert opens(m, v, 56.75); first = 56.898
+    if known_before: assert followup.is_mark(PHONE, int(v.at(first) * 1000)); assert opens(m, v, 62.0, ASKS)
+    else: assert opens(m, v, 62.0, ASKS)
+    piece(m, v, 57.0, 61.0, 63.5, text, first); looks(m, v, 64, 65, 67, 70, 76); assert len(asked(v)) == wanted and not any("Sorry" in x for x in spoken(v))

@@ -25,6 +25,7 @@ from . import clock, guests, ledger, recent, voices
 _lock = threading.Lock()
 _win: dict = {}     # device -> window state
 _opened: dict = {}  # device -> {"at": when we told it that the window is open, "mark": the wake time the app put on that recording}
+_before: dict = {}  # device -> the same of the windows before, 10 minutes: pieces of them can still come, and are no "Hey Bob" either
 _reply: dict = {}   # device -> {"turn_id", "text", "source"} for the reply now queued/playing
 
 END_RE = re.compile(r"^\W*(?:ok(?:ay)?\W+|cool\W+|great\W+|perfect\W+|alright\W+)*(?:thanks?(?: you)?(?: bob)?|thank you(?: bob)?|cheers"
@@ -91,6 +92,7 @@ def on_played(tr: dict) -> dict | None:
          "reply_question": text.rstrip().endswith("?"), "opened_at": time.time()}
     with _lock:
         _win[dev] = w
+        _before[dev] = [o for o in [*_before.get(dev, []), *([_opened[dev]] if dev in _opened else [])] if time.time() - o["at"] < 600]
         _opened[dev] = {"at": time.time(), "mark": None, "his": None}
     ledger.log("open", "followup-window", turn_id=w["parent_turn_id"], conversation_id=w["conversation_id"],
                device=dev, until=round(w["until"], 3), window_s=_f("OMI_FOLLOWUP_WINDOW_S", "8"))
@@ -147,14 +149,21 @@ def is_mark(device: str, wake_ms) -> bool:
     if not wake_ms:
         return False
     with _lock:
-        o = _opened.get(device)
-        if not o:
-            return False
-        if o["mark"] is None:
-            t = float(wake_ms) / 1000
-            if -0.3 <= (clock.ours(device, t) or 0) - o["at"] <= 1.0 or -0.3 <= t - o["at"] <= 1.0:
-                o["mark"] = int(wake_ms)
-        return o["mark"] == int(wake_ms)
+        return bool(o := _opened.get(device)) and _marks(device, o, wake_ms)
+
+
+def _marks(device: str, o: dict, wake_ms) -> bool:
+    if o["mark"] is None:
+        t = float(wake_ms) / 1000
+        if -0.3 <= (clock.ours(device, t) or 0) - o["at"] <= 1.0 or -0.3 <= t - o["at"] <= 1.0:
+            o["mark"] = int(wake_ms)
+    return o["mark"] == int(wake_ms)
+
+
+def past_mark(device: str, wake_ms) -> bool:
+    """The recording of a window before this one."""
+    with _lock:
+        return bool(wake_ms) and any(_marks(device, o, wake_ms) for o in _before.get(device, []))
 
 
 def not_his(device: str, c: dict) -> bool:
@@ -316,6 +325,9 @@ ANSWER = re.compile(r"\W*(?:(?:yes|yeah|yep|yup|no|nope|nah|sure|ok|okay|please|
 def reply(device: str, cs: list[dict], w: dict) -> dict | None:
     """The recording of the window has a wake time of its own, so it comes in like a "Hey Bob" (`w`, from recent.find_wake). It is a reply to what Bob asked.
     -> None: not such a recording. {}: nothing to do. Else the turn, with "reply": {"ok": is it for Bob, "asked": Bob had asked something, "end": he ends it}."""
+    if not is_mark(device, w.get("wake_ms")) and past_mark(device, w.get("wake_ms")):
+        called = any(recent.has_wake(c.get("text") or "") for c in cs if not c.get("preroll") and c.get("wake_ms") == w["wake_ms"])
+        return None if called else {}  # it came in late, and Bob has answered meanwhile
     if not is_mark(device, w.get("wake_ms")) or said_wake(device, cs):
         return None
     with _lock:
@@ -374,4 +386,4 @@ def all_states() -> dict:
 
 def reset() -> None:
     with _lock:
-        _win.clear(); _reply.clear(); _opened.clear(); _told.clear()
+        _win.clear(); _reply.clear(); _opened.clear(); _before.clear(); _told.clear()
