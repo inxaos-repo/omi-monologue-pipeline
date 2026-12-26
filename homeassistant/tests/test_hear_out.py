@@ -192,6 +192,29 @@ def test_he_goes_on_while_it_is_still_being_transcribed():
     assert r.text == "Could you pull up the... Bob Voice Research Plan."
 
 
+@pytest.mark.parametrize("slow", [1.6, 2.5, 4.0])
+def test_he_goes_on_and_finishes_while_the_first_half_is_transcribed(slow):
+    """Was: only the half went to Bob, from about 1.6 s of transcription time."""
+    r = go([(0.3, 0), (2.0, 1), (0.8, 0), (0.7, 2), (30, 0)], PLAN, slow=slow)
+    assert r.text == "Could you pull up the... Bob Voice Research Plan."
+
+
+@pytest.mark.parametrize("fails", [2, 3])
+def test_the_second_transcription_fails(fails):
+    """Was: the whole question ended in an error. Now the first half is kept."""
+    r, n = Room([(0.3, 0), (2.0, 1), (1.7, 0), (1.6, 2), (20, 0)], PLAN, whole={(1, 2): "Could you"}), [0]
+    real = r.stt.async_process_audio_stream
+
+    async def flaky(metadata, stream):
+        n[0] += 1
+        if n[0] == fails:
+            raise OSError("gone")
+        return await real(metadata, stream)
+    r.stt.async_process_audio_stream = flaky
+    assert listening.install() and hear_out.install()
+    assert asyncio.run(r.hear()) == PLAN[1] and n[0] == fails
+
+
 def test_the_whole_piece_lost_the_new_part():
     r = go([(0.3, 0), (2.0, 1), (1.7, 0), (1.6, 2), (20, 0)], PLAN, whole={(1, 2): "Could you pull up"})
     assert r.text == "Could you pull up the Bob Voice Research Plan."
@@ -260,7 +283,8 @@ def test_a_different_home_assistant_changes_nothing(monkeypatch, caplog):
 
 @pytest.mark.parametrize("text,half", [
     ("skip to the...", True), ("Resume my music on the...", True), ("Show me the K2 on...", True), ("you should have a...", True), ("could you pull up the...", True), ("Did you pull up the...", True),
-    ("Turn off the", True), ("Tell me about my", True), ("Turn it on.", False), ("Turn on the light", False), ("What's the volume?", False), ("Who is it by?", False), ("Play jazz.", False), ("", False)])
+    ("Turn off the", True), ("Tell me about my", True), ("Turn it on.", False), ("Turn on the light", False), ("What's the volume?", False), ("Who is it by?", False), ("Play jazz.", False), ("", False),
+    ("What are you waiting for", False), ("What is it for.", False), ("Hey Bob, where is this going to", False), ("What is in the", True), ("What is it for...", True), ("Set a timer for", True), ("Tell me what it is for", True)])
 def test_half_a_sentence(text, half):
     assert hear_out.cut_off(text) == half
 
@@ -271,3 +295,5 @@ def test_the_server_uses_the_same_words():
     if not m:
         pytest.skip("this omi-ingest doesn't join pieces yet")
     assert eval(m[1]) == hear_out._NEVER_LAST  # noqa: S307
+    m = re.search(r'^_ASKS, _MAY_BE_LAST = re.compile\(r"(.*?)", re.I\), (\{.*?\})$', src, re.M)
+    assert m and m[1] == hear_out._ASKS.pattern and eval(m[2]) == hear_out._MAY_BE_LAST  # noqa: S307

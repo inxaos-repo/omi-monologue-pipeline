@@ -22,6 +22,8 @@ MOST_S = 30.0
 
 # the same list as omi-ingest's recent.cut_off(); tests/test_hear_out.py compares the two
 _NEVER_LAST = {"the", "a", "an", "to", "of", "for", "by", "with", "into", "from", "my", "and", "or", "but", "at"}
+# "What is it for." is finished: after a question word these may be last
+_ASKS, _MAY_BE_LAST = re.compile(r"^\W*(?:hey bob\W+)?(?:what|who|where|which|how|when|why)\b", re.I), {"for", "to", "of", "at"}
 _GAVE_UP = re.compile(r"(?:\.\.\.|\u2026|[.,!?-])\s*(?:(?:oh|no|ah|uh|um|bob|actually)[\s,.]+)*(?:never\s?mind|forget (?:it|about it|that)|stop|cancel(?: that)?)\W*$", re.I)
 
 agents: set[str] = set()  # Bob's conversation entities
@@ -35,7 +37,7 @@ def cut_off(text: str) -> bool:
     if t.endswith(("...", "\u2026")):
         return True
     words = re.findall(r"[\w']+", t.lower())
-    return bool(words) and words[-1] in _NEVER_LAST and not t.endswith(("?", "!"))
+    return bool(words) and words[-1] in _NEVER_LAST and not t.endswith(("?", "!")) and not (words[-1] in _MAY_BE_LAST and _ASKS.match(t))
 
 
 def is_given_up(text: str) -> bool:
@@ -140,17 +142,21 @@ async def _hear_out(turn: _Turn, ask, stream, ok, result_type):
             turn.waiting = True
             _LOGGER.debug("Half a sentence, listening on")
             paused = await pause()
-            if not turn.resumed:
+            if not paused and not turn.resumed:  # paused but not "resumed": he went on and finished while the first half was still being transcribed
                 break
             turn.waiting = turn.resumed = False
             turn.quiet = 0.0
             sound, since = bytes(buf), bytes(buf[mark:])
             mark = len(sound)
-            whole = await ask(_one(sound))
-            if not good(whole) or len(whole.text.split()) <= len(result.text.split()):  # the new part got lost: on its own then
-                part = await ask(_one(since))
-                if good(part):
-                    whole = result_type(f"{result.text.rstrip(' .\u2026')} {part.text.strip()}", ok)
+            try:
+                whole = await ask(_one(sound))
+                if not good(whole) or len(whole.text.split()) <= len(result.text.split()):  # the new part got lost: on its own then
+                    part = await ask(_one(since))
+                    if good(part):
+                        whole = result_type(f"{result.text.rstrip(' .\u2026')} {part.text.strip()}", ok)
+            except Exception as err:  # noqa: BLE001 - the first half is better than no question at all
+                _LOGGER.warning("The rest of the sentence can't be transcribed: %r", err)
+                break
             result = whole if good(whole) else result
             if not paused:
                 break
