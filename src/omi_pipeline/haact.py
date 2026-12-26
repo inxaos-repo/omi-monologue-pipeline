@@ -437,6 +437,11 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         st = states() if hagate.needs_states(domain) or agent != "main" and domain not in hagate.NO_PRINTER else None
     except Exception:
         st = None
+    if agent != "main" or path == "fast":
+        from . import offvoice
+        if hits := offvoice.reached(domain, service, ents, st, data):
+            write({**base, "result": "refused: off by voice", "off_voice": hits})
+            return {"ok": False, "off_voice": True, "error": offvoice.refusal(hits)}
     from . import garage
     door = garage.allowed(domain, service, ents, data, agent, device)
     g = None if door else gate(domain, service, ents, st, agent=agent if path != "fast" else "voice", data=data,
@@ -817,6 +822,15 @@ def fuzzy_resolve(phrase: str, cands: list[dict], cmd: dict) -> tuple[list[str] 
     return None, f"weak match '{phrase}' ~ {eid} ({top:.2f}); confirm with Damon before acting"
 
 
+_LAMP = re.compile(r"\b(?:lights?|lamps?|lighting|lanterns?|bulbs?|led)\b")
+_THING = re.compile(r"\b(?:plugs?|outlets?|sockets?|pumps?|heaters?|heat|timer|hose|fans?)\b")
+
+
+def _no_lamp(s: dict) -> bool:
+    names = " | ".join(_names(s)) or _norm(s["entity_id"].split(".", 1)[1].replace("_", " "))
+    return not s["entity_id"].startswith("light.") and bool(_THING.search(names)) and not _LAMP.search(names)
+
+
 def resolve(cmd: dict, st: list[dict]) -> tuple[list[str] | None, str | None]:
     """-> (entities, None) or (None, fallback_reason). Exact unambiguous name match only."""
     doms = _domains_for(cmd)
@@ -830,23 +844,29 @@ def resolve(cmd: dict, st: list[dict]) -> tuple[list[str] | None, str | None]:
         return None, "no target"
     # 1) exact name match ("office lights" -> light.office_lights). Lights beat switches with the same
     #    name (HA often exposes a relay as both); an object id equal to the phrase beats "_2" copies.
+    #    What he said to the letter comes first, then the same without "all" / "all the", then one more or less "s":
+    #    "garden lights" is the group of that name, not the single "Garden Light".
     phrase = " ".join(w for w in re.findall(r"[a-z0-9]+", raw.lower().replace("'", "")) if w not in ("the", "my", "a"))
-    variants = {phrase, re.sub(r"s$", "", phrase), phrase + "s"}
-
-    # 0) an HA entity alias / registry name equal to the phrase wins outright ("media room receiver" ->
-    #    the Yamaha, never an offline Onkyo copy). Only available entities are candidates.
-    al = [s for s in cands if any(_norm(a) in variants for a in s.get("_aliases") or [])]
-    if len(al) == 1:
-        return [al[0]["entity_id"]], None
+    less = re.sub(r"^all (?:of )?(?=\w)", "", phrase)
+    if re.search(r"\b(?:lights?|lamps?)\b", phrase):  # a plug, a pump or a timer is no lamp, unless its own name says so
+        cands = [s for s in cands if not _no_lamp(s)]
 
     def nm(s):
-        return " ".join(re.findall(r"[a-z0-9]+", str((s.get("attributes") or {}).get("friendly_name", "")).lower().replace("'", "")))
-    for dom in doms:
-        ex = [s for s in cands if s["entity_id"].startswith(dom + ".") and
-              (nm(s) in variants or s["entity_id"].split(".", 1)[1].replace("_", " ") in variants)]
-        if ex:
-            oid = [s for s in ex if s["entity_id"].split(".", 1)[1].replace("_", " ") in variants]
-            return [(oid or ex)[0]["entity_id"]], None
+        return _norm((s.get("attributes") or {}).get("friendly_name"))
+
+    def oid(s):
+        return s["entity_id"].split(".", 1)[1].replace("_", " ")
+    for want in ({phrase}, {less}, {less + "s", *([] if less != phrase else [re.sub(r"s$", "", phrase)])}):  # "all the driveway lights" isn't one "Driveway Light"
+        # an HA entity alias / registry name equal to the phrase wins outright ("media room receiver" ->
+        # the Yamaha, never an offline Onkyo copy). Only available entities are candidates.
+        al = [s for s in cands if any(_norm(a) in want for a in s.get("_aliases") or [])]
+        if len(al) == 1:
+            return [al[0]["entity_id"]], None
+        for dom in doms:
+            ex = [s for s in cands if s["entity_id"].startswith(dom + ".") and (nm(s) in want or oid(s) in want)]
+            if ex:
+                return [next((s for s in ex if oid(s) in want), ex[0])["entity_id"]], None
+    phrase = less
 
     def hay(s):
         n = str((s.get("attributes") or {}).get("friendly_name", "")).lower()
@@ -854,6 +874,11 @@ def resolve(cmd: dict, st: list[dict]) -> tuple[list[str] | None, str | None]:
         return re.sub(r"[^a-z0-9 ]", " ", f"{s['entity_id'].split('.', 1)[1].replace('_', ' ')} {n} {extra}")
     ws = [w.rstrip("s") for w in words]
     hits = [s for s in cands if all(re.search(rf"\b{re.escape(w)}", hay(s)) for w in ws)]
+    from . import offvoice
+    if hits and not re.search(r"\b(?:pumps?|heaters?|emergency|aux\w*)\b", phrase):  # "the thermostat" isn't its emergency heat, though no other switch has that word
+        hits = [s for s in hits if not offvoice.is_off(s["entity_id"], s)]
+        if not hits:
+            return None, f"no entity for '{raw}'"  # and nothing that merely sounds like it
     if not hits:
         fz, why = fuzzy_resolve(phrase, cands, cmd)
         if fz:
@@ -913,10 +938,16 @@ def fast(cmd: dict, *, device: str | None, turn_id: str | None, transcript: str 
     if cmd.get("targets"):
         return _fast_multi(cmd, device=device, turn_id=turn_id, transcript=transcript, caller=caller, st=st,
                            source_event=source_event)
+    from . import offvoice
+    who = dict(device=device, turn_id=turn_id, transcript=transcript)
+    if cmd["action"] in ("turn_on", "turn_off") and offvoice.named(cmd.get("target") or ""):
+        return _off_voice(f"homeassistant.{cmd['action']}", [], who)
     ents, why = resolve(cmd, st)
     if not ents:
         return {"handled": False, "fallback_reason": why}
     dom, svc, data, spoken = plan(cmd, ents, st)
+    if any(offvoice.is_off(e, s) for s in st if (e := s.get("entity_id")) in ents):  # said at once, also when it is off already
+        return _off_voice(f"{dom}.{svc}", ents, who)
     if gate(dom, svc, ents, st, private=_private(device)):
         return {"handled": False, "fallback_reason": "gated"}
     from . import ledger
@@ -934,6 +965,14 @@ def fast(cmd: dict, *, device: str | None, turn_id: str | None, transcript: str 
                 "service": f"{dom}.{svc}", "entities": ents}
     return {"handled": True, "ok": True, "spoken": spoken, "service": f"{dom}.{svc}", "entities": ents,
             "data": data, "context_id": r.get("context_id")}
+
+
+def _off_voice(service: str, ents: list[str], who: dict) -> dict:
+    from . import offvoice
+    domain, svc = service.split(".")
+    write({"source": "bob_voice_fast", "path": "fast", "agent": "voice", "user": "bob", **who, "domain": domain, "service": svc, "entities": ents,
+           "data": {}, "result": "refused: off by voice", "off_voice": ents})
+    return {"handled": True, "ok": False, "off_voice": True, "error": "off by voice", "spoken": offvoice.LINE, "service": service, "entities": ents}
 
 
 def _areas(st: list[dict]) -> list[str]:
@@ -970,6 +1009,15 @@ def _fast_multi(cmd: dict, *, device, turn_id, transcript, caller, st, source_ev
     if not res:
         return {"handled": False, "fallback_reason": why}
     ents = [e for _, es in res for e in es]
+    from . import offvoice
+    off = [e for e in ents if offvoice.is_off(e, next((s for s in st if s.get("entity_id") == e), None))]
+    if off:  # "the aquarium lights and the pump": the lights, and one line about the pump
+        no = _off_voice(f"homeassistant.{cmd['action']}", off, dict(device=device, turn_id=turn_id, transcript=transcript))
+        rest = [t for t, es in res if not set(es) & set(off)]
+        if not rest:
+            return no
+        r = _fast_multi({**cmd, "targets": rest}, device=device, turn_id=turn_id, transcript=transcript, caller=caller, st=st, source_event=source_event)
+        return {**r, "spoken": f"{r['spoken']} The other one is off by voice. It works in the app."} if r.get("handled") else r
     for e in ents:
         if gate(e.split(".")[0], cmd["action"], [e], st, private=_private(device)):
             return {"handled": False, "fallback_reason": "gated"}
