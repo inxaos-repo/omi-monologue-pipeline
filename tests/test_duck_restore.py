@@ -61,7 +61,8 @@ def dip(d="omi-phone", n=1):
 
 
 @pytest.mark.parametrize("touch", [False, True])
-def test_the_1020_turn_restores_though_ha_still_shows_the_old_level(ha, touch):
+def test_the_1020_turn_restores_though_ha_still_shows_the_old_level(ha, touch, monkeypatch):
+    monkeypatch.setenv("OMI_DUCK_AUDIBLE_S", "0")  # the wait for the new song has its own tests: test_new_song.py
     ha.lag, ha.touch = 1.0, touch
     dip()
     assert ha.real == 0.14 and ha.shown == 0.69

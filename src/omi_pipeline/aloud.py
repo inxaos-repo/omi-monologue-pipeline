@@ -49,7 +49,7 @@ _one: dict[str, threading.Lock] = {}  # player -> one announcement at a time
 said: list[dict] = []  # {room, text, t0, end}: what was said through big speakers, end None = now
 
 
-NUMBERS = {"of": 80, "max": 0.82, "steps": 7, "above": 3, "least": 15, "fade_ms": 30, "fade_most_ms": 500, "listen": None, "before": None, "voice": None, "fade": None}
+NUMBERS = {"of": 80, "max": 0.82, "steps": 7, "above": 3, "least": 15, "fade_ms": 30, "fade_most_ms": 500, "listen": None, "before": None, "voice": None, "fade": None, "rise": None, "rise_ms": 80}
 
 
 def _checked(room: str, c: dict) -> dict:
@@ -145,6 +145,12 @@ def fade(volume: str) -> tuple[float, float, float] | None:
     return (_step(c, "fade"), float(c.get("fade_ms", 30)) / 1000, float(c.get("fade_most_ms", 500)) / 1000) if c and c.get("fade") else None
 
 
+def rise(volume: str) -> tuple[float, float] | None:
+    """How it comes back: (largest step, seconds between two). None = in one step."""
+    c = next((c for c in rooms().values() if c["volume"] == volume), None)
+    return (_step(c, "rise"), float(c.get("rise_ms", 80)) / 1000) if c and c.get("rise") else None
+
+
 def voice_level(c: dict, his: float) -> float:
     of, most = float(c.get("of", 80)), float(c.get("max", 0.82))
     if c.get("voice") is None:
@@ -198,7 +204,7 @@ def start(t: dict, text: str, done, told: bool = False, may=None) -> threading.T
     mine = _wait(text, told or "since" in t)  # "Paused." after a restart is worth nothing
 
     def work():
-        nonlocal t, key
+        nonlocal t, key, text
         began, res = asked, "not sent"
         try:
             with _lock:
@@ -215,7 +221,12 @@ def start(t: dict, text: str, done, told: bool = False, may=None) -> threading.T
                 if not res:
                     res = "overtaken" if _gone_on(t, asked) else "not sent" if not _fits(t) else None
                 if not res:
-                    if (lvl := duck.before_clip(t["volume"], _step(t, "before"), lambda his: voice_level(t, his))) is not None:
+                    from . import late
+                    if (true := late.now(text)) != text and ready(true, t.get("tts", TTS)):  # it happened while this waited
+                        text = true
+                    # after a skip the old song is still in the speakers: the music isn't turned up for "Skipped.", and Bob speaks over the quiet music
+                    before = None if duck.changing(t["volume"], 5) and len(text.split()) <= 3 else _step(t, "before")
+                    if (lvl := duck.before_clip(t["volume"], before, lambda his: voice_level(t, his))) is not None:
                         t["level"] = lvl  # he may have turned the knob since
                     res = _send(t, text, mine) if may is None or may() else "overtaken"
         except Exception as e:  # noqa: BLE001

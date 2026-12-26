@@ -686,6 +686,20 @@ def _settled(entity: str) -> bool:
         time.sleep(0.05)
 
 
+def _happened(svc: str, data: dict, before) -> bool:
+    """Does the player show by now what was asked of it?"""
+    from . import duck
+    s = duck._get(data["entity_id"]) or {}
+    if svc == "media_play":
+        return s.get("state") == "playing"
+    if svc in ("media_pause", "media_stop"):
+        return s.get("state") in ("paused", "idle", "off")
+    if svc in ("media_next_track", "media_previous_track"):
+        return s.get("state") == "playing" and bool(before) and track(s) != before
+    v = (s.get("attributes") or {}).get("volume_level")
+    return svc == "volume_set" and v is not None and abs(v - data["volume_level"]) < 0.02
+
+
 def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, transcript: str | None = None,
             volume_player: str | None = None, room_player: str | None = None) -> dict:
     """Run cmd on the active player; a room's own `room_player` comes first while it plays, and its
@@ -730,18 +744,22 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
                 return {"ok": False, "error": "group with a receiver", "entity": player["entity_id"],
                         "spoken": "That's playing on several speakers, the receiver too, so I left it. Name the one to turn up."}
         svc, data, spoken = plan(cmd, player)
-        from . import haact  # logged + context-attributed as bob_voice_fast
+        from . import haact, late  # logged + context-attributed as bob_voice_fast
         d = {k: v for k, v in data.items() if k != "entity_id"}
         r = haact.call("media_player", svc, d, entities=[data["entity_id"]], path="fast", device=device,
                        turn_id=turn_id, transcript=transcript)
         if r.get("replaced"):
             return {"ok": True, "replaced": True, "entity": data["entity_id"], "spoken": "I left that, because you asked for something else after it."}
         if r.get("unknown"):
-            return {"ok": False, "sent": True, "error": r["error"], "entity": data["entity_id"], "spoken": "I sent that, but the player hasn't answered yet."}
+            say = late.line("I sent that, but the player hasn't answered yet.", lambda: _happened(svc, data, track(player)), spoken)
+            if say != spoken:
+                return {"ok": False, "sent": True, "error": r["error"], "entity": data["entity_id"], "spoken": say}
+            r = {**r, "ok": True}
         if not r.get("ok"):
             raise RuntimeError(r.get("error") or "call failed")
         if svc in ("media_pause", "media_stop") and not _settled(data["entity_id"]):
-            return {"ok": False, "sent": True, "error": "still shown as playing", "service": f"media_player.{svc}", "entity": data["entity_id"], "spoken": "I sent that, but it still shows as playing."}
+            return {"ok": False, "sent": True, "error": "still shown as playing", "service": f"media_player.{svc}", "entity": data["entity_id"],
+                    "spoken": late.line("I sent that, but it still shows as playing.", lambda: _happened(svc, data, None), spoken)}
         if svc == "volume_set":
             musicmove.new_level(data["entity_id"], data["volume_level"])
             if cmd["cmd"] != "volume_set":  # for "another 10"

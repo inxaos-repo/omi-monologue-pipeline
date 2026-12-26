@@ -359,6 +359,8 @@ def _patience(domain: str, service: str, data: dict | None = None) -> float:
         return env.num("OMI_HASS_SLOW_S", "42") + len(str((data or {}).get("message") or "")) / 9
     if (domain, service) in _BLOCKING or domain in ("tts", "script"):
         return env.num("OMI_HASS_SLOW_S", "42")  # the tool itself waits 50 s, the gateway 60 s
+    if (domain, service) == ("media_player", "media_play"):  # the receiver took 5.3, 5.7 and 9.2 s to start from idle (12-24 to 12-26)
+        return env.num("OMI_HASS_START_S", "12")
     return env.num("OMI_HASS_TIMEOUT_S", "5")
 
 
@@ -493,6 +495,7 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
         if r.get("ok") or r.get("unknown"):
             duck.on_volume_call(ents, service, data, before=False)
             media.on_call(ents, service)
+            duck.on_change(ents, service)
             if service == "volume_set" and path != "fast":
                 from . import musicmove
                 for e in ents:
@@ -964,8 +967,11 @@ def fast(cmd: dict, *, device: str | None, turn_id: str | None, transcript: str 
     r = call(dom, svc, data, entities=ents, path="fast", device=device, turn_id=turn_id,
              transcript=transcript, caller=caller)
     if not r.get("ok"):
-        return {"handled": True, "ok": False, "error": r.get("error"), 
-                "spoken": "I sent that, but Home Assistant hasn't answered yet." if r.get("unknown") else "Couldn't reach Home Assistant.",
+        from . import late
+        want = {"turn_on": "on", "turn_off": "off"}.get(svc)
+        there = lambda: bool(want) and all((state_of(e) or {}).get("state") == want for e in ents)  # noqa: E731
+        return {"handled": True, "ok": False, "error": r.get("error"),
+                "spoken": late.line("I sent that, but Home Assistant hasn't answered yet.", there, spoken) if r.get("unknown") else "Couldn't reach Home Assistant.",
                 "service": f"{dom}.{svc}", "entities": ents}
     return {"handled": True, "ok": True, "spoken": spoken, "service": f"{dom}.{svc}", "entities": ents,
             "data": data, "context_id": r.get("context_id")}

@@ -410,6 +410,8 @@ def take_back(item_id: str) -> bool:
 
 
 def _render(item: dict) -> None:
+    from . import late
+    item["text"] = late.now(item["text"])  # "hasn't answered yet" may be over by now
     prerender(item)
     if managed(item["device"]):
         threading.Thread(target=_follow, args=(item,), daemon=True, name="speak-follow").start()
