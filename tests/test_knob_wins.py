@@ -152,3 +152,22 @@ def test_he_turns_it_during_an_answer_and_a_second_one_waits(slow, at):
 
     def during(): p.during = None; later(at, turn, p, [30, 11]); later(at + 0.25, wake, OMI); later(at + 0.35, lambda: answer(p, "Two.", dev=OMI))
     p.during = during; answer(p).join(8); [t.join(5) for t in ts]; time.sleep(3.5); assert right(p, 48, [11]), p.hist
+
+
+@pytest.mark.parametrize("lag", [0.2, 0.4, 0.8])
+@pytest.mark.parametrize("pause", [0.2, 0.3, 0.34, 0.38, 0.45, 0.6])
+def test_he_pauses_in_the_middle_of_his_turn(ordered, pause, lag):
+    """Ours goes out, he goes on, and our correction goes over that: he was at 11 and got 45. The correction can be too late just like the first."""
+    p = ordered(57); wake(); time.sleep(0.1); p.lag = lag
+    for i, k in enumerate([50, 48, 45]):
+        if i == 2: threading.Thread(target=duck.on_turn_end, args=(T.PINE,), daemon=True).start()
+        p.steps(k); time.sleep(0.12)
+    time.sleep(pause)
+    for k in (30, 20, 11): p.steps(k); time.sleep(0.1)
+    time.sleep(1.8 + 3 * lag); assert p.n == 11, p.hist
+
+
+@pytest.mark.parametrize("last", [45, 60])
+def test_a_correction_that_nothing_follows_stays(ordered, last):
+    p = ordered(57); wake(); time.sleep(0.1); p.lag = 0.4; threading.Thread(target=duck.on_turn_end, args=(T.PINE,), daemon=True).start(); p.steps(last); time.sleep(3.5)
+    assert p.n == last and len(p.hist) < 8, p.hist

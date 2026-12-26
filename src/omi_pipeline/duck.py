@@ -262,6 +262,9 @@ def _his_after_all(s: dict) -> None:
                     return  # he is talking, and the music isn't louder than his level
                 d["level"] = x
                 _save()
+            else:  # he may have paused in the middle of his turn and go on now: then this one goes over his last clicks as well
+                n = _sent[e] = {"entity": e, "to": x, "bobs": s["bobs"], "end": time.time() + WAIT_S, "his": None}
+                _later(WAIT_S, _his_after_all, n)
         ok = _set(e, x, None, "his knob")
     _log(f"{e}: he had turned it to {x:.4g} just before {s['to']:.4g} went out; his level again ok={ok}")
 
