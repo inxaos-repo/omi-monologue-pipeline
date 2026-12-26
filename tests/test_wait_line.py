@@ -204,3 +204,13 @@ def test_the_phone_was_first_and_the_room_says_the_line(f, monkeypatch):
     from omi_pipeline import ledger
     ledger.admit("omi-wake", OMI, Q, key="p", ts=now, heard=now - 1.5, woke=now - 1.5); th.start(); time.sleep(0.15); r = say(f, Q, ago=1.5); th.join(5)
     assert r in LINES and until(lambda: f.said) and until(done) and f.said == [A] and f.ann == [] and got == []
+
+
+def test_the_music_stops_while_he_waits_and_only_one_says_a_line(f, monkeypatch):
+    """The phone sees that the small speaker can't say its line there any more, and says one. Then that speaker mustn't say one as well."""
+    got = beside(f, monkeypatch, LOFT); stop = threading.Timer(0.15, lambda: (setattr(f, "music", "paused"), f.push())); stop.start(); r = say(f, Q, ago=1.5); stop.join()
+    time.sleep(1.2); assert len(lines(got)) + (r in LINES) == 1, (got, r)
+
+
+def test_no_line_from_the_small_speaker_once_the_music_has_stopped(f):
+    f.agent(delay=1.2); stop = threading.Timer(0.2, lambda: (setattr(f, "music", "paused"), f.push())); stop.start(); r, _ = timed(f); stop.join(); assert r not in LINES and until(lambda: r == A or f.ann or f.said) and until(done)

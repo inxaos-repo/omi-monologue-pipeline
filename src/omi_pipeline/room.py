@@ -783,7 +783,7 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if not over.wait(after):
         t = _still_at_it(device, t0)
         with gate:
-            if t and not over.is_set() and not doubtful(text) and mode.speech_allowed() and is_private(device):
+            if t and not over.is_set() and aloud.own_line(where.room_of(device)) and not doubtful(text) and mode.speech_allowed() and is_private(device):
                 box["gone"] = True
                 _said_fillers[0] += 1
                 line = (LOOKING if _asks(text) else DOING)[_said_fillers[0] % 2]
