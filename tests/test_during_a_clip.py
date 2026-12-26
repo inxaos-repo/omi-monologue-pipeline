@@ -118,3 +118,33 @@ def test_what_waited_goes_before_the_next_clip(ma):
 def test_a_refused_announcement_holds_nothing_back(ma, monkeypatch):
     def no(*a): raise RuntimeError("no")
     monkeypatch.setattr(haact, "_default_call", no); haact.call("music_assistant", "play_announcement", {"message": "x"}, entities=[MA], path="fast"); assert clips._playing == []
+
+
+def fire(*cmds, gap=0.08, ent=MA):
+    ts = []
+    for c in cmds:
+        ts.append(threading.Thread(target=haact.call, args=("media_player", c), kwargs={"entities": [ent], "path": "fast"})); ts[-1].start(); time.sleep(gap)
+    return ts
+
+
+@pytest.mark.parametrize("n", range(5))
+def test_pause_then_skip_in_that_order(ma, n):
+    ma.talk(0.6); [t.join(3) for t in fire("media_pause", "media_next_track", "media_previous_track")]
+    assert [x for x in ma.log if x != "play_announcement"] == ["media_pause", "media_next_track", "media_previous_track"] and ma.lost == []
+
+
+RX = "media_player.rx"
+
+
+@pytest.mark.parametrize("how", ["named", "elsewhere"])
+def test_a_skip_never_switches_the_receiver_on_again(ma, monkeypatch, how):
+    from omi_pipeline import duck
+    monkeypatch.setenv("OMI_VOLUME_OF", '{"media_player.ma": "media_player.rx"}'); rx = {"entity_id": RX, "state": "on", "attributes": {}}; monkeypatch.setattr(duck, "_getter", lambda e: rx if e == RX else None)
+    ma.talk(0.5); t = fire("media_next_track")
+    if how == "named": haact.call("media_player", "turn_off", {}, entities=[RX], path="fast")
+    else: rx["state"] = "off"  # its own remote, or the button
+    t[0].join(3); assert "media_next_track" not in ma.log
+
+
+def test_a_command_for_the_receiver_itself_does_not_wait(ma, monkeypatch):
+    monkeypatch.setenv("OMI_VOLUME_OF", '{"media_player.ma": "media_player.rx"}'); ma.talk(0.5); t = time.time(); haact.call("media_player", "turn_off", {}, entities=[RX], path="fast"); assert time.time() - t < 0.1

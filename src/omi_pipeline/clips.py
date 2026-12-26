@@ -49,11 +49,25 @@ def _on(players: list[str]) -> list[dict]:  # under _cv
     return [c for c in _playing if any(c["player"] == p or c["player"] in groups.get(p, ()) or p in groups.get(c["player"], ()) for p in players)]
 
 
+def _behind(players: list[str]) -> list[dict]:  # under _cv
+    """The clips of a player whose receiver is named: switched off there, it is off."""
+    from . import duck
+    return [c for c in _playing if c["player"] not in players and duck.volume_of(c["player"]) in players]
+
+
+def _off(player: str) -> bool:
+    """The player's receiver has been switched off since, by whatever route: a skip would switch it on again."""
+    from . import duck
+    e = duck.volume_of(player)
+    s = duck._get(e) if e != player else None
+    return bool(s) and s.get("state") in ("off", "standby")
+
+
 def arrive(players: list[str], service: str) -> list[tuple[dict, int]]:
     """A command came in. -> what it has to wait for"""
     with _cv:
         on = _on(players)
-        for c in on:
+        for c in on + _behind(players):
             if service in _STATE:
                 c["seq"] += 1
                 _cv.notify_all()
@@ -98,8 +112,12 @@ def wait(held: list[tuple[dict, int]], most: float | None = None) -> str:
                     return "waiting"
                 left = min(left, rest)
             _cv.wait(min(left, 1.0))
+        mine = {id(c) for c, _ in held}
+        turn = time.monotonic() + 10  # "pause", then "skip": in the order he said them
+        while (h := next((h for h in _waiting if any(id(c) in mine for c, _ in h)), held)) is not held and (left := turn - time.monotonic()) > 0:
+            _cv.wait(left)
     time.sleep(float(os.environ.get("OMI_CLIP_AFTER_S", "0.3")))  # Music Assistant puts the volume back first
-    return "replaced" if any(c["seq"] != n for c, n in held) else "free"
+    return "replaced" if any(c["seq"] != n for c, n in held) or any(_off(c["player"]) for c, _ in held) else "free"
 
 
 def reset() -> None:  # tests

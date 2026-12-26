@@ -156,7 +156,8 @@ def _say(t: dict, text: str, asked: float) -> str:
         time.sleep(0.5)
     if not usable(t["room"]):  # guests or silent mode since then, or the music has stopped: Music Assistant would switch the player on for this
         return "not sent"
-    duck.before_clip(t["volume"], _step(t, "before"))
+    if (lvl := duck.before_clip(t["volume"], _step(t, "before"), lambda his: voice_level(t, his))) is not None:
+        t["level"] = lvl  # he may have turned the knob since
     rec = {"room": t["room"], "text": text, "t0": time.time(), "end": None}
     with _lock:
         said.append(rec)

@@ -4,6 +4,7 @@ the same Home Assistant user, so nothing tells them apart but their value and mo
 import json
 import threading
 import time
+from datetime import datetime, timezone
 
 import pytest
 
@@ -23,12 +24,25 @@ class Pair:
         self.n, self.state, self.track, self.saying, self.said, self.lost, self.hist, self.clip, self.during, self.after, self.late, self.broken = steps, "playing", 1, False, [], [], [], 0.2, None, None, False, False
         self.free = threading.Lock()
 
+    rx, at = "on", 0.0
+
     @property
     def v(self):
         return self.n / 80
 
+    @property
+    def seen(self):
+        return (self.n if self.shown is None else self.shown) / 80
+
+    lag, shown = 0.0, None  # Home Assistant shows and reports a level so much later
+
     def set(self, v, by="bob"):
-        self.n = round(v * 80); self.hist.append((by, self.n))
+        self.n = round(v * 80); self.hist.append((by, self.n)); n = self.n
+        if self.lag: threading.Timer(self.lag, self.tell, (n,)).start()
+        else: self.tell(n)
+
+    def tell(self, n):
+        self.shown, self.at = n, time.time()
         for e in (RX, MA):
             d = {"entity_id": e, "new_state": self.get(e)}; duck.on_level(d); volumes.on_state(d)
 
@@ -37,15 +51,15 @@ class Pair:
 
     def get(self, e):
         if e == MA:
-            return {"entity_id": MA, "state": self.state, "attributes": {"app_id": "music_assistant", "mass_player_type": "player", "media_title": str(self.track), "volume_level": int(self.v * 100 + 1e-9) / 100}}
-        return {"entity_id": RX, "state": "on", "attributes": {"volume_level": self.v}} if e == RX else {"entity_id": e, "state": "idle", "attributes": {}}
+            return {"entity_id": MA, "state": self.state, "attributes": {"app_id": "music_assistant", "mass_player_type": "player", "media_title": str(self.track), "volume_level": int(self.seen * 100 + 1e-9) / 100}}
+        return {"entity_id": RX, "state": self.rx, "last_updated": datetime.fromtimestamp(self.at, timezone.utc).isoformat(), "attributes": {"volume_level": self.seen}} if e == RX else {"entity_id": e, "state": "idle", "attributes": {}}
 
     def call(self, domain, svc, data, target):
         if svc == "volume_set":
             self.set(data["volume_level"])
         elif svc == "play_announcement":
             with self.free:
-                time.sleep(0.05); found = self.get(MA)["attributes"]["volume_level"]; self.saying = True; self.set(data["announce_volume"] / 100, "ma"); time.sleep(self.clip / 2)
+                time.sleep(0.05); found = int(self.v * 100 + 1e-9) / 100; self.saying = True; self.set(data["announce_volume"] / 100, "ma"); time.sleep(self.clip / 2)
                 if self.during: self.during()
                 time.sleep(self.clip / 2); self.saying = False; self.said.append((data["message"], data["announce_volume"]))
                 if self.late:
@@ -198,3 +212,70 @@ def test_pause_and_skip_during_the_answer(make, cmd, want):
 def test_a_restart_during_the_answer(make, monkeypatch):
     monkeypatch.setattr(duck, "AGAIN_S", 0.05); p = make(); wake(); key = duck.hold_voice(RX, 0.75, 1); duck.before_clip(RX, 0.6); p.set(0.75, "ma"); duck.reset(); monkeypatch.setattr(duck, "_getter", p.get)
     assert duck.recover() == 1 and until(lambda: p.n == 57); p.set(0.6, "ma"); assert until(lambda: p.n == 57) and key
+
+
+# --- the knob while he is heard, while the answer is prepared, and after a restart (review of 2026-12-25)
+LAGS = [0.0, 0.15, 0.4]
+
+
+@pytest.mark.parametrize("lag", LAGS)
+@pytest.mark.parametrize("his,voice", [(20, 23), (40, 43), (70, 66)])
+def test_the_knob_while_he_is_talking(make, lag, his, voice):
+    """Was: 20 went up to 48 and then 57."""
+    p = make(); p.lag = lag; wake(); time.sleep(lag + 0.05); p.hist.clear(); p.steps(his); time.sleep(lag + 0.05); answer(p).join(5); time.sleep(1.5 + 2 * lag)
+    assert p.n == his and volumes.last(RX) == pytest.approx(his / 80) and not duck._dips and not duck._owed
+    assert p.said[0][1] == round(max(voice, 0) / 80 * 100) if his < 70 else p.said[0][1] == 82
+    assert max(n for by, n in p.hist if by == "bob") <= his and 48 not in [n for by, n in p.hist if by == "bob"]
+
+
+@pytest.mark.parametrize("lag", LAGS)
+@pytest.mark.parametrize("his", [20, 40])
+def test_the_knob_while_the_answer_is_prepared(make, monkeypatch, lag, his):
+    p = make(); p.lag = lag; wake(); time.sleep(lag + 0.05)
+    monkeypatch.setattr(aloud, "ready", lambda *a: p.steps(his) or time.sleep(lag + 0.05) or True); answer(p).join(5); time.sleep(1.5 + 2 * lag)
+    assert p.n == his and p.said[0][1] == round((his + 3) / 80 * 100) and volumes.last(RX) == pytest.approx(his / 80)
+
+
+@pytest.mark.parametrize("his", [20, 40])
+def test_the_knob_so_late_that_we_cant_know_before_the_clip(make, monkeypatch, his):
+    """Home Assistant reports it 0.4 s later: the step up has gone out by then. His level still counts in the end."""
+    p = make(); wake(); p.lag = 0.4; p.clip = 1.2; monkeypatch.setattr(aloud, "ready", lambda *a: p.steps(his) or True); answer(p).join(5); time.sleep(2); assert p.n == his
+
+
+def test_a_held_button_that_passes_the_level_of_the_voice(make):
+    p = make(); wake(); [p.steps(n) for n in range(31, 73)]; answer(p).join(5); time.sleep(1.3); assert p.n == 72
+
+
+def test_the_knob_and_then_another_question_during_the_answer(make):
+    p = make(); wake(); p.steps(40); p.during = lambda: wake(OMI); th = answer(p); th.join(5); assert p.n == 30; duck.on_turn_end(OMI); assert until(lambda: p.n == 40)
+    time.sleep(1.2); assert p.n == 40
+
+
+def test_the_knob_and_an_answer_that_is_never_said(make, monkeypatch):
+    p = make(); wake(); p.steps(20); monkeypatch.setattr(aloud, "ready", lambda *a: False); answer(p).join(5); time.sleep(1.2); assert p.n == 20 and p.said == []
+
+
+def test_a_late_report_of_our_own_dip_is_not_his(make):
+    p = make(); p.lag = 0.5; wake(); answer(p).join(5); time.sleep(2.5); assert p.n == 57 and p.said[0][1] == 75 and ("bob", 48) in p.hist
+
+
+def test_a_late_put_back_during_the_next_question_is_not_his(make):
+    """The last answer's level comes back when he is already talking again."""
+    p = make(); wake(); answer(p).join(5); assert until(lambda: p.n == 57); wake(); ma_set(p, 47); assert duck._dips[RX]["orig"] == 0.7125; answer(p, "Two.").join(5); time.sleep(1.2); assert p.n == 57
+
+
+@pytest.mark.parametrize("lag", LAGS)
+@pytest.mark.parametrize("his", [[40], [20], [55, 52, 49, 48], [50, 40, 31, 30]])
+def test_the_knob_after_a_restart_is_his(make, monkeypatch, lag, his):
+    """Was: put back to 57 every 2 s, for up to 90 s."""
+    monkeypatch.setattr(duck, "AGAIN_S", 0.05); p = make(); wake(); duck.hold_voice(RX, 0.75, 1); duck.before_clip(RX, 0.6); p.set(0.75, "ma"); duck.reset(); monkeypatch.setattr(duck, "_getter", p.get)
+    p.lag = lag; assert duck.recover() == 1; assert until(lambda: p.n == 57); time.sleep(lag + 0.3); p.hist.clear()
+    for n in his: p.steps(n)
+    time.sleep(1.5 + lag); assert p.n == his[-1] and [x for x in p.hist if x[0] == "bob"] == []
+
+
+@pytest.mark.parametrize("lag", LAGS)
+def test_after_a_restart_the_end_of_the_clip_is_still_mended(make, monkeypatch, lag):
+    """More than 10 s later: Bob was still speaking, and Music Assistant puts the dip back."""
+    monkeypatch.setattr(duck, "AGAIN_S", 0.05); p = make(); wake(); duck.hold_voice(RX, 0.75, 1); p.set(0.75, "ma"); duck.reset(); monkeypatch.setattr(duck, "_getter", p.get)
+    p.lag = lag; duck.recover(); time.sleep(lag + 0.4); duck._after[RX]["end"] -= 30; ma_set(p, 30); assert until(lambda: p.n == 57)
