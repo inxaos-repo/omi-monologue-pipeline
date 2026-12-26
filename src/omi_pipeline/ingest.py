@@ -618,7 +618,7 @@ def make_handler(intake: Path, token: str | None, whisper_url: str | None = None
                                session_key=j.get("session_key"))
                 return self._reply(200, r)
             if u.path == "/v1/voice/hearing":
-                return self._hearing(body)
+                return self._hearing(self.rfile.read(n) if 0 < n <= 4096 else b"")
             if u.path == "/v1/voice/text-turn":
                 return self._text_turn(self.rfile.read(n) if 0 < n <= 4096 else b"")
             if u.path in ("/v1/mode", "/v1/mode/command", "/v1/surface"):
