@@ -475,6 +475,39 @@ def call(domain: str, service: str, data: dict | None = None, *, entities: list[
                     musicmove.new_level(e, data.get("volume_level"))
         return r
 
+    from . import clips
+    if domain in ("media_player", "music_assistant"):
+        if clips.is_clip(domain, service, data):
+            mine = clips.begin(ents, data)
+            r = {}
+            try:
+                r = send()
+            finally:
+                clips.end(mine, bool(r.get("unknown")), str(data.get("message") or ""))
+            return r
+        if held := clips.arrive(ents, service):
+            how = clips.wait(held, None if path == "fast" else float(os.environ.get("OMI_CLIP_TOOL_WAIT_S", "7")))  # a tool gives up after 10 s
+            if how == "waiting":
+                def later():
+                    try:
+                        if clips.wait(held) == "free":
+                            send()
+                        else:
+                            write({**base, "result": "not sent: replaced by a later command"})
+                    finally:
+                        clips.done(held)
+                threading.Thread(target=later, daemon=True, name="after-the-clip").start()
+                write({**base, "result": "waits for the end of an answer"})
+                return {"ok": False, "waiting": True, "error": WAITS}
+            if how == "free":
+                try:
+                    return send()
+                finally:
+                    clips.done(held)
+            clips.done(held)
+            if how == "replaced":
+                write({**base, "result": "not sent: replaced by a later command"})
+                return {"ok": False, "replaced": True, "error": "NOT SENT: another command for this player came after it."}
     if door:
         r = garage.move(service, ents[0], send)
         write({**base, "result": "door: " + r["message"], "door": r.get("door")})
@@ -506,6 +539,7 @@ def _send(base: dict, domain: str, service: str, data: dict, ents: list[str], ca
         return {"ok": False, "error": err}
 
 
+WAITS = "WAITING: Bob is still speaking on this player, and it ignores commands until he is done. It is sent right after that. Don't send it again, and don't say it is done."
 SENT = "SENT, RESULT UNKNOWN: Home Assistant got it and has not answered yet, so it was probably carried out. Don't send it again and don't say it failed; look at the state first."
 
 

@@ -96,9 +96,15 @@ def test_a_blocking_service_gets_the_time_it_needs(ha):
     ha.delay = 0.9; r = haact.call(*ANNOUNCE, entities=["media_player.y"], agent="main"); assert r["ok"] and r["context_id"] == "c1" and ha.got == 1
 
 
-def test_pause_does_not_wait_behind_an_announcement(ha):
+def test_an_announcement_does_not_hold_up_another_player(ha):
     ha.delay = 1.0; t = threading.Thread(target=haact.call, args=ANNOUNCE, kwargs={"entities": ["media_player.y"], "agent": "main"}); t.start(); time.sleep(0.2)
-    ha.delay = 0; t0 = time.time(); assert haact.call("media_player", "media_pause", {}, entities=["media_player.y"], agent="main")["ok"] and time.time() - t0 < 0.3; t.join()
+    ha.delay = 0; t0 = time.time(); assert haact.call("media_player", "media_pause", {}, entities=["media_player.z"], agent="main")["ok"] and time.time() - t0 < 0.3; t.join()
+
+
+def test_on_the_same_player_it_goes_after_it(ha):
+    """Music Assistant would throw it away and say it worked: test_during_a_clip.py."""
+    ha.delay = 1.0; t = threading.Thread(target=haact.call, args=ANNOUNCE, kwargs={"entities": ["media_player.y"], "agent": "main"}); t.start(); time.sleep(0.2)
+    ha.delay = 0; t0 = time.time(); assert haact.call("media_player", "media_pause", {}, entities=["media_player.y"], agent="main")["ok"] and time.time() - t0 > 0.7 and not t.is_alive()
 
 
 @pytest.mark.parametrize("mode,unknown", [("hang up", True), ("refuse", None), ("chatter", True)])

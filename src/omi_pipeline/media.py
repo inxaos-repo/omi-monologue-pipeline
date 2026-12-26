@@ -718,6 +718,8 @@ def execute(cmd: dict, device: str | None = None, turn_id: str | None = None, tr
         d = {k: v for k, v in data.items() if k != "entity_id"}
         r = haact.call("media_player", svc, d, entities=[data["entity_id"]], path="fast", device=device,
                        turn_id=turn_id, transcript=transcript)
+        if r.get("replaced"):
+            return {"ok": True, "replaced": True, "entity": data["entity_id"], "spoken": "I left that, because you asked for something else after it."}
         if r.get("unknown"):
             return {"ok": False, "sent": True, "error": r["error"], "entity": data["entity_id"], "spoken": "I sent that, but the player hasn't answered yet."}
         if not r.get("ok"):

@@ -1,10 +1,14 @@
 """Bob's answer through a room's own big speakers, while Music Assistant plays there.
 
-OMI_ROOM_VOICE = {"<room>": {"player": <Music Assistant player>, "volume": <what has the volume>, "tts": <tts entity>, "steps": 7, "of": 80, "max": 0.82}}.
+OMI_ROOM_VOICE = {"<room>": {"player": <Music Assistant player>, "volume": <what has the volume>, "tts": <tts entity>, "of": 80,
+                          "listen": 30, "before": 48, "voice": 60, "above": 3, "least": 15, "max": 0.82}}.
 Unset or {} = off: every answer comes from the speaker or phone, as before.
 
-Music Assistant mixes the clip over the music, sets the volume for it and then puts back what it found, and that is the level of the dip. So duck.py keeps the
-dip until the announcement is really over, and restores the level from before it. "steps" above that level is how loud Bob is; "max" is the most.
+Damon's levels for the Loft, in steps of the receiver (2026-12-25, after a demo at 57): the music goes to "listen" while he talks, to "before" just before the clip,
+and Bob speaks at "voice". Nothing of this raises the music: below 30 it stays, below 48 there is no step up. Bob is "above" his level by 3 steps, as in the demo, at
+most at "voice" and at least at "least"; with louder music as loud as that.
+Music Assistant mixes the clip over the music (18 dB quieter meanwhile), sets the volume for it and then puts back what it found, a step or two off. So duck.py keeps
+the dip until the announcement is really over, and restores the level from before the first dip.
 
 One answer, one speaker. Sent = never said anywhere else; only if it certainly wasn't sent does the old speaker say it.
 
@@ -54,6 +58,23 @@ def usable(room: str | None) -> dict | None:
     return c if c and not guests.on() and mode.speech_allowed() and _playing(c["player"]) else None
 
 
+def _step(c: dict, name: str) -> float | None:
+    return float(c[name]) / float(c.get("of", 80)) if c.get(name) is not None else None
+
+
+def listening_level(volume: str) -> float | None:
+    """While he talks: a room's own number for this receiver, None = the usual share of the level."""
+    return next((_step(c, "listen") for c in rooms().values() if c["volume"] == volume), None)
+
+
+def voice_level(c: dict, his: float) -> float:
+    of, most = float(c.get("of", 80)), float(c.get("max", 0.82))
+    if c.get("voice") is None:
+        return max(min(his + float(c.get("steps", 7)) / of, most), min(his, most))
+    v = max(his + float(c.get("above", 3)) / of, float(c.get("least", 15)) / of)
+    return min(max(min(v, _step(c, "voice")), his), most)
+
+
 def target(room: str | None, text: str, kind: str | None = None) -> dict | None:
     from . import duck, where
     c = rooms().get(where.key(room))
@@ -62,8 +83,7 @@ def target(room: str | None, text: str, kind: str | None = None) -> dict | None:
     base = duck.real_level(duck._get(c["volume"]))
     if base is None:
         return None
-    most = float(c.get("max", 0.82))
-    return {**c, "room": room, "level": max(min(base + float(c.get("steps", 7)) / float(c.get("of", 80)), most), min(base, most))}
+    return {**c, "room": room, "level": voice_level(c, base)}
 
 
 def for_worn(device: str, text: str | None = None, kind: str | None = None) -> dict | None:
@@ -121,7 +141,7 @@ def ready(text: str, tts: str) -> bool:
 
 
 def _say(t: dict, text: str, asked: float) -> str:
-    from . import haact, where
+    from . import clips, duck, haact, where
     if where.newer(t["room"], asked):  # it waited behind another answer
         return "overtaken"
     tts = t.get("tts", "tts.xtts_bridge")
@@ -132,8 +152,12 @@ def _say(t: dict, text: str, asked: float) -> str:
         return "overtaken"
     if not clip:
         return "not sent"
+    if clips.let_through(t["player"]):  # "pause" during the last answer goes before this one
+        time.sleep(0.5)
     if not usable(t["room"]):  # guests or silent mode since then, or the music has stopped: Music Assistant would switch the player on for this
         return "not sent"
+    if (lvl := duck.before_clip(t["volume"], _step(t, "before"), lambda his: voice_level(t, his))) is not None:
+        t["level"] = lvl  # he may have turned the knob since
     rec = {"room": t["room"], "text": text, "t0": time.time(), "end": None}
     with _lock:
         said.append(rec)

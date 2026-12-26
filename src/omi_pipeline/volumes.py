@@ -82,9 +82,9 @@ def _settled(entity: str, level: float) -> None:
         s = _seen.get(entity)
         if not s or s["level"] != level:
             return  # changed since; that one has its own timer
-    if _ours(entity):
-        return _later(entity, level)  # look again when that is over
     from . import duck
+    if _ours(entity) or duck.leftover(entity, level):
+        return _later(entity, level)  # look again when that is over
     now = duck._get(entity)
     v = duck.level(now) if duck.awake(now) else None
     if v is not None and abs(v - level) <= duck.NEAR:
