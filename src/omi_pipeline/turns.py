@@ -105,6 +105,18 @@ def open_turn(device: str | None = None) -> dict | None:
         return {k: v for k, v in tr.items() if k != "_t"} if tr else None
 
 
+def asked_between(device: str) -> tuple[float, float | None] | None:
+    """When the open request was said. A phone that noticed the wake itself knows it well, but its clock is up to a second or two off;
+    otherwise it is somewhere in the recording, which arrives when it is complete."""
+    with _lock:
+        t = (_open.get(device) or {}).get("_t")
+        if not t:
+            return None
+        if t.get("wake_phone"):
+            return t["wake_phone"] - 3, t["wake_phone"] + 3
+        return t.get("chunk_recv", t["endpoint"]) - 14, None
+
+
 def awaits_voice(device: str) -> bool:
     """A line for this device's open turn is on its way to being played; playing it ends the turn."""
     with _lock:
