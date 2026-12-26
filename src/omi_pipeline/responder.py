@@ -1139,6 +1139,7 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
     for d in devs:
         cs = [c for c in chunks if c["device"] == d]  # find_wake skips bob-playback text itself
         ledger.tag(cs)
+        other = followup.only_his(d, cs)
         w = recent.find_wake(cs)
         if w and any(c.get("dictation") for c in cs if c["name"] == w["chunk"]):
             w = None  # Omi overheard Gboard dictation already sent to Telegram: never a wake
@@ -1174,6 +1175,8 @@ def check(archive: Path, device: str | None = None, now: float | None = None, be
         w = {**w, "_pending": recent.pending(archive, d, now)}
         if k not in _done and recent.near_empty(w.get("question") or "") and now - w["detected_at"] < 60 and ownwords.audible(now, 5):
             continue  # nothing of his yet, and Bob is speaking from the big speakers: his words come next, and no "didn't catch that" over them
+        if other and not w.get("question") and followup.is_mark(d, w.get("wake_ms")):
+            continue  # only Bob at another speaker: nobody asked anything, so no "didn't catch that" either
         if _no_words(w, cs, now):
             if now - w["wake_ms"] / 1000 < 45 and k not in _empty and room.listening_elsewhere():
                 continue  # a long question that the other speaker is still hearing: no "didn't catch that" over it

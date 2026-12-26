@@ -20,10 +20,11 @@ import re
 import threading
 import time
 
-from . import ledger, recent
+from . import clock, guests, ledger, recent, voices
 
 _lock = threading.Lock()
 _win: dict = {}     # device -> window state
+_opened: dict = {}  # device -> {"at": when we told it that the window is open, "mark": the wake time the app put on that recording}
 _reply: dict = {}   # device -> {"turn_id", "text", "source"} for the reply now queued/playing
 
 END_RE = re.compile(r"^\W*(?:ok(?:ay)?\W+|cool\W+|great\W+|perfect\W+|alright\W+)*(?:thanks?(?: you)?(?: bob)?|thank you(?: bob)?|cheers"
@@ -73,6 +74,8 @@ def on_played(tr: dict) -> dict | None:
         why = "gated-reply"
     elif os.environ.get("OMI_FOLLOWUP_OPEN", "always") == "question" and not text.rstrip().endswith("?"):
         why = "not-a-question"
+    elif other := _busy():
+        why = f"{other}-has-the-word"  # it would hear Bob there, or what he says to that one
     if why:
         close(dev, why, quiet=dev not in _win)
         ledger.log("skip", "followup-not-opened:" + why, turn_id=tr.get("turn_id"), device=dev)
@@ -84,6 +87,7 @@ def on_played(tr: dict) -> dict | None:
          "reply_question": text.rstrip().endswith("?"), "opened_at": time.time()}
     with _lock:
         _win[dev] = w
+        _opened[dev] = {"at": time.time(), "mark": None}
     ledger.log("open", "followup-window", turn_id=w["parent_turn_id"], conversation_id=w["conversation_id"],
                device=dev, until=round(w["until"], 3), window_s=_f("OMI_FOLLOWUP_WINDOW_S", "8"))
     return public(w)
@@ -101,7 +105,8 @@ def public(w: dict | None) -> dict:
 def state(device: str) -> dict:
     tick()
     with _lock:
-        return public(_win.get(device))
+        w = _win.get(device)
+    return {**public(w), "open": False} if w and w["state"] == "open" and _busy() else public(w)  # it stops recording; what it has is still looked at
 
 
 def close(device: str, reason: str, quiet: bool = False) -> None:
@@ -120,6 +125,58 @@ def tick(now: float | None = None) -> None:
     # +30 s: let late transcription of speech that started inside the window still arrive
     for d in late:
         close(d, "timeout")
+
+
+def _busy() -> str | None:
+    from . import room
+    return room.busy()
+
+
+def is_mark(device: str, wake_ms) -> bool:
+    """Not a "Hey Bob": the app puts a wake time on the recording of the follow-up window as well, the moment it hears from us that the window is open. A real one in the
+    window comes later and has a time of its own."""
+    if not wake_ms:
+        return False
+    with _lock:
+        o = _opened.get(device)
+        if not o:
+            return False
+        if o["mark"] is None:
+            t = float(wake_ms) / 1000
+            if -0.3 <= (clock.ours(device, t) or 0) - o["at"] <= 1.0 or -0.3 <= t - o["at"] <= 1.0:
+                o["mark"] = int(wake_ms)
+        return o["mark"] == int(wake_ms)
+
+
+def not_his(device: str, c: dict) -> bool:
+    """Heard while another device was talking, and no "Hey Bob" in it."""
+    if not (c.get("text") or "").strip() or recent.has_wake(c["text"]):
+        return False
+    return voices.over(device, clock.ours(device, float(c["start"])), clock.ours(device, float(c["end"]))) >= 0.2
+
+
+def only_his(device: str, cs: list[dict]) -> bool:
+    """Takes such words out of the recording of the follow-up window. Joined texts of it go as well, they hold the same sound. -> something was taken out"""
+    mine = [c for c in cs if is_mark(device, c.get("wake_ms"))]
+    bad = [c for c in mine if not_his(device, c)]
+    for c in bad:
+        text = c["text"]
+        c.update(text="", other_voice=True)
+        with _lock:
+            new = c["name"] not in _told
+            _told[c["name"]] = time.time()
+            for k in [k for k, t in _told.items() if time.time() - t > 3600]:
+                _told.pop(k)
+        if new:
+            ledger.log("drop", "followup-another-speaker-talks", device=device, chunk=c["name"], **({} if guests.on() else {"text": text[:200]}))
+    if bad:
+        for c in mine:
+            if not recent.has_wake((c.get("wake_stitch") or {}).get("text") or ""):
+                c["wake_stitch"] = None
+    return bool(bad)
+
+
+_told: dict[str, float] = {}
 
 
 def is_echo(text: str, reply: str) -> bool:
@@ -191,7 +248,7 @@ def find(device: str, cs: list[dict], wake: dict | None) -> dict | None:
         txt = (c.get("text") or "").strip()
         if c.get("bob_playback") or c.get("music") or c.get("dictation") or not txt:
             continue
-        if is_echo(txt, w["reply_text"]):
+        if is_echo(txt, w["reply_text"]) or not_his(device, c):
             continue
         first = i
         break
@@ -201,7 +258,7 @@ def find(device: str, cs: list[dict], wake: dict | None) -> dict | None:
     parts = [c0["text"].strip()]
     names = [c0["name"]]
     for c in after[first + 1:]:
-        if c.get("bob_playback") or c.get("music") or not (c.get("text") or "").strip():
+        if c.get("bob_playback") or c.get("music") or not (c.get("text") or "").strip() or not_his(device, c):
             break
         parts.append(c["text"].strip())
         names.append(c["name"])
@@ -250,4 +307,4 @@ def all_states() -> dict:
 
 def reset() -> None:
     with _lock:
-        _win.clear(); _reply.clear()
+        _win.clear(); _reply.clear(); _opened.clear(); _told.clear()

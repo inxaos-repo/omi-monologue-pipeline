@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 
-from . import guests
+from . import guests, voices
 
 TEST = "-test"
 UNKNOWN = "satellite-"
@@ -103,6 +103,23 @@ def woke(device: str, now: float) -> float | None:
 
 
 _sat: dict[str, tuple[str, float]] = {}  # speaker -> its state, since
+
+
+_answered: dict[str, float] = {}  # speaker -> when it finished talking
+_reopened: dict[str, bool] = {}   # speaker -> it listens without "Hey Bob"
+
+
+def busy() -> str | None:
+    """A room speaker that hears him, works on something or answers, or the big speakers talking: who takes the next words belongs to that one."""
+    from . import aloud
+    now = time.time()
+    for d, (s, t) in list(_sat.items()):
+        if not is_test(d) and now - t < {"listening": EAR_MAX, "processing": 30, "responding": voices.MOST_S}.get(s, 0):
+            return d
+    if any(x["end"] is None and now - x["t0"] < voices.MOST_S for x in list(aloud.said)):
+        return "the big speakers"
+    with _cv:
+        return next((d for d, t in _turns.items() if t["open"] and not is_test(d)), None)
 
 
 def hearing() -> list[str]:
@@ -323,7 +340,15 @@ def on_satellite(data: dict) -> None:
         return
     dev = next((d for d, c in speakers().items() if c.get("satellite") == eid), None)
     if dev:
+        old = _sat.get(dev, ("", 0.0))[0] if data.get("old_state") is None else data["old_state"].get("state")
         _sat[dev] = (str(new), time.time())
+        if new == "responding" and old != new:
+            voices.starts(dev)
+        elif old == "responding" and old != new:
+            voices.ends(dev)
+            _answered[dev] = time.time()
+        if new == "listening" and old != new:
+            _reopened[dev] = time.time() - _answered.get(dev, 0) < 1.5  # Bob asked something: the microphone opened by itself, nobody said "Hey Bob"
     if dev and new == "listening" and (data.get("old_state") or {}).get("state") != "listening":
         _woke[dev] = time.time()
         from . import where
@@ -666,6 +691,12 @@ def run(device: str, text: str, conversation_id: str | None = None, be=None, wai
     if not test:
         from . import ownwords
         frm = began or now - 15
+        if _reopened.get(device) and began and voices.over(device, began, (_ear.get(device) or {}).get("end") or now) >= 0.3:
+            # Bob had asked something here, so it listens without "Hey Bob"; and just then the phone or another speaker was talking
+            ownwords.note(device, text, "", frm, now, why := 'another speaker was talking, and no "Hey Bob"')
+            print(f"[omi-room] {device}: {why}: {guests.words(text)}", flush=True)
+            responder._log({"ts": now, "device": device, "question": "", "kind": "dropped", "reason": why})
+            return {"text": "", "continue": False, "kind": "duplicate", "turn_id": None, "late": False}
         why = "heard Bob himself" if aloud.own_words(where.room_of(device), text, began, now) else None
         kept = "" if why else without_bob(device, text, began, now)
         if not why and kept:
@@ -892,7 +923,7 @@ def _phones_answer(device: str, now: float, began: float | None, conversation_id
 
 
 def reset() -> None:  # tests
-    _sat.clear()
+    _sat.clear(), _answered.clear(), _reopened.clear(), voices.reset()
 
 
     _ear.clear(), _aloud.clear(), _woke.clear(), _worn.clear(), _void.clear(), _offered.clear(), _hushed.clear(), _silenced.clear()

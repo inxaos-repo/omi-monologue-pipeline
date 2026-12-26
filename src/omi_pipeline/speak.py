@@ -36,6 +36,8 @@ import uuid
 from collections import deque
 from pathlib import Path
 
+from . import voices
+
 SAMPLE_RATE = 24000
 TEST_LINES = [
     "Testing, testing. This is Bob, coming to you live from a GPU in the basement.",
@@ -184,6 +186,11 @@ def _instead(item: dict, why: str) -> None:
 def on_played(item_id: str, data: dict) -> None:
     """The phone's report. It also comes when playing failed, then without audio; and with part of it when the stream broke off."""
     item = _items.get(item_id)
+    if item:
+        try:
+            voices.ends(item["device"], item_id, time.time() - float(data.get("played_ms") or 0) / 1000)
+        except (TypeError, ValueError):
+            voices.ends(item["device"], item_id)
     if not item or not managed(item.get("device")):
         return
     try:
@@ -637,6 +644,7 @@ def next_item(device: str, wait: float) -> dict | None:
                     item = _items.get(q.popleft())
                     if item:
                         item["delivered_at"] = time.time()
+                        voices.starts(device, item["id"], most=3 + len(item["text"]) / 11)  # its report says when it was really over
                         _cv.notify_all()
                         return item
                     continue
